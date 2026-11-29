@@ -6,20 +6,20 @@ Layout:
   - 10 broadband stations
   - 20 seismograms: events 1 and 2 recorded at 7 stations each,
     event 3 recorded at 6 stations
+
+The SAC files carry their P picks, labelled in the `ka` header.
 """
 
 import json
 from pathlib import Path
 from typing import Any
 
+from pandas import Timestamp
 from sqlmodel import Session, select
 
+from aimbat import actions
+from aimbat.core import create_project
 from aimbat.db import engine
-from aimbat.core import (
-    add_data_to_project,
-    create_project,
-    create_snapshot,
-)
 from aimbat.io import DataType
 from aimbat.models import AimbatEvent, AimbatStation
 
@@ -32,19 +32,19 @@ EVENTS: list[dict[str, Any]] = [
         "time": "2024-01-12T08:14:33Z",
         "latitude": 37.52,
         "longitude": 143.04,
-        "depth": 35.0,
+        "depth": 35000.0,
     },
     {
         "time": "2024-02-28T21:07:55Z",
         "latitude": -23.11,
         "longitude": -67.89,
-        "depth": 120.0,
+        "depth": 120000.0,
     },
     {
         "time": "2024-03-09T03:51:20Z",
         "latitude": 51.72,
         "longitude": 178.35,
-        "depth": 55.0,
+        "depth": 55000.0,
     },
 ]
 
@@ -174,53 +174,39 @@ workdir.mkdir(exist_ok=True)
 # 1. Initialise project
 create_project(engine)
 
+# 2. Register events and stations from JSON
+event_files = [
+    write_json(ev, workdir / f"event_{i:02d}.json") for i, ev in enumerate(EVENTS)
+]
+actions.add_data(event_files, DataType.JSON_EVENT)
+station_files = [
+    write_json(st, workdir / f"station_{i:02d}.json") for i, st in enumerate(STATIONS)
+]
+actions.add_data(station_files, DataType.JSON_STATION)
+
+# 3. Look up the new records by time and by network and name
 with Session(engine) as session:
-    # 2. Register events from JSON
-    event_files = [
-        write_json(ev, workdir / f"event_{i:02d}.json") for i, ev in enumerate(EVENTS)
-    ]
-    add_data_to_project(session, event_files, DataType.JSON_EVENT)
+    event_by_time = {e.time: e.id for e in session.exec(select(AimbatEvent)).all()}
+    station_by_key = {
+        (s.network, s.name): s.id for s in session.exec(select(AimbatStation)).all()
+    }
 
-    # 3. Register stations from JSON
-    station_files = [
-        write_json(st, workdir / f"station_{i:02d}.json")
-        for i, st in enumerate(STATIONS)
-    ]
-    add_data_to_project(session, station_files, DataType.JSON_STATION)
+# 4. Add the SAC files, linking each to its event and station
+for ev_idx, st_indices in EVENT_STATION_MAP.items():
+    event_id = event_by_time[Timestamp(EVENTS[ev_idx]["time"])]
+    for st_idx in st_indices:
+        st_meta = STATIONS[st_idx]
+        actions.add_data(
+            [sac_path(ev_idx, st_idx)],
+            DataType.SAC,
+            event_id=event_id,
+            station_id=station_by_key[(st_meta["network"], st_meta["name"])],
+        )
 
-    # 4. Retrieve the newly created records
-    events = session.exec(select(AimbatEvent)).all()
-    stations = session.exec(select(AimbatStation)).all()
-
-    # Build lookup maps by (time, network+name) so insertion order doesn't matter
-    event_by_time = {str(e.time)[:19]: e for e in events}
-    station_by_key = {(s.network, s.name): s for s in stations}
-
-    # 5. Add SAC files, linking each to its pre-registered event and station
-    for ev_idx, st_indices in EVENT_STATION_MAP.items():
-        ev_time = EVENTS[ev_idx]["time"][:19]
-        db_event = event_by_time[ev_time]
-
-        for st_idx in st_indices:
-            st_meta = STATIONS[st_idx]
-            db_station = station_by_key[(st_meta["network"], st_meta["name"])]
-
-            add_data_to_project(
-                session,
-                [sac_path(ev_idx, st_idx)],
-                DataType.SAC,
-                event_id=db_event.id,
-                station_id=db_station.id,
-            )
-
-    # 6. Snapshot the initial state before any processing
-    events = session.exec(select(AimbatEvent)).all()
-    for event in events:
-        create_snapshot(session, event, comment="initial import")
-
-    # 7. Nothing is saved until the session commits
-    session.commit()
+# 5. Add the phase P on Z to each event, which takes its first snapshot
+for event_id in event_by_time.values():
+    actions.add_phase(event_id, "P", "Z")
 
 print("Project ready.")
-print(f"  Events:   {len(events)}")
-print(f"  Stations: {len(stations)}")
+print(f"  Events:   {len(event_by_time)}")
+print(f"  Stations: {len(station_by_key)}")

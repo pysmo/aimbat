@@ -1,295 +1,129 @@
-"""Integration tests for SeismogramQualityStats in aimbat.models."""
-
-import uuid
+"""Quality statistics of a phase, from live quality and from a snapshot."""
 
 import pandas as pd
 import pytest
-from sqlmodel import Session, col, select
+from phase_db import db, make_event, make_pick, make_seismogram, session
+from sqlmodel import Session
 
+from aimbat.core import add_phase
 from aimbat.core._snapshot import create_snapshot
 from aimbat.core._validity import Validity, compute_digests, encode_members
 from aimbat.models import (
-    AimbatEvent,
-    AimbatEventQuality,
+    AimbatPhase,
+    AimbatPhaseQuality,
     AimbatSeismogramQuality,
-    AimbatSnapshot,
-    AimbatStation,
     SeismogramQualityStats,
 )
 
+__all__ = ["db", "session"]
 
-def _stamp(session: Session) -> None:
-    """Stamp all live quality as computed from the current parameters.
-
-    The MCCC run's members are taken to be the seismograms with MCCC values.
-    """
-    for event_id, digests in compute_digests(session).items():
-        rows = session.exec(
-            select(AimbatSeismogramQuality).where(
-                col(AimbatSeismogramQuality.seismogram_id).in_(
-                    list(digests.seismogram_cc)
-                )
-            )
-        ).all()
-        for row in rows:
-            row.iccs_fingerprint = digests.seismogram_cc[row.seismogram_id]
-        eq = session.exec(
-            select(AimbatEventQuality).where(
-                col(AimbatEventQuality.event_id) == event_id
-            )
-        ).first()
-        if eq is not None:
-            members = {r.seismogram_id for r in rows if r.mccc_cc_mean is not None}
-            eq.mccc_members = encode_members(members)
-            eq.mccc_fingerprint = digests.mccc(members)
-    session.commit()
+_MEMBERS = 4
 
 
-def _write_seismogram_quality(
-    session: Session,
-    seismogram_ids: list[uuid.UUID],
-    *,
-    with_mccc: bool = True,
+@pytest.fixture
+def phase(session: Session) -> AimbatPhase:
+    """A phase P on Z with four members, all picked, and no quality."""
+    ev = make_event(session)
+    for name in ("AAA", "BBB", "CCC", "DDD"):
+        make_pick(session, make_seismogram(session, ev, name), "P")
+    phase = add_phase(session, ev.id, "P", "Z")
+    session.refresh(phase)
+    return phase
+
+
+def _write_quality(
+    session: Session, phase: AimbatPhase, count: int, *, with_mccc: bool
 ) -> None:
-    """Write mock seismogram quality records to live DB tables.
-
-    Args:
-        session: Database session.
-        seismogram_ids: UUIDs of the seismograms to populate.
-        with_mccc: If True, write MCCC fields alongside ICCS CC.
-    """
-    for seis_id in seismogram_ids:
-        sq = session.exec(
-            select(AimbatSeismogramQuality).where(
-                col(AimbatSeismogramQuality.seismogram_id) == seis_id
+    """Stamp quality on the first `count` members as ICCS and MCCC would."""
+    digests = compute_digests(session, phase.id)[phase.id]
+    members = phase.seismogram_parameters[:count]
+    for member in members:
+        if member.quality is None:
+            member.quality = AimbatSeismogramQuality.model_validate(
+                {"seismogram_parameters_id": member.id}
             )
-        ).first()
-        if sq is None:
-            sq = AimbatSeismogramQuality(id=uuid.uuid4(), seismogram_id=seis_id)
-        sq.iccs_cc = 0.8
-        if with_mccc:
-            sq.mccc_error = pd.Timedelta(microseconds=100)
-            sq.mccc_cc_mean = 0.9
-            sq.mccc_cc_std = 0.05
-        else:
-            sq.mccc_error = None
-            sq.mccc_cc_mean = None
-            sq.mccc_cc_std = None
-        session.add(sq)
+        quality = member.quality
+        quality.iccs_cc = 0.8
+        quality.iccs_fingerprint = digests.seismogram_cc[member.seismogram_id]
+        quality.mccc_cc_mean = 0.9 if with_mccc else None
+        quality.mccc_cc_std = 0.05 if with_mccc else None
+        quality.mccc_error = pd.Timedelta(microseconds=100) if with_mccc else None
+    if with_mccc:
+        in_run = [m.seismogram_id for m in members]
+        if phase.quality is None:
+            phase.quality = AimbatPhaseQuality.model_validate({"phase_id": phase.id})
+        phase.quality.mccc_rmse = pd.Timedelta(milliseconds=1)
+        phase.quality.mccc_members = encode_members(in_run)
+        phase.quality.mccc_fingerprint = digests.mccc(in_run)
     session.flush()
-    _stamp(session)
 
 
-def _write_event_quality(session: Session, event_id: uuid.UUID) -> None:
-    """Write a mock event-level quality record to the live DB table.
-
-    Args:
-        session: Database session.
-        event_id: UUID of the event.
-    """
-    eq = session.exec(
-        select(AimbatEventQuality).where(col(AimbatEventQuality.event_id) == event_id)
-    ).first()
-    if eq is None:
-        eq = AimbatEventQuality(
-            id=uuid.uuid4(),
-            event_id=event_id,
-            mccc_rmse=pd.Timedelta(milliseconds=1),
-        )
-    else:
-        eq.mccc_rmse = pd.Timedelta(milliseconds=1)
-    session.add(eq)
-    session.flush()
-    _stamp(session)
+def _stats(session: Session, phase: AimbatPhase) -> SeismogramQualityStats:
+    return SeismogramQualityStats.from_phase(phase, Validity.read(session, phase.id))
 
 
-class TestSeismogramQualityStatsFromEvent:
-    """Tests for SeismogramQualityStats.from_event."""
-
-    def test_all_none_when_no_quality(self, loaded_session: Session) -> None:
-        """Aggregate fields are None and count equals total seismograms when no quality exists."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        total = len(event.seismograms)
-
-        stats = SeismogramQualityStats.from_event(event, Validity.read(loaded_session))
-
-        assert stats.count == total
+class TestFromPhase:
+    def test_all_none_without_quality(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        stats = _stats(session, phase)
+        assert stats.count == _MEMBERS
         assert stats.cc_mean is None
         assert stats.mccc_cc_mean is None
         assert stats.mccc_rmse is None
 
-    def test_aggregates_iccs_cc(self, loaded_session: Session) -> None:
-        """cc_mean is computed from seismograms with iccs_cc set."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        seis_ids = [s.id for s in event.seismograms]
-
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=False)
-        loaded_session.refresh(event)
-
-        stats = SeismogramQualityStats.from_event(event, Validity.read(loaded_session))
-
-        assert stats.count == len(seis_ids)
+    def test_aggregates_iccs_cc(self, session: Session, phase: AimbatPhase) -> None:
+        _write_quality(session, phase, _MEMBERS, with_mccc=False)
+        stats = _stats(session, phase)
         assert stats.cc_mean == pytest.approx(0.8)
         assert stats.mccc_cc_mean is None
-        assert stats.mccc_rmse is None
 
-    def test_aggregates_mccc_fields(self, loaded_session: Session) -> None:
-        """MCCC aggregate fields are populated after an MCCC run."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        seis_ids = [s.id for s in event.seismograms]
-
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=True)
-        _write_event_quality(loaded_session, event.id)
-        loaded_session.refresh(event)
-
-        stats = SeismogramQualityStats.from_event(event, Validity.read(loaded_session))
-
+    def test_aggregates_mccc(self, session: Session, phase: AimbatPhase) -> None:
+        _write_quality(session, phase, _MEMBERS, with_mccc=True)
+        stats = _stats(session, phase)
         assert stats.mccc_cc_mean == pytest.approx(0.9)
         assert stats.mccc_cc_std == pytest.approx(0.05)
-
-    def test_mccc_rmse_from_event_quality(self, loaded_session: Session) -> None:
-        """mccc_rmse is taken from the event-level quality record."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        seis_ids = [s.id for s in event.seismograms]
-
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=True)
-        _write_event_quality(loaded_session, event.id)
-        loaded_session.refresh(event)
-
-        stats = SeismogramQualityStats.from_event(event, Validity.read(loaded_session))
-
         assert stats.mccc_rmse == pd.Timedelta(milliseconds=1)
 
-    def test_count_is_total_not_just_with_quality(
-        self, loaded_session: Session
+    def test_count_is_every_member(self, session: Session, phase: AimbatPhase) -> None:
+        _write_quality(session, phase, 2, with_mccc=False)
+        assert _stats(session, phase).count == _MEMBERS
+
+    def test_stale_values_are_left_out(
+        self, session: Session, phase: AimbatPhase
     ) -> None:
-        """Count reflects all seismograms in the event, not just those with quality data."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        total = len(event.seismograms)
-        partial_ids = [s.id for s in event.seismograms][: total // 2]
-
-        _write_seismogram_quality(loaded_session, partial_ids, with_mccc=False)
-        loaded_session.refresh(event)
-
-        stats = SeismogramQualityStats.from_event(event, Validity.read(loaded_session))
-
-        assert stats.count == total
-
-
-class TestSeismogramQualityStatsFromStation:
-    """Tests for SeismogramQualityStats.from_station."""
-
-    def test_all_none_when_no_quality(self, loaded_session: Session) -> None:
-        """Aggregate fields are None when no seismograms have quality records."""
-        station = loaded_session.exec(select(AimbatStation)).first()
-        assert station is not None
-
-        stats = SeismogramQualityStats.from_station(
-            station, Validity.read(loaded_session)
-        )
-
-        assert stats.count == len(station.seismograms)
-        assert stats.cc_mean is None
-        assert stats.mccc_cc_mean is None
-
-    def test_aggregates_quality(self, loaded_session: Session) -> None:
-        """ICCS and MCCC fields are aggregated across all seismograms at the station."""
-        station = loaded_session.exec(select(AimbatStation)).first()
-        assert station is not None
-        seis_ids = [s.id for s in station.seismograms]
-
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=True)
-        for event_id in {s.event_id for s in station.seismograms}:
-            _write_event_quality(loaded_session, event_id)
-        loaded_session.refresh(station)
-
-        stats = SeismogramQualityStats.from_station(
-            station, Validity.read(loaded_session)
-        )
-
-        assert stats.cc_mean == pytest.approx(0.8)
-        assert stats.mccc_cc_mean == pytest.approx(0.9)
-
-    def test_mccc_rmse_is_always_none(self, loaded_session: Session) -> None:
-        """mccc_rmse is None for station stats — it is an event-level metric."""
-        station = loaded_session.exec(select(AimbatStation)).first()
-        assert station is not None
-        seis_ids = [s.id for s in station.seismograms]
-
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=True)
-        loaded_session.refresh(station)
-
-        stats = SeismogramQualityStats.from_station(
-            station, Validity.read(loaded_session)
-        )
-
-        assert stats.mccc_rmse is None
-
-
-class TestSeismogramQualityStatsFromSnapshot:
-    """Tests for SeismogramQualityStats.from_snapshot."""
-
-    def test_all_none_when_no_quality_in_snapshot(
-        self, loaded_session: Session
-    ) -> None:
-        """Aggregate fields are None when the snapshot has no quality records."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        create_snapshot(loaded_session, event)
-
-        snapshot = loaded_session.exec(select(AimbatSnapshot)).first()
-        assert snapshot is not None
-
-        stats = SeismogramQualityStats.from_snapshot(snapshot)
-
-        assert stats.count == snapshot.seismogram_count
+        _write_quality(session, phase, _MEMBERS, with_mccc=True)
+        phase.parameters.corners += 1
+        session.flush()
+        stats = _stats(session, phase)
         assert stats.cc_mean is None
         assert stats.mccc_cc_mean is None
         assert stats.mccc_rmse is None
 
-    def test_aggregates_frozen_quality(self, loaded_session: Session) -> None:
-        """Quality fields reflect values frozen at snapshot time, not live changes."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        seis_ids = [s.id for s in event.seismograms]
 
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=True)
-        _write_event_quality(loaded_session, event.id)
-        loaded_session.refresh(event)
-        create_snapshot(loaded_session, event)
+class TestFromSnapshot:
+    def test_all_none_without_quality(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        stats = SeismogramQualityStats.from_snapshot(create_snapshot(session, phase))
+        assert stats.count == _MEMBERS
+        assert stats.cc_mean is None
+        assert stats.mccc_rmse is None
 
-        snapshot = loaded_session.exec(select(AimbatSnapshot)).first()
-        assert snapshot is not None
-        stats = SeismogramQualityStats.from_snapshot(snapshot)
-
-        assert stats.count == snapshot.seismogram_count
+    def test_aggregates_frozen_quality(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        _write_quality(session, phase, _MEMBERS, with_mccc=True)
+        stats = SeismogramQualityStats.from_snapshot(create_snapshot(session, phase))
         assert stats.cc_mean == pytest.approx(0.8)
         assert stats.mccc_cc_mean == pytest.approx(0.9)
         assert stats.mccc_rmse == pd.Timedelta(milliseconds=1)
 
-    def test_is_independent_of_live_quality_changes(
-        self, loaded_session: Session
+    def test_is_independent_of_live_changes(
+        self, session: Session, phase: AimbatPhase
     ) -> None:
-        """Snapshot stats are unaffected by live quality changes made after snapshotting."""
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        seis_ids = [s.id for s in event.seismograms]
-
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=True)
-        _write_event_quality(loaded_session, event.id)
-        loaded_session.refresh(event)
-        create_snapshot(loaded_session, event)
-
-        # Overwrite live quality after snapshotting.
-        _write_seismogram_quality(loaded_session, seis_ids, with_mccc=False)
-
-        snapshot = loaded_session.exec(select(AimbatSnapshot)).first()
-        assert snapshot is not None
+        _write_quality(session, phase, _MEMBERS, with_mccc=True)
+        snapshot = create_snapshot(session, phase)
+        _write_quality(session, phase, _MEMBERS, with_mccc=False)
         stats = SeismogramQualityStats.from_snapshot(snapshot)
-
         assert stats.mccc_cc_mean == pytest.approx(0.9)

@@ -1,5 +1,6 @@
 """Common parameters and functions for the AIMBAT CLI."""
 
+import os
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, TypeIs
@@ -21,14 +22,21 @@ __all__ = [
     "EventDebugParameters",
     "IccsPlotParameters",
     "JsonDumpParameters",
+    "PhaseDebugParameters",
+    "ProjectValueConverter",
     "TableParameters",
     "UuidConverter",
     "causal",
+    "component_parameter",
+    "default_component",
     "event_parameter",
     "event_parameter_is_all",
     "event_parameter_with_all",
     "id_parameter",
     "open_in_editor",
+    "phase_parameter",
+    "resolve_phase_option",
+    "resolve_seismogram_phase",
     "station_parameter_is_all",
     "station_parameter_with_all",
     "use_event_parameter",
@@ -135,6 +143,155 @@ def event_parameter_is_all(event_id: UUID | Literal["all"]) -> TypeIs[Literal["a
     return False
 
 
+def phase_parameter(help: str | None = None) -> Parameter:
+    """Return a cyclopts `Parameter` for selecting a phase by name.
+
+    Args:
+        help: Custom help string. A generic prompt is used if it is not given.
+    """
+    return Parameter(
+        name="phase",
+        help=help
+        or (
+            "Name of the phase to process. Not needed when the event has only one"
+            + " phase."
+        ),
+        env_var="DEFAULT_PHASE",
+        converter=ProjectValueConverter("phase_names"),
+    )
+
+
+type ValueSource = Literal[
+    "phase_names",
+    "phase_components",
+    "pick_names",
+    "seismogram_components",
+    "seismogram_phases",
+]
+"""Where the values of a `ProjectValueConverter` argument are read from:
+
+- `phase_names`, `phase_components`: the phases of the event;
+- `pick_names`: the phase names of the event's initial picks;
+- `seismogram_components`: the components of the event's seismograms;
+- `seismogram_phases`: the phases of the seismogram's event on its component.
+"""
+
+
+@dataclass(frozen=True)
+class ProjectValueConverter:
+    """Cyclopts converter for a value taken from the project, such as a phase name.
+
+    `aimbat shell` reads `source` to complete the value.
+
+    Attributes:
+        source: Where the values are read from.
+        upper: Whether the value is upper-cased.
+    """
+
+    source: ValueSource
+    upper: bool = False
+
+    def __call__(self, hint: type, tokens: tuple[Token, ...]) -> str:
+        (token,) = tokens
+        value = token.value.strip()
+        return value.upper() if self.upper else value
+
+
+def component_parameter(help: str | None = None) -> Parameter:
+    """Return a cyclopts `Parameter` for selecting a phase by component.
+
+    `DEFAULT_COMPONENT` is applied by `default_component`, not by cyclopts,
+    so that it only accompanies the phase name it was set with.
+
+    Args:
+        help: Custom help string. A generic prompt is used if it is not given.
+    """
+    return Parameter(
+        name="component",
+        help=help
+        or (
+            "Component of the phase to process (Z, T, Q, ...). Not needed when"
+            + " the phase name has only one component. Defaults to"
+            + " `DEFAULT_COMPONENT` when no phase name or `DEFAULT_PHASE` is"
+            + " given."
+        ),
+        converter=ProjectValueConverter("phase_components", upper=True),
+    )
+
+
+def default_component(name: str | None, component: str | None) -> str | None:
+    """Return the component given, else `DEFAULT_COMPONENT` where it applies.
+
+    `DEFAULT_COMPONENT` applies without a phase name, or with the name in
+    `DEFAULT_PHASE`. A different name given with `--phase` does not take the
+    component of another phase.
+    """
+    if component is not None:
+        return component
+    value = _environment_value("DEFAULT_COMPONENT")
+    if value is None:
+        return None
+    if name is not None and name != _environment_value("DEFAULT_PHASE"):
+        return None
+    return value.upper()
+
+
+def _environment_value(variable: str) -> str | None:
+    """Return an environment variable stripped, or None if it is unset or blank."""
+    return os.environ.get(variable, "").strip() or None
+
+
+def resolve_phase_option(
+    event_id: UUID, name: str | None = None, component: str | None = None
+) -> UUID:
+    """Return the ID of the phase of an event selected by name and component.
+
+    A blank name counts as no name.
+
+    Raises:
+        NoResultFound: If the event does not exist, or no phase of it
+            matches.
+        AmbiguousPhaseError: If several phases of the event match.
+    """
+    from sqlmodel import Session
+
+    from aimbat.core import resolve_phase
+    from aimbat.db import engine
+
+    name = name.strip() or None if name is not None else None
+    component = default_component(name, component)
+    with Session(engine) as session:
+        return resolve_phase(session, event_id, name, component).id
+
+
+def resolve_seismogram_phase(seismogram_id: UUID, name: str | None = None) -> UUID:
+    """Return the ID of the phase a seismogram is a member of.
+
+    The phase is of the seismogram's event, on the seismogram's component.
+    Without a name, it is the event's only phase on that component.
+
+    Raises:
+        NoResultFound: If the seismogram does not exist, or its event has no
+            matching phase on its component.
+        AmbiguousPhaseError: If no name is given and the event has several
+            phases on the seismogram's component.
+    """
+    from sqlalchemy.exc import NoResultFound
+    from sqlmodel import Session
+
+    from aimbat.core import resolve_phase
+    from aimbat.db import engine
+    from aimbat.models import AimbatSeismogram
+
+    with Session(engine) as session:
+        seismogram = session.get(AimbatSeismogram, seismogram_id)
+        if seismogram is None:
+            raise NoResultFound(f"No seismogram found with ID {seismogram_id}.")
+        return resolve_phase(
+            session, seismogram.event_id, name, seismogram.station.component
+        ).id
+
+
 def station_parameter_with_all(help: str | None = None) -> Parameter:
     """Return a cyclopts `Parameter` for selecting a station or the literal `"all"`.
 
@@ -207,7 +364,7 @@ def causal() -> Parameter:
 
 
 CAUSAL_DEFAULTS: dict[str, bool] = {
-    "phase": True,
+    "pick": True,
     "window": False,
     "cc": False,
 }
@@ -316,6 +473,14 @@ class _EventContextTrait:
 
 
 @dataclass
+class _PhaseContextTrait:
+    """Mixin that adds optional `--phase` and `--component` arguments."""
+
+    phase: Annotated[str | None, phase_parameter()] = None
+    component: Annotated[str | None, component_parameter()] = None
+
+
+@dataclass
 class _TableParametersTrait:
     """Mixin that adds a `--raw` flag for unformatted table output."""
 
@@ -354,6 +519,16 @@ class EventDebugParameters(_DebugTrait, _EventContextTrait):
     """Parameters for commands that operate on individual events, with optional debug mode."""
 
     pass
+
+
+@Parameter(name="*")
+@dataclass
+class PhaseDebugParameters(_DebugTrait, _PhaseContextTrait, _EventContextTrait):
+    """Parameters for commands that operate on one phase, with optional debug mode."""
+
+    def phase_id(self) -> UUID:
+        """Resolve the event, phase name and component given to the ID of the phase."""
+        return resolve_phase_option(self.event_id, self.phase, self.component)
 
 
 @Parameter(name="*")

@@ -5,12 +5,11 @@ from datetime import UTC
 
 import pytest
 from pandas import Timestamp
-from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from aimbat.core import get_note_content, save_note
-from aimbat.models import AimbatEvent, AimbatEventParameters, AimbatNote, AimbatStation
+from aimbat.models import AimbatEvent, AimbatNote, AimbatStation
 
 
 def _make_station(session: Session) -> AimbatStation:
@@ -35,18 +34,11 @@ def _make_event(session: Session) -> AimbatEvent:
     )
     session.add(ev)
     session.flush()
-    session.add(AimbatEventParameters(event=ev))
-    session.flush()
     return ev
 
 
 class TestAimbatNoteExactlyOneParent:
-    """AimbatNote must have exactly one FK set."""
-
-    def test_model_validator_rejects_no_parent(self) -> None:
-        """Pydantic model_validator raises when no FK field is set."""
-        with pytest.raises(ValidationError, match="Exactly one"):
-            AimbatNote.model_validate({"content": "orphan note"})
+    """The check constraint holds a note to exactly one parent."""
 
     def test_note_with_event_parent_is_valid(self, patched_session: Session) -> None:
         ev = _make_event(patched_session)
@@ -62,39 +54,20 @@ class TestAimbatNoteExactlyOneParent:
         patched_session.add(note)
         patched_session.commit()
 
-    def test_model_validator_rejects_two_parents(self) -> None:
-        """Pydantic model_validator raises when two FK fields are set."""
-
-        with pytest.raises(ValidationError, match="Exactly one"):
-            AimbatNote.model_validate(
-                {
-                    "content": "bad note",
-                    "event_id": uuid.uuid4(),
-                    "station_id": uuid.uuid4(),
-                }
-            )
-
     def test_db_constraint_rejects_two_parents(self, patched_session: Session) -> None:
-        """DB check constraint rejects a row with two FK fields set."""
-
-        ev_id = uuid.uuid4()
-        sta_id = uuid.uuid4()
-
-        # Bypass the model_validator by constructing via __init__ (SQLModel skips
-        # Pydantic validation on __init__ for table models) to confirm the DB
-        # constraint fires independently.
-        note = AimbatNote(content="bypass note", event_id=ev_id, station_id=sta_id)
+        note = AimbatNote.model_validate(
+            {
+                "content": "two parents",
+                "event_id": uuid.uuid4(),
+                "station_id": uuid.uuid4(),
+            }
+        )
         patched_session.add(note)
         with pytest.raises(IntegrityError):
             patched_session.flush()
 
     def test_db_constraint_rejects_no_parent(self, patched_session: Session) -> None:
-        """DB check constraint rejects a row with no FK fields set."""
-
-        # Bypass the model_validator by constructing via __init__ (SQLModel skips
-        # Pydantic validation on __init__ for table models) to confirm the DB
-        # constraint fires independently.
-        note = AimbatNote(content="orphan note")
+        note = AimbatNote.model_validate({"content": "orphan note"})
         patched_session.add(note)
         with pytest.raises(IntegrityError):
             patched_session.flush()
@@ -132,8 +105,6 @@ class TestAimbatNoteOnePerParent:
             longitude=142.4,
         )
         patched_session.add(ev2)
-        patched_session.flush()
-        patched_session.add(AimbatEventParameters(event=ev2))
         patched_session.flush()
 
         patched_session.add(AimbatNote(content="note 1", event_id=ev1.id))

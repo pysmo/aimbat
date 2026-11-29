@@ -30,16 +30,11 @@ compares the resulting schemas.
 
 ## Schema checks
 
-AIMBAT compares the revision of a project with the latest revision when it first
-connects:
-
-- The CLI and the TUI refuse to work on an out-of-date project. The message
-    either suggests `aimbat db upgrade` or explains that the project has to be
-    recreated.
-- Code that uses [`aimbat.db.engine`][aimbat.db] directly receives a
-    [`SchemaStaleWarning`][aimbat.core.SchemaStaleWarning] instead, which is
-    also logged. With the setting `AIMBAT_STRICT_SCHEMA_CHECK=true` (see
-    [Aimbat defaults](../usage/defaults.md)), the warning becomes an error.
+AIMBAT compares the revision of a project with the latest revision on every
+connection, and refuses to work on an out-of-date project. The error,
+[`SchemaStaleError`][aimbat.core.SchemaStaleError], either suggests
+`aimbat db upgrade` or explains that the project has to be recreated. The TUI
+offers the upgrade when it starts.
 
 ## Writing a migration
 

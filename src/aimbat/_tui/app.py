@@ -27,7 +27,14 @@ from textual.widgets import (
 from textual_fspicker import FileOpen, FileSave, Filters
 
 from aimbat import actions, settings
-from aimbat._tui._iccs_lifecycle import _IccsLifecycleMixin
+from aimbat._tui._iccs_lifecycle import (
+    PhaseKey,
+    _IccsLifecycleMixin,
+    carry_key,
+    phase_keys,
+    resolve_key,
+    several_phases_notice,
+)
 from aimbat._tui._panels import ProjectPanel, SeismogramPanel, SnapshotPanel
 from aimbat._tui._tools import CAUSAL_TOOL_REGISTRY, TOOL_REGISTRY, VIEW_ONLY_TOOLS
 from aimbat._tui.modals import (
@@ -38,12 +45,14 @@ from aimbat._tui.modals import (
     InteractiveToolsModal,
     NoProjectModal,
     ParametersModal,
+    PhaseSelectModal,
     SchemaStaleModal,
     SnapshotCommentModal,
     SnapshotDetailsModal,
     ToolLaunchResult,
 )
 from aimbat.core import (
+    AmbiguousPhaseError,
     RunSummary,
     build_iccs_from_snapshot,
     create_project,
@@ -51,23 +60,26 @@ from aimbat.core import (
     get_current_revision,
     upgrade_project,
 )
-from aimbat.core._migrations import SchemaMismatchError, _build_staleness_warning
+from aimbat.core._migrations import SchemaMismatchError, _build_staleness_error
 from aimbat.core._project import _project_exists
-from aimbat.db import engine
+from aimbat.db import engine, stale_schema_allowed
 from aimbat.io import (
     DATATYPE_SUFFIXES,
     DataType,
     supports_event_creation,
+    supports_pick_records_reading,
     supports_seismogram_creation,
     supports_station_creation,
 )
 from aimbat.logger import logger
 from aimbat.models import (
     AimbatEvent,
-    AimbatEventParametersBase,
-    AimbatSeismogram,
+    AimbatPhase,
+    AimbatPhaseParametersBase,
+    AimbatSeismogramParameters,
     AimbatSnapshot,
     AimbatStation,
+    phase_label,
 )
 from aimbat.plot import plot_matrix_image, plot_seismograms, plot_stack
 from aimbat.types import SeismogramParameter
@@ -80,6 +92,31 @@ _DEFAULT_THEME = settings.tui_dark_theme
 _LIGHT_THEME = settings.tui_light_theme
 
 _MAIN_TABS = {"tab-project", "tab-seismograms", "tab-snapshots"}
+
+# Bindings that change, replace or read the ICCS instance an alignment
+# worker is changing.
+_BLOCKED_WHILE_ALIGNING = frozenset(
+    {
+        "add_data",
+        "new_snapshot",
+        "open_align",
+        "open_interactive_tools",
+        "open_parameters",
+        "select_phase",
+    }
+)
+
+# Row actions that only read the database, allowed while an alignment runs.
+# Any other row action is refused until it ends.
+_ROW_ACTIONS_WHILE_ALIGNING = frozenset(
+    {
+        "preview_image",
+        "preview_stack",
+        "save_results",
+        "show_details",
+        "view_seismograms",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +140,8 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
 
     BINDINGS = [
         Binding("i", "add_data", "Add Data", show=True),
-        Binding("p", "open_parameters", "Parameters", show=True),
+        Binding("p", "select_phase", "Phase", show=True),
+        Binding("P", "open_parameters", "Parameters", show=True),
         Binding("t", "open_interactive_tools", "Tools", show=True),
         Binding("a", "open_align", "Align", show=True),
         Binding("n", "new_snapshot", "New Snapshot", show=True),
@@ -134,28 +172,32 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         If no project exists in the current directory, prompts to create
         one. If a project exists but its database schema is out of date,
         prompts to upgrade before entry is allowed. Otherwise creates the
-        ICCS instance for the current event (if any) and populates all
+        ICCS instance for the current phase (if any) and populates all
         panels. Also starts the periodic ICCS staleness check.
         """
         self._init_iccs_lifecycle()
         self._current_event_id: uuid.UUID | None = None
+        self._current_phase: PhaseKey | None = None
         self._active_tab: str = "tab-project"
 
         self.theme = _DEFAULT_THEME
 
         logger.info("TUI started.")
-        if not _project_exists(engine):
+        with stale_schema_allowed():
+            exists = _project_exists(engine)
+            stale = (
+                _build_staleness_error(get_current_revision(engine)) if exists else None
+            )
+        if not exists:
             self.push_screen(NoProjectModal(), self._on_no_project_modal)
+        elif stale is not None:
+            self.push_screen(
+                SchemaStaleModal(str(stale), stale.upgradeable),
+                self._on_schema_stale_modal,
+            )
         else:
-            warning = _build_staleness_warning(get_current_revision(engine))
-            if warning is not None:
-                self.push_screen(
-                    SchemaStaleModal(str(warning), warning.upgradeable),
-                    self._on_schema_stale_modal,
-                )
-            else:
-                self._create_iccs()
-                self.refresh_all()
+            self._create_iccs()
+            self.refresh_all()
 
     def _on_no_project_modal(self, create: bool | None) -> None:
         """Handle the result of `NoProjectModal`.
@@ -193,7 +235,8 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
 
         logger.info("User chose to upgrade the project database.")
         try:
-            upgrade_project(engine)
+            with stale_schema_allowed():
+                upgrade_project(engine)
         except SchemaMismatchError as exc:
             logger.error(f"Automatic upgrade failed: {exc}")
             self.exit(return_code=1, message=str(exc))
@@ -233,8 +276,14 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         Returns:
             Whether the action is currently available.
         """
+        if self._iccs_lifecycle.aligning and action in _BLOCKED_WHILE_ALIGNING:
+            return False
         if action == "add_data":
             return self._active_tab == "tab-project"
+        if action == "select_phase":
+            return self._current_event_id is not None and not isinstance(
+                self.screen, ModalScreen
+            )
         if action == "new_snapshot":
             return (
                 self._active_tab == "tab-seismograms"
@@ -284,7 +333,23 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             if event is not None:
                 return event
             self._current_event_id = None
+            self._current_phase = None
         raise NoResultFound("No event selected")
+
+    def _get_current_phase(self, session: Session) -> AimbatPhase:
+        """Return the selected phase of the current event.
+
+        Without a selected phase, returns the event's only phase.
+
+        Raises:
+            NoResultFound: If no event is selected, or it has no phase of
+                the selected name and component, or no phase at all.
+            AmbiguousPhaseError: If no phase is selected and the event has
+                several phases.
+        """
+        return resolve_key(
+            session, self._get_current_event(session).id, self._current_phase
+        )
 
     # ------------------------------------------------------------------
     # Suspend helper
@@ -348,14 +413,32 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         """
         self.refresh_bindings()
         with Session(engine) as session:
-            self._refresh_event_bar(session)
-            self.query_one(ProjectPanel).refresh_data(session, self._current_event_id)
-            self.query_one(SeismogramPanel).refresh_data(
-                session, self._current_event_id, self._iccs_lifecycle.bound
+            phase = self._resolved_phase(session)
+            event_id = None if phase is None else phase.event_id
+            phase_id = None if phase is None else phase.id
+            key = None if phase is None else (phase.name, phase.component)
+            self._refresh_event_bar(session, phase)
+            self.query_one(ProjectPanel).refresh_data(
+                session, self._current_event_id, key
             )
-            self.query_one(SnapshotPanel).refresh_data(session, self._current_event_id)
+            # While an alignment changes the instance, the table shows the
+            # stored CC values instead of reading it.
+            bound = (
+                None if self._iccs_lifecycle.aligning else self._iccs_lifecycle.bound
+            )
+            self.query_one(SeismogramPanel).refresh_data(
+                session, event_id, phase_id, bound
+            )
+            self.query_one(SnapshotPanel).refresh_data(session, event_id, phase_id)
 
-    def _refresh_event_bar(self, session: Session) -> None:
+    def _resolved_phase(self, session: Session) -> AimbatPhase | None:
+        """Return the current phase, or `None` while there is none to process."""
+        try:
+            return self._get_current_phase(session)
+        except (NoResultFound, AmbiguousPhaseError):
+            return None
+
+    def _refresh_event_bar(self, session: Session, phase: AimbatPhase | None) -> None:
         """Update the status bar with the current event's time, location and ICCS status.
 
         Shows a prompt to select an event or add data when no event is
@@ -364,19 +447,28 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
 
         Args:
             session: Database session to read the current event with.
+            phase: The current phase, or `None` while there is none.
         """
         bar = self.query_one("#event-bar", Static)
         try:
             event = self._get_current_event(session)
-            iccs_status = (
-                " ● ICCS ready" if self._iccs_lifecycle.ready else " ○ no ICCS"
-            )
+            if self._iccs_lifecycle.aligning:
+                iccs_status = " ◐ aligning"
+            elif self._iccs_lifecycle.ready:
+                iccs_status = " ● ICCS ready"
+            else:
+                iccs_status = " ○ no ICCS"
             time_str = fmt_timestamp(event.time) if event.time else "unknown"
             lat = f"{event.latitude:.3f}°"
             lon = f"{event.longitude:.3f}°"
+            phase_str = (
+                phase_label(phase.name, phase.component)
+                if phase is not None
+                else "[yellow]select a phase (p)[/yellow]"
+            )
             bar.update(
-                f"▶ {time_str}  |  {lat}, {lon}  [dim]{iccs_status}  switch "
-                + "events on the Project tab[/dim]"
+                f"▶ {time_str}  |  {lat}, {lon}  |  {phase_str}  [dim]{iccs_status}  "
+                + "switch events on the Project tab[/dim]"
             )
         except NoResultFound:
             has_events = session.exec(select(AimbatEvent)).first() is not None
@@ -439,6 +531,13 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             item_id: ID of the row's underlying database entity.
             action: Action key chosen, or `None` if the menu was cancelled.
         """
+        if (
+            self._iccs_lifecycle.aligning
+            and action is not None
+            and action not in _ROW_ACTIONS_WHILE_ALIGNING
+        ):
+            self.notify("Alignment running: wait for it to finish", severity="warning")
+            return
         if action == "delete":
             self._confirm_delete(tab, item_id)
         elif action == "select":
@@ -459,22 +558,111 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             self._reset_seismogram_parameters(item_id)
 
     def _select_event(self, item_id: str) -> None:
-        """Make the given event the active event and rebuild its ICCS instance."""
+        """Make the given event the active event and rebuild its ICCS instance.
+
+        The current phase, whether selected or the previous event's only
+        phase, is kept if the event has a phase of that name and component.
+        Otherwise the event's only phase of that name is selected, if there
+        is one. An event with several phases and no kept phase opens the
+        phase picker before any instance is built.
+        """
         logger.debug(f"User selected event {item_id[:8]}.")
-        self._current_event_id = uuid.UUID(item_id)
+        event_id = uuid.UUID(item_id)
+        with Session(engine) as session:
+            previous = self._resolved_phase(session)
+            keys = phase_keys(session, event_id)
+        carried = (
+            self._current_phase
+            if previous is None
+            else (previous.name, previous.component)
+        )
+        self._current_event_id = event_id
+        self._current_phase = carry_key(carried, keys)
+        self.notify("Event selected", timeout=2)
+        if self._current_phase is None and len(keys) > 1:
+            self._iccs_lifecycle.clear()
+            self.refresh_all()
+            self.push_screen(PhaseSelectModal(event_id), self._on_phase_chosen)
+            return
         self._create_iccs()
         self.refresh_all()
-        self.notify("Event selected", timeout=2)
+
+    def action_select_phase(self) -> None:
+        """Open the phase picker for the active event."""
+        if self._current_event_id is None or isinstance(self.screen, ModalScreen):
+            return
+        with Session(engine) as session:
+            if not phase_keys(session, self._current_event_id):
+                self.notify("The event has no phases.", severity="warning")
+                return
+            phase = self._resolved_phase(session)
+        self.push_screen(
+            PhaseSelectModal(
+                self._current_event_id, None if phase is None else phase.id
+            ),
+            self._on_phase_chosen,
+        )
+
+    def _on_phase_chosen(self, phase_id: str | None) -> None:
+        """Make the chosen phase the current phase and rebuild its ICCS instance.
+
+        Args:
+            phase_id: ID of the chosen phase, or `None` if none was chosen.
+        """
+        if phase_id is None:
+            return
+        with Session(engine) as session:
+            current = self._resolved_phase(session)
+            chosen = session.get(AimbatPhase, uuid.UUID(phase_id))
+            if chosen is None:
+                return
+            key = (chosen.name, chosen.component)
+        label = phase_label(*key)
+        logger.debug(f"User selected phase {label}.")
+        self._current_phase = key
+        if (
+            current is not None
+            and current.id == chosen.id
+            and self._iccs_lifecycle.ready
+        ):
+            return
+        self._create_iccs()
+        self.refresh_all()
+        self.notify(f"Phase {label} selected", timeout=2)
 
     def _toggle_event_completed(self, item_id: str) -> None:
-        """Flip the `completed` flag on the given event's parameters."""
+        """Flip the `completed` flag of a phase of the given event.
+
+        Uses the selected phase for the active event and the only phase for
+        any other event. Another event with several phases opens the phase
+        picker for that event first.
+        """
         logger.debug(f"User toggled completed flag for event {item_id[:8]}.")
-        try:
-            actions.toggle_event_completed(uuid.UUID(item_id))
-            self.refresh_all()
-            self.notify("Completed flag toggled", timeout=2)
-        except Exception as exc:
-            self.notify(str(exc), severity="error")
+        event_id = uuid.UUID(item_id)
+        key = self._current_phase if event_id == self._current_event_id else None
+
+        def toggle(phase_id: uuid.UUID | None) -> None:
+            try:
+                if phase_id is None:
+                    with Session(engine) as session:
+                        phase_id = resolve_key(session, event_id, key).id
+                actions.toggle_phase_completed(phase_id)
+                self.refresh_all()
+                self.notify("Completed flag toggled", timeout=2)
+            except Exception as exc:
+                self.notify(str(exc), severity="error")
+
+        with Session(engine) as session:
+            phase_count = len(phase_keys(session, event_id))
+        if key is None and phase_count > 1:
+
+            def on_chosen(chosen: str | None) -> None:
+                if chosen is not None:
+                    toggle(uuid.UUID(chosen))
+
+            self.push_screen(PhaseSelectModal(event_id), on_chosen)
+            return
+        toggle(None)
 
     def _view_seismograms(self, tab: str, item_id: str) -> None:
         """Suspend the TUI and show a matplotlib plot of seismograms for an event or station.
@@ -518,11 +706,14 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         try:
             seis_uuid = uuid.UUID(item_id)
             with Session(engine) as session:
-                seis = session.get(AimbatSeismogram, seis_uuid)
-                if seis is None:
-                    raise ValueError(f"Seismogram {item_id} not found")
-                new_value = not getattr(seis.parameters, param)
-            actions.set_seismogram_parameters([seis_uuid], {param: new_value})
+                phase_id = self._get_current_phase(session).id
+                parameters = session.exec(
+                    select(AimbatSeismogramParameters)
+                    .where(AimbatSeismogramParameters.phase_id == phase_id)
+                    .where(AimbatSeismogramParameters.seismogram_id == seis_uuid)
+                ).one()
+                new_value = not getattr(parameters, param)
+            actions.set_seismogram_parameters(phase_id, [seis_uuid], {param: new_value})
             bound = self._iccs_lifecycle.bound
             if bound is not None:
                 for iccs_seis in bound.iccs.seismograms:
@@ -537,6 +728,8 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             # panel's quality readouts drop them.
             self.refresh_all()
             self.notify(f"{param} toggled", timeout=2)
+        except AmbiguousPhaseError as exc:
+            self.notify(several_phases_notice(exc), severity="warning")
         except Exception as exc:
             self.notify(str(exc), severity="error")
 
@@ -544,9 +737,14 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         """Reset a seismogram's processing parameters to their defaults."""
         logger.debug(f"User reset parameters for seismogram {item_id[:8]}.")
         try:
-            actions.reset_seismogram_parameters([uuid.UUID(item_id)])
+            seis_uuid = uuid.UUID(item_id)
+            with Session(engine) as session:
+                phase_id = self._get_current_phase(session).id
+            actions.reset_seismogram_parameters(phase_id, [seis_uuid])
             self.refresh_all()
             self.notify("Seismogram parameters reset", timeout=2)
+        except AmbiguousPhaseError as exc:
+            self.notify(several_phases_notice(exc), severity="warning")
         except Exception as exc:
             self.notify(str(exc), severity="error")
 
@@ -578,6 +776,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                     actions.delete_events([uuid.UUID(item_id)])
                     if self._current_event_id == uuid.UUID(item_id):
                         self._current_event_id = None
+                        self._current_phase = None
                         self._iccs_lifecycle.clear()
                     self.refresh_all()
                     self.notify("Event deleted", timeout=2)
@@ -605,17 +804,17 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         self.push_screen(ConfirmModal(msg), on_confirm)
 
     def _show_snapshot_details(self, snap_id: str) -> None:
-        """Open a modal listing the event parameters captured in a snapshot."""
+        """Open a modal listing the phase parameters captured in a snapshot."""
         try:
             with Session(engine) as session:
                 snap = session.get(AimbatSnapshot, uuid.UUID(snap_id))
                 if snap is None:
                     return
-                data = snap.event_parameters_snapshot.model_dump(mode="json")
+                data = snap.phase_parameters_snapshot.model_dump(mode="json")
             rows: list[tuple[str, str]] = []
-            for attr in AimbatEventParametersBase.model_fields:
-                title = tui_display_title(AimbatEventParametersBase, attr)
-                display = str(tui_cell(AimbatEventParametersBase, title, data[attr]))
+            for attr in AimbatPhaseParametersBase.model_fields:
+                title = tui_display_title(AimbatPhaseParametersBase, attr)
+                display = str(tui_cell(AimbatPhaseParametersBase, title, data[attr]))
                 rows.append((title, display))
             self.push_screen(SnapshotDetailsModal(f"Snapshot  {snap_id[:8]}", rows))
         except Exception as exc:
@@ -670,7 +869,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             logger.exception(f"Snapshot preview failed: {exc}")
 
     def _confirm_rollback(self, snap_id: str) -> None:
-        """Show a confirmation dialog, then roll the active event back to a snapshot if confirmed."""
+        """Show a confirmation dialog, then roll the current phase back to a snapshot if confirmed."""
 
         def on_confirm(confirmed: bool | None) -> None:
             if not confirmed:
@@ -694,17 +893,21 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
     # ------------------------------------------------------------------
 
     def action_open_parameters(self) -> None:
-        """Open the parameters modal for the current event, recreating ICCS if changed."""
+        """Open the parameters modal for the current phase, recreating ICCS if changed."""
         logger.debug("User opened parameters modal.")
         try:
             with Session(engine) as session:
-                event = self._get_current_event(session)
-                event_id = event.id
+                phase_id = self._get_current_phase(session).id
         except NoResultFound:
+            if self._drop_missing_phase():
+                return
             self.notify(
                 "No event selected: select one on the Project tab",
                 severity="warning",
             )
+            return
+        except AmbiguousPhaseError as exc:
+            self.notify(several_phases_notice(exc), severity="warning")
             return
 
         def on_close(changed: bool | None) -> None:
@@ -713,7 +916,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                 self._create_iccs()
                 self.refresh_all()
 
-        self.push_screen(ParametersModal(event_id), on_close)
+        self.push_screen(ParametersModal(phase_id), on_close)
 
     def action_add_data(self) -> None:
         """Prompt for a data type, then a data source, and add it to the project."""
@@ -723,13 +926,13 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             if supports_station_creation(dt)
             or supports_event_creation(dt)
             or supports_seismogram_creation(dt)
+            or supports_pick_records_reading(dt)
         ]
 
         def on_type(selected: str | None) -> None:
             if selected is None:
                 return
             data_type = DataType(selected)
-            suffixes = DATATYPE_SUFFIXES[data_type]
             label = data_type.name.replace("_", " ")
 
             def on_file(path: Path | None) -> None:
@@ -739,17 +942,8 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                     result = actions.add_data([path], data_type)
                     logger.info(f"User added data file: {path}.")
                     self.notify(f"Added: {path.name}", severity="information")
-                    if result.snapshotted_event_ids:
-                        n = len(result.snapshotted_event_ids)
-                        self.notify(
-                            f"Snapshotted {n} event{'' if n == 1 else 's'}",
-                            severity="information",
-                        )
-                    for event_id, error in result.snapshot_failures:
-                        self.notify(
-                            f"Could not create an automatic snapshot for event {event_id}: {error}",
-                            severity="warning",
-                        )
+                    for warning in result.warnings:
+                        self.notify(warning, severity="warning")
                     self.refresh_all()
                 except Exception as exc:
                     logger.exception(f"Failed to add data file {path}: {exc}")
@@ -760,7 +954,10 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                     ".",
                     title=f"Add {label}",
                     filters=Filters(
-                        (f"{label} files", lambda p: p.suffix.lower() in suffixes),
+                        (
+                            f"{label} files",
+                            lambda p: p.suffix.lower() in DATATYPE_SUFFIXES[data_type],
+                        ),
                         ("All files", lambda _: True),
                     ),
                 ),
@@ -814,9 +1011,6 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         )
 
         try:
-            with Session(engine) as session:
-                event_id = self._get_current_event(session).id
-
             # No session is held across the tool: it blocks for as long as its
             # plot window is open, and opens a short-lived one of its own
             # afterwards if it has something to save.
@@ -824,10 +1018,10 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                 if is_causal_tool:
                     assert causal is not None
                     CAUSAL_TOOL_REGISTRY[tool][1](
-                        event_id, iccs, context, all_seis, causal
+                        bound.phase_id, iccs, context, all_seis, causal
                     )
                 else:
-                    TOOL_REGISTRY[tool][1](event_id, iccs, context, all_seis)
+                    TOOL_REGISTRY[tool][1](bound.phase_id, iccs, context, all_seis)
         except KeyboardInterrupt:
             self.notify(f"{label} cancelled", timeout=2)
             return
@@ -864,14 +1058,17 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             if bound is None:
                 self.notify("ICCS not ready: please wait", severity="warning")
                 return
-            self._run_align_tool(bound.event_id, *result)
+            if not self._iccs_lifecycle.start_aligning():
+                return
+            self.refresh_all()
+            self._run_align_tool(bound.phase_id, *result)
 
         self.push_screen(AlignModal(), on_result)
 
     @work(thread=True)
     def _run_align_tool(
         self,
-        event_id: uuid.UUID,
+        phase_id: uuid.UUID,
         algorithm: str,
         autoflip: bool,
         autoselect: bool,
@@ -879,17 +1076,13 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
     ) -> None:
         """Run ICCS or MCCC in a background thread and post the result to the main thread.
 
-        Note:
-            The run mutates the event's cached ICCS instance, normally the
-            one the TUI holds, in place on this worker thread. Nothing
-            prevents the main thread's 5s staleness poll or a panel refresh
-            from reading it (or replacing it via `_create_iccs()`)
-            concurrently - there is no lock. Not currently known to cause a
-            visible failure in practice, but a torn read is possible while
-            an alignment is in flight.
+        The run changes the phase's cached ICCS instance in place. The
+        caller sets `IccsLifecycle.aligning` first, which keeps the main
+        thread from reading or replacing the instance until
+        `_end_alignment` clears it, once this thread is done.
 
         Args:
-            event_id: ID of the event to align.
+            phase_id: ID of the phase to align.
             algorithm: Either `"iccs"` or `"mccc"`.
             autoflip: Whether ICCS should automatically flip polarity-reversed
                 seismograms.
@@ -902,39 +1095,56 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             f"Alignment worker starting: algorithm={algorithm!r}, autoflip="
             + f"{autoflip!r}, autoselect={autoselect!r}, all_seis={all_seis!r}."
         )
-        summary = RunSummary("Alignment complete", warning=False)
         try:
-            if algorithm == "iccs":
-                summary = actions.run_iccs(
-                    event_id, autoflip=autoflip, autoselect=autoselect
-                ).summary
-            elif algorithm == "mccc":
-                summary = actions.run_mccc(event_id, all_seismograms=all_seis).summary
-        except Exception as exc:
-            logger.exception(f"Alignment worker error ({algorithm}): {exc}")
-            self.call_from_thread(self.notify, str(exc), severity="error")
-            return
-        self.call_from_thread(
-            self._post_align_complete,
-            summary.message,
-            "warning" if summary.warning else "information",
-        )
+            summary = RunSummary("Alignment complete", warning=False)
+            try:
+                if algorithm == "iccs":
+                    summary = actions.run_iccs(
+                        phase_id, autoflip=autoflip, autoselect=autoselect
+                    ).summary
+                elif algorithm == "mccc":
+                    summary = actions.run_mccc(
+                        phase_id, all_seismograms=all_seis
+                    ).summary
+            except Exception as exc:
+                logger.exception(f"Alignment worker error ({algorithm}): {exc}")
+                self.call_from_thread(self.notify, str(exc), severity="error")
+                return
+            self.call_from_thread(
+                self._post_align_complete,
+                summary.message,
+                "warning" if summary.warning else "information",
+            )
+        finally:
+            # Ended from this thread, not from the worker's state: Textual
+            # marks a cancelled thread worker CANCELLED while the thread runs.
+            with suppress(RuntimeError):  # The app has already exited.
+                self.call_from_thread(self._end_alignment)
 
     def _post_align_complete(
         self, msg: str, severity: Literal["information", "warning", "error"]
     ) -> None:
-        """Refresh all panels and show the alignment result notification.
+        """Show the alignment result notification.
 
         Args:
             msg: Notification text.
             severity: Notification severity level.
         """
-        self.refresh_all()
         # About 25 characters a second, so a multi-sentence summary stays readable.
         self.notify(msg, severity=severity, timeout=max(4, len(msg) / 25))
 
+    def _end_alignment(self) -> None:
+        """End the alignment guard once the align worker's thread is done.
+
+        Then checks the phase for changes made meanwhile and refreshes every
+        panel.
+        """
+        self._iccs_lifecycle.finish_aligning()
+        if not self._check_iccs_staleness():
+            self.refresh_all()
+
     def action_new_snapshot(self) -> None:
-        """Prompt for an optional comment and create a snapshot of the current event's parameters."""
+        """Prompt for an optional comment and create a snapshot of the current phase."""
 
         def on_comment(comment: str | None) -> None:
             if comment is None:
@@ -942,10 +1152,12 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             try:
                 logger.info(f"User creating snapshot with comment={comment!r}.")
                 with Session(engine) as session:
-                    event_id = self._get_current_event(session).id
-                actions.create_snapshot(event_id, comment or None)
+                    phase_id = self._get_current_phase(session).id
+                actions.create_snapshot(phase_id, comment or None)
                 self.refresh_all()
                 self.notify("Snapshot created", timeout=2)
+            except AmbiguousPhaseError as exc:
+                self.notify(several_phases_notice(exc), severity="warning")
             except Exception as exc:
                 logger.exception(f"Snapshot creation failed: {exc}")
                 self.notify(str(exc), severity="error")

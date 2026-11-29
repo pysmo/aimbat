@@ -4,6 +4,10 @@ Reads and writes seismogram data from SAC files via `pysmo`, and creates
 `AimbatStation`, `AimbatEvent`, and `AimbatSeismogram` model instances from
 SAC file metadata.
 
+The picks of a SAC file are its `a` and `t0` to `t9` headers. A pick is
+named by the label in its `k` header (`ka`, `kt0`, ...). An unlabelled `a`
+is P, and an unlabelled `t` header has no name.
+
 This module registers its capabilities with the I/O dispatch layer on import,
 so importing it is sufficient to enable SAC support.
 """
@@ -18,11 +22,11 @@ import numpy.typing as npt
 
 from pysmo.classes import SAC
 
-from aimbat import settings
 from aimbat.logger import logger
 
 from ._base import (
     SeismogramReadContext,
+    SourcePick,
     SourceRecords,
     SourceRecordsRequest,
     event_creator,
@@ -42,7 +46,6 @@ if TYPE_CHECKING:
 __all__ = [
     "create_event_from_sacfile",
     "create_seismogram_from_sacfile",
-    "create_seismogram_from_sacfile_and_pick_header",
     "create_station_from_sacfile",
     "read_records_from_sacfile",
     "read_seismogram_data_from_sacfile",
@@ -113,38 +116,33 @@ def _station_from_sac(sac: SAC) -> AimbatStation:
 def _event_from_sac(sac: SAC) -> AimbatEvent:
     """Build an `AimbatEvent` from an already-read SAC file."""
 
-    from aimbat.models import AimbatEvent, AimbatEventParameters
+    from aimbat.models import AimbatEvent
 
-    return AimbatEvent.model_validate(
-        sac.event, update={"parameters": AimbatEventParameters()}
-    )
+    return AimbatEvent.model_validate(sac.event)
 
 
-def _seismogram_from_sac(sac: SAC, sac_pick_header: str) -> AimbatSeismogram:
-    """Build an `AimbatSeismogram` from an already-read SAC file.
+def _seismogram_from_sac(sac: SAC) -> AimbatSeismogram:
+    """Build an `AimbatSeismogram` from an already-read SAC file."""
 
-    Raises:
-        ValueError: If `sac_pick_header` is not a SAC pick header, or if the
-            file has no pick stored in it.
-    """
+    from aimbat.models import AimbatSeismogram
 
-    from aimbat.models import AimbatSeismogram, AimbatSeismogramParameters
+    return AimbatSeismogram.model_validate(sac.seismogram)
 
-    if not hasattr(sac.timestamps, sac_pick_header):
-        raise ValueError(
-            f"{sac_pick_header!r} is not a SAC pick header. Point the "
-            + "sac_pick_header setting (AIMBAT_SAC_PICK_HEADER) at one that is."
-        )
-    t0 = getattr(sac.timestamps, sac_pick_header)
-    if t0 is None:
-        raise ValueError(
-            f"No initial pick found in SAC header {sac_pick_header!r}. Either add "
-            + "the pick, or point the sac_pick_header setting "
-            + "(AIMBAT_SAC_PICK_HEADER) at a header that has one."
-        )
-    return AimbatSeismogram.model_validate(
-        sac.seismogram, update={"t0": t0, "parameters": AimbatSeismogramParameters()}
-    )
+
+_PICK_HEADERS = ("a", *(f"t{i}" for i in range(10)))
+
+
+def _picks_from_sac(sac: SAC) -> tuple[SourcePick, ...]:
+    """Return the picks of an already-read SAC file."""
+    picks = []
+    for header in _PICK_HEADERS:
+        time = getattr(sac.timestamps, header)
+        if time is None:
+            continue
+        label = (getattr(sac.native, f"k{header}") or "").strip()
+        name = label or ("P" if header == "a" else None)
+        picks.append(SourcePick(phase_name=name, time=time, field=header))
+    return tuple(picks)
 
 
 @source_records_reader(DataType.SAC)
@@ -156,11 +154,6 @@ def read_records_from_sacfile(request: SourceRecordsRequest) -> SourceRecords:
 
     Returns:
         The requested records.
-
-    Raises:
-        ValueError: If a seismogram is wanted and the configured
-            `sac_pick_header` is not a SAC pick header, or the file has no
-            pick stored in it.
     """
 
     logger.debug(f"Reading records from {request.sourcename}.")
@@ -169,11 +162,9 @@ def read_records_from_sacfile(request: SourceRecordsRequest) -> SourceRecords:
     return SourceRecords(
         station=_station_from_sac(sac) if request.station else None,
         event=_event_from_sac(sac) if request.event else None,
-        seismogram=(
-            _seismogram_from_sac(sac, settings.sac_pick_header)
-            if request.seismogram
-            else None
-        ),
+        seismogram=_seismogram_from_sac(sac) if request.seismogram else None,
+        picks=_picks_from_sac(sac) if request.picks else (),
+        end_time=sac.seismogram.end_time if request.picks else None,
     )
 
 
@@ -209,31 +200,9 @@ def create_event_from_sacfile(sacfile: str | PathLike[str]) -> AimbatEvent:
     return _event_from_sac(SAC.from_file(sacfile))
 
 
-def create_seismogram_from_sacfile_and_pick_header(
-    sacfile: str | PathLike[str], sac_pick_header: str
-) -> AimbatSeismogram:
-    """Create an `AimbatSeismogram` instance from a SAC file.
-
-    Args:
-        sacfile: Name of the SAC file.
-        sac_pick_header: SAC header to use as t0 in AIMBAT.
-
-    Returns:
-        A new `AimbatSeismogram` instance, with `t0` set from `sac_pick_header`.
-
-    Raises:
-        ValueError: If `sac_pick_header` is not a SAC pick header, or if the
-            file has no pick stored in it.
-    """
-
-    logger.debug(f"Reading seismogram metadata from {sacfile}.")
-
-    return _seismogram_from_sac(SAC.from_file(sacfile), sac_pick_header)
-
-
 @seismogram_creator(DataType.SAC)
 def create_seismogram_from_sacfile(sacfile: str | PathLike[str]) -> AimbatSeismogram:
-    """Create an `AimbatSeismogram` instance from a SAC file, using the configured pick header.
+    """Create an `AimbatSeismogram` instance from a SAC file.
 
     Args:
         sacfile: Name of the SAC file.
@@ -241,6 +210,7 @@ def create_seismogram_from_sacfile(sacfile: str | PathLike[str]) -> AimbatSeismo
     Returns:
         A new `AimbatSeismogram` instance.
     """
-    return create_seismogram_from_sacfile_and_pick_header(
-        sacfile, settings.sac_pick_header
-    )
+
+    logger.debug(f"Reading seismogram metadata from {sacfile}.")
+
+    return _seismogram_from_sac(SAC.from_file(sacfile))

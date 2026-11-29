@@ -29,5 +29,10 @@
     iccs_events_dir=$(uv run python -c "from testkit.fixtures import ICCS_EVENTS_DIR; print(ICCS_EVENTS_DIR)")
 
     uv run aimbat data add "$iccs_events_dir"/*/*.BHZ --no-progress
+
+    event_ids=$(uv run aimbat event dump | uv run python -c "import json, sys; print(*(e['id'] for e in json.load(sys.stdin)))")
+    for event_id in $event_ids; do
+      uv run aimbat phase add P Z --event-id "$event_id"
+    done
   '';
 }

@@ -7,7 +7,11 @@ import pytest
 from pandas import Timestamp
 from pydantic import ValidationError
 
-from aimbat.io.json import create_event_from_json, create_station_from_json
+from aimbat.io.json import (
+    create_event_from_json,
+    create_station_from_json,
+    read_picks_from_json,
+)
 from aimbat.models import AimbatEvent, AimbatStation
 
 _STATION_DATA: dict[str, str | float] = {
@@ -154,15 +158,6 @@ class TestCreateEventFromJson:
         assert event.longitude == _EVENT_DATA["longitude"]
         assert event.depth == _EVENT_DATA["depth"]
 
-    def test_has_parameters(self, event_json: Path) -> None:
-        """Verifies that the created event has initialised parameters.
-
-        Args:
-            event_json: Path to a valid JSON event file.
-        """
-        event = create_event_from_json(event_json)
-        assert event.parameters is not None
-
     def test_missing_required_field_raises(self, tmp_path: Path) -> None:
         """Verifies that a JSON file missing required fields raises ValidationError.
 
@@ -182,3 +177,57 @@ class TestCreateEventFromJson:
         """
         with pytest.raises(FileNotFoundError):
             create_event_from_json(tmp_path / "missing.json")
+
+
+_PICK_DATA: dict[str, str] = {
+    "network": "IU",
+    "station": "ANMO",
+    "location": "00",
+    "channel": "BHZ",
+    "event_time": "2020-01-01T00:00:00Z",
+    "phase": "P",
+    "time": "2020-01-01T00:06:40.5Z",
+}
+
+
+class TestReadPicksFromJson:
+    def test_entries_become_pick_records(self, tmp_path: Path) -> None:
+        path = tmp_path / "picks.json"
+        path.write_text(json.dumps([_PICK_DATA, dict(_PICK_DATA, phase="S")]))
+        first, second = read_picks_from_json(str(path))
+        assert (first.network, first.station, first.location, first.channel) == (
+            "IU",
+            "ANMO",
+            "00",
+            "BHZ",
+        )
+        assert first.event_time == Timestamp("2020-01-01T00:00:00Z")
+        assert first.pick.phase_name == "P"
+        assert first.pick.time == Timestamp("2020-01-01T00:06:40.5Z")
+        assert (first.pick.field, second.pick.field) == ("entry 0", "entry 1")
+        assert second.pick.phase_name == "S"
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            {k: v for k, v in _PICK_DATA.items() if k != "phase"},
+            dict(_PICK_DATA, extra="x"),
+            dict(_PICK_DATA, phase=""),
+            dict(_PICK_DATA, channel="BH"),
+            dict(_PICK_DATA, time="2020-01-01T00:06:40"),
+        ],
+        ids=["no-phase", "extra-field", "empty-phase", "no-component", "naive-time"],
+    )
+    def test_invalid_entry_is_refused(
+        self, tmp_path: Path, entry: dict[str, str]
+    ) -> None:
+        path = tmp_path / "picks.json"
+        path.write_text(json.dumps([entry]))
+        with pytest.raises(ValidationError):
+            read_picks_from_json(str(path))
+
+    def test_object_instead_of_list_is_refused(self, tmp_path: Path) -> None:
+        path = tmp_path / "picks.json"
+        path.write_text(json.dumps(_PICK_DATA))
+        with pytest.raises(ValidationError):
+            read_picks_from_json(str(path))

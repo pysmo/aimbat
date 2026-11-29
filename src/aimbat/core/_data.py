@@ -1,498 +1,629 @@
-"""Add data sources to an AIMBAT project, creating and linking station, event, and seismogram records."""
+"""Add data sources to an AIMBAT project.
 
+Each data source supplies what its data type can: a station, an event, a
+seismogram and initial picks, or only initial picks for seismograms already
+in the project. Stations, events and seismograms already in the project are
+reused, and initial picks are written by (seismogram, phase name), the later
+command winning. Nothing is deleted. A
+data source that the models cannot represent is refused, and the whole call
+with it.
+"""
+
+import math
 import os
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from pandas import Timedelta
+import numpy as np
+from pandas import Timedelta, Timestamp
+from pydantic import TypeAdapter
+from sqlalchemy import func
 from sqlalchemy.exc import NoResultFound
-from sqlalchemy.orm import SessionTransaction
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
-from pysmo import Event, MiniStationCode, Station
-from pysmo.lib.io import write_mseed
-from pysmo.tools.iccs import IccsSeismogram
+from pysmo.tools.azdist import distance
 
 from aimbat import settings
 from aimbat.io import (
     DataType,
+    PickRecord,
+    SourcePick,
+    read_pick_records,
     read_source_records,
     supports_event_creation,
+    supports_pick_records_reading,
     supports_seismogram_creation,
     supports_station_creation,
 )
 from aimbat.logger import logger
-from aimbat.models._models import (
+from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
-    AimbatEventParameters,
+    AimbatPhase,
+    AimbatPick,
     AimbatSeismogram,
-    AimbatSeismogramParameters,
     AimbatStation,
-    _AimbatDataSourceCreate,
 )
+from aimbat.types import PydanticPhaseName
 from aimbat.utils import check_field_name_flags, dump_models, exception_message
 from aimbat.utils.formatters import fmt_timedelta
 
+from ._phase import create_member_parameters, phase_name_warning
+
 __all__ = [
+    "AddDataReport",
+    "AddedSource",
+    "PickChange",
     "add_data_to_project",
-    "add_seismograms_to_project",
     "dump_data_table",
     "get_data_for_event",
 ]
 
+_FLOAT32_EPS = float(np.finfo(np.float32).eps)
 
-def _warn_on_station_location_mismatch(
-    label: str,
-    new_station: AimbatStation,
-    existing_station: AimbatStation,
+_phase_names = TypeAdapter(list[PydanticPhaseName])
+
+
+@dataclass(frozen=True)
+class PickChange:
+    """An initial pick that a call of `add_data_to_project` stores or moves."""
+
+    seismogram_id: UUID
+    channel: str
+    """Network, station, location and channel codes of the seismogram."""
+    phase_name: str
+    time: Timestamp
+    previous: Timestamp | None
+    """Time stored before the call, or `None` for a new pick."""
+    sourcename: str
+    """Data source the pick was read from."""
+
+
+@dataclass(frozen=True)
+class AddedSource:
+    """A data source with a seismogram, and the records it is linked to."""
+
+    sourcename: str
+    seismogram_id: UUID
+    station_id: UUID
+    event_id: UUID
+
+
+@dataclass
+class AddDataReport:
+    """What a call of `add_data_to_project` did, or would do in a dry run."""
+
+    sources: list[AddedSource] = field(default_factory=list)
+    """Data sources with a seismogram, new or already in the project."""
+    existing_station_ids: set[UUID] = field(default_factory=set)
+    """Stations in the project before the call."""
+    existing_event_ids: set[UUID] = field(default_factory=set)
+    """Events in the project before the call."""
+    existing_seismogram_ids: set[UUID] = field(default_factory=set)
+    """Seismograms in the project before the call."""
+    pick_changes: list[PickChange] = field(default_factory=list)
+    """Initial picks that are new or change time."""
+    warnings: list[str] = field(default_factory=list)
+    """Warnings about the phase names of `pick_changes`."""
+
+
+@dataclass
+class _Batch:
+    """State shared by the data sources of one call."""
+
+    phases: frozenset[str] | None
+    new_seismograms: list[AimbatSeismogram] = field(default_factory=list)
+    picks: dict[tuple[UUID, str], tuple[Timestamp, str]] = field(default_factory=dict)
+    """Picks written so far, with the data source of each, by seismogram and
+    phase name."""
+
+
+def _same(a: float | None, b: float | None) -> bool:
+    """Return whether two coordinates agree within float32 precision."""
+    if a is None or b is None:
+        return a is b
+    return math.isclose(a, b, rel_tol=_FLOAT32_EPS, abs_tol=_FLOAT32_EPS)
+
+
+def _stored_source(session: Session, filters: Sequence[Any]) -> str:
+    """Name a data source of a stored station or event, for messages."""
+    sourcename = session.exec(
+        select(AimbatDataSource.sourcename)
+        .join(AimbatSeismogram)
+        .where(*filters)
+        .limit(1)
+    ).first()
+    return sourcename if sourcename is not None else "an earlier import"
+
+
+def _refuse_moved(
+    what: str,
+    fields: Sequence[str],
+    new: AimbatStation | AimbatEvent,
+    stored: AimbatStation | AimbatEvent,
+    sourcename: str,
+    stored_source: str,
 ) -> None:
-    """Warn if the reused station's location metadata differs from the source's."""
-    if (
-        new_station.latitude != existing_station.latitude
-        or new_station.longitude != existing_station.longitude
-        or new_station.elevation != existing_station.elevation
-    ):
-        logger.warning(
-            f"Station {existing_station.network}.{existing_station.name} matched "
-            + "by name/network/channel/location but has different location "
-            + f"metadata in {label}. The existing record will be used."
+    """Refuse an event whose coordinates differ from the stored record."""
+    moved = _moved_fields(fields, new, stored)
+    if moved:
+        raise ValueError(
+            f"{what} in {sourcename} differs from the one read from "
+            + f"{stored_source}: {moved}."
         )
 
 
 def _link_station(
-    session: Session, new_aimbat_station: AimbatStation, label: str
+    session: Session, new_station: AimbatStation, sourcename: str
 ) -> AimbatStation:
-    """Dedup an already-built AimbatStation against the project, or add it."""
-
-    statement = (
+    """Return the project's station with the codes of `new_station`, or add it."""
+    stored = session.exec(
         select(AimbatStation)
-        .where(AimbatStation.name == new_aimbat_station.name)
-        .where(AimbatStation.network == new_aimbat_station.network)
-        .where(AimbatStation.channel == new_aimbat_station.channel)
-        .where(AimbatStation.location == new_aimbat_station.location)
+        .where(AimbatStation.network == new_station.network)
+        .where(AimbatStation.name == new_station.name)
+        .where(AimbatStation.location == new_station.location)
+        .where(AimbatStation.channel == new_station.channel)
+    ).one_or_none()
+    if stored is None:
+        logger.debug(f"Adding station {new_station.network}.{new_station.name}.")
+        session.add(new_station)
+        return new_station
+    _check_station_moved(
+        new_station,
+        stored,
+        sourcename,
+        _stored_source(session, [AimbatSeismogram.station_id == stored.id]),
     )
-    aimbat_station = session.exec(statement).one_or_none()
-
-    if aimbat_station is None:
-        aimbat_station = new_aimbat_station
-        logger.debug(
-            f"Adding station {aimbat_station.name} - {aimbat_station.network} to "
-            + "project."
-        )
-        session.add(aimbat_station)
-    else:
-        logger.debug(
-            f"Using existing station {aimbat_station.name} - "
-            + f"{aimbat_station.network} instead of adding new one."
-        )
-        _warn_on_station_location_mismatch(label, new_aimbat_station, aimbat_station)
-    return aimbat_station
+    return stored
 
 
-def _format_gap_prefix(
-    label: str,
-    new_event: AimbatEvent,
-    existing_event: AimbatEvent,
-    gap: Timedelta,
-) -> str:
-    """Build the shared origin-time/gap/existing-event sentence fragment."""
-    return (
-        f"{label} has origin time {new_event.time}, {fmt_timedelta(gap)} from "
-        + f"existing event {existing_event.id} ({existing_event.time})"
-    )
-
-
-def _format_reused_near_duplicate_message(
-    label: str,
-    new_event: AimbatEvent,
-    existing_event: AimbatEvent,
-    gap: Timedelta,
-    tolerance: Timedelta,
-) -> str:
-    """Build the noise-band near-duplicate-event reuse message."""
-    prefix = _format_gap_prefix(label, new_event, existing_event, gap)
-    return (
-        f"Near-duplicate event: {prefix}, within the configured "
-        + f"duplicate-detection tolerance ({fmt_timedelta(tolerance)}) but not "
-        + "an exact match. Reusing the existing event; its stored time and "
-        + "location are kept unchanged. Set 'event_duplicate_strict' to treat "
-        + "close origin times as genuinely distinct events instead."
-    )
-
-
-def _warn_on_event_location_mismatch(
-    label: str,
-    new_event: AimbatEvent,
-    existing_event: AimbatEvent,
+def _check_station_moved(
+    new: AimbatStation, stored: AimbatStation, sourcename: str, stored_source: str
 ) -> None:
-    """Warn if the reused event's location metadata differs from the source's."""
-    if (
-        new_event.latitude != existing_event.latitude
-        or new_event.longitude != existing_event.longitude
-        or new_event.depth != existing_event.depth
-    ):
-        logger.warning(
-            f"Event at {existing_event.time} matched by time but has different "
-            + f"location metadata in {label}. The existing record will be used."
+    """Refuse a station placed beyond `settings.station_coordinate_tolerance`.
+
+    Within the tolerance the stored coordinates are kept, and a difference is
+    logged.
+
+    Raises:
+        ValueError: If the station is placed further from the stored one than
+            the tolerance, horizontally or in elevation, or has an elevation
+            where the stored one has none or the other way round.
+    """
+    fields = ("latitude", "longitude", "elevation")
+    if all(_same(getattr(new, name), getattr(stored, name)) for name in fields):
+        return
+    label = f"Station {new.network}.{new.name}.{new.location}.{new.channel}"
+    moved = _moved_fields(fields, new, stored)
+    if (new.elevation is None) != (stored.elevation is None):
+        raise ValueError(
+            f"{label} in {sourcename} differs from the one read from "
+            + f"{stored_source}: {moved}."
         )
-
-
-def _format_ambiguous_gap_message(
-    label: str,
-    new_event: AimbatEvent,
-    existing_event: AimbatEvent,
-    gap: Timedelta,
-    tolerance: Timedelta,
-    raise_tolerance: Timedelta,
-) -> str:
-    """Build the ambiguous-gap-band event-time-conflict message."""
-    prefix = _format_gap_prefix(label, new_event, existing_event, gap)
-    return (
-        f"Event time conflict: {prefix}, too large a gap to be explained by "
-        + "ordinary timestamp precision noise (tolerance "
-        + f"{fmt_timedelta(tolerance)}) but too small to confidently treat as an"
-        + f" unrelated event (raise threshold {fmt_timedelta(raise_tolerance)})."
-        + " This usually indicates a timing problem in the source data; check "
-        + "it before importing. If these are known to be genuinely distinct "
-        + "events, set 'event_duplicate_strict' to skip this check."
+    tolerance = settings.station_coordinate_tolerance
+    horizontal = distance(new, stored)
+    gap = f"{horizontal:.1f} m horizontally"
+    vertical = 0.0
+    if new.elevation is not None and stored.elevation is not None:
+        vertical = abs(new.elevation - stored.elevation)
+        gap += f", {vertical:.1f} m in elevation"
+    if max(horizontal, vertical) > tolerance:
+        raise ValueError(
+            f"{label} in {sourcename} is {gap} from the one read from "
+            + f"{stored_source}, beyond the tolerance of {tolerance:g} m: {moved}."
+        )
+    logger.info(
+        f"{label} in {sourcename} is {gap} from the one read from "
+        + f"{stored_source}. Keeping the stored coordinates."
     )
+
+
+def _moved_fields(
+    fields: Sequence[str],
+    new: AimbatStation | AimbatEvent,
+    stored: AimbatStation | AimbatEvent,
+) -> str:
+    """List the fields of `new` that differ from `stored`, with both values."""
+    return ", ".join(
+        f"{name} {getattr(new, name)} (stored {getattr(stored, name)})"
+        for name in fields
+        if not _same(getattr(new, name), getattr(stored, name))
+    )
+
+
+def _ambiguous_gap_message(
+    sourcename: str, new_event: AimbatEvent, stored: AimbatEvent, gap: Timedelta
+) -> str:
+    return (
+        f"Event time conflict: {sourcename} has origin time {new_event.time}, "
+        + f"{fmt_timedelta(gap)} from event {stored.id} ({stored.time}). The gap "
+        + "is too large for timestamp precision (tolerance "
+        + f"{fmt_timedelta(settings.event_duplicate_tolerance)}) and too small "
+        + "for an unrelated event (raise threshold "
+        + f"{fmt_timedelta(settings.event_duplicate_raise_tolerance)}). This "
+        + "usually indicates a timing problem in the source data. If these are "
+        + "distinct events, set 'event_duplicate_strict' to skip this check."
+    )
+
+
+def _matching_event(
+    session: Session, new_event: AimbatEvent, sourcename: str
+) -> AimbatEvent | None:
+    """Return the project's event that `new_event` is, if any.
+
+    An exact time match is that event. Otherwise, unless
+    `settings.event_duplicate_strict` is set, the closest event within
+    `settings.event_duplicate_tolerance` is that event, and one closer than
+    `settings.event_duplicate_raise_tolerance` is refused.
+
+    Raises:
+        ValueError: If the closest event is beyond the tolerance but closer
+            than the raise tolerance.
+    """
+    stored = session.exec(
+        select(AimbatEvent).where(AimbatEvent.time == new_event.time)
+    ).one_or_none()
+    if stored is not None or settings.event_duplicate_strict:
+        return stored
+
+    raise_tolerance = settings.event_duplicate_raise_tolerance
+    near = session.exec(
+        select(AimbatEvent).where(
+            col(AimbatEvent.time).between(
+                new_event.time - raise_tolerance, new_event.time + raise_tolerance
+            )
+        )
+    ).all()
+    if not near:
+        return None
+    closest = min(near, key=lambda e: abs(e.time - new_event.time))
+    gap = abs(closest.time - new_event.time)
+    if gap >= raise_tolerance:
+        return None
+    if gap > settings.event_duplicate_tolerance:
+        raise ValueError(_ambiguous_gap_message(sourcename, new_event, closest, gap))
+    logger.info(
+        f"{sourcename} has origin time {new_event.time}, {fmt_timedelta(gap)} from "
+        + f"event {closest.id} ({closest.time}). Using that event."
+    )
+    return closest
 
 
 def _link_event(
-    session: Session,
-    new_aimbat_event: AimbatEvent,
-    dry_run: bool,
-    known_event_ids: set[UUID],
-    label: str,
-) -> tuple[AimbatEvent, str | None]:
-    """Dedup an already-built AimbatEvent against the project, or add it.
-
-    If no exact time match is found, checks whether the new event's origin
-    time is a near-duplicate of a known event's time, per
-    `settings.event_duplicate_tolerance` / `event_duplicate_raise_tolerance`
-    / `event_duplicate_strict` (see the `data add` module docstring for the
-    three-tier model). Within `event_duplicate_tolerance` the existing event
-    is reused (with a warning), exactly as an exact-time match is.
-    `known_event_ids` is updated in place with the ID of any newly created
-    event, so later entries in the same batch are checked against events
-    created earlier in that batch too. `label` identifies `new_aimbat_event`
-    in log/warning messages (a data source path, or e.g. a
-    `f"{network}.{station}"` for an object-based entry with no path).
-
-    Raises:
-        ValueError: If a near-duplicate (regardless of `dry_run`) falls in
-            the wider "ambiguous gap" band between
-            `event_duplicate_tolerance` and
-            `event_duplicate_raise_tolerance`.
-    """
-
-    statement = select(AimbatEvent).where(AimbatEvent.time == new_aimbat_event.time)
-    aimbat_event = session.exec(statement).one_or_none()
-
-    if aimbat_event is None:
-        if not settings.event_duplicate_strict:
-            tolerance = settings.event_duplicate_tolerance
-            raise_tolerance = settings.event_duplicate_raise_tolerance
-            near_statement = select(AimbatEvent).where(
-                AimbatEvent.time.between(  # type: ignore[attr-defined]
-                    new_aimbat_event.time - raise_tolerance,
-                    new_aimbat_event.time + raise_tolerance,
-                ),
-            )
-            near_duplicates = [
-                e for e in session.exec(near_statement).all() if e.id in known_event_ids
-            ]
-            if near_duplicates:
-                closest = min(
-                    near_duplicates, key=lambda e: abs(e.time - new_aimbat_event.time)
-                )
-                gap = abs(closest.time - new_aimbat_event.time)
-                # Strictly less than raise_tolerance: at or beyond it, the
-                # gap is treated as fully independent (see the setting's
-                # "closer than this value" description in _config.py).
-                if gap < raise_tolerance:
-                    if gap <= tolerance:
-                        message = _format_reused_near_duplicate_message(
-                            label, new_aimbat_event, closest, gap, tolerance
-                        )
-                        logger.warning(message)
-                        _warn_on_event_location_mismatch(
-                            label, new_aimbat_event, closest
-                        )
-                        return closest, message if dry_run else None
-                    raise ValueError(
-                        _format_ambiguous_gap_message(
-                            label,
-                            new_aimbat_event,
-                            closest,
-                            gap,
-                            tolerance,
-                            raise_tolerance,
-                        )
-                    )
-        aimbat_event = new_aimbat_event
-        logger.debug(f"Adding event {aimbat_event.time} to project.")
-        session.add(aimbat_event)
-        known_event_ids.add(aimbat_event.id)
-    else:
-        logger.debug(
-            f"Using existing event {aimbat_event.time} instead of adding new one."
-        )
-        _warn_on_event_location_mismatch(label, new_aimbat_event, aimbat_event)
-
-    return aimbat_event, None
-
-
-def _format_seismogram_collision_message(label: str, sourcename: str) -> str:
-    """Build the message for a seismogram whose deterministic path collides with an already-ingested one."""
-    return (
-        f"Seismogram collision for {label}: {sourcename} was already persisted"
-        + " by an earlier ingest. Keeping the existing waveform and database "
-        + "row; this triple's data was not written."
+    session: Session, new_event: AimbatEvent, sourcename: str
+) -> AimbatEvent:
+    """Return the project's event that `new_event` is, or add it."""
+    stored = _matching_event(session, new_event, sourcename)
+    if stored is None:
+        logger.debug(f"Adding event {new_event.time}.")
+        session.add(new_event)
+        return new_event
+    _refuse_moved(
+        f"Event {stored.time}",
+        ("latitude", "longitude", "depth"),
+        new_event,
+        stored,
+        sourcename,
+        _stored_source(session, [AimbatSeismogram.event_id == stored.id]),
     )
+    return stored
 
 
 def _link_seismogram(
-    session: Session, new_aimbat_seismogram: AimbatSeismogram, sourcename: str
+    session: Session,
+    new_seismogram: AimbatSeismogram,
+    station: AimbatStation,
+    event: AimbatEvent,
+    sourcename: str,
+    datatype: DataType,
+    batch: _Batch,
 ) -> AimbatSeismogram:
-    """Dedup an already-built AimbatSeismogram against the project, or add it."""
+    """Return the project's seismogram of `sourcename`, or add it.
 
-    statement = (
+    Raises:
+        ValueError: If the stored seismogram is linked to another station or
+            event, or the event already has a seismogram with the network,
+            station name and component of `station`.
+    """
+    stored = session.exec(
         select(AimbatSeismogram)
         .join(AimbatDataSource)
         .where(AimbatDataSource.sourcename == sourcename)
+    ).one_or_none()
+    if stored is not None:
+        if stored.station_id != station.id or stored.event_id != event.id:
+            raise ValueError(
+                f"Seismogram {stored.id} of {sourcename} is linked to another "
+                + "station or event. Its station and event do not change: "
+                + "delete it and add it again."
+            )
+        return stored
+
+    other = session.exec(
+        select(AimbatDataSource.sourcename)
+        .join(AimbatSeismogram)
+        .join(AimbatStation)
+        .where(AimbatSeismogram.event_id == event.id)
+        .where(AimbatStation.network == station.network)
+        .where(AimbatStation.name == station.name)
+        .where(func.substr(col(AimbatStation.channel), 3, 1) == station.component)
+    ).first()
+    if other is not None:
+        raise ValueError(
+            f"{sourcename} and {other} both hold component {station.component} "
+            + f"of station {station.network}.{station.name} for event "
+            + f"{event.time}. A project holds one seismogram per event, "
+            + "station and component."
+        )
+
+    logger.debug(f"Adding seismogram with data source {sourcename}.")
+    new_seismogram.station = station
+    new_seismogram.event = event
+    session.add(new_seismogram)
+    session.add(
+        AimbatDataSource.model_validate(
+            {
+                "sourcename": sourcename,
+                "datatype": datatype,
+                "seismogram_id": new_seismogram.id,
+            }
+        )
     )
-
-    aimbat_seismogram = session.exec(statement).one_or_none()
-    if aimbat_seismogram is None:
-        logger.debug(f"Adding seismogram with data source {sourcename} to project.")
-        aimbat_seismogram = new_aimbat_seismogram
-        session.add(aimbat_seismogram)
-    else:
-        logger.debug(
-            f"Using existing seismogram with data source {sourcename} instead of "
-            + "adding new one."
-        )
-    return aimbat_seismogram
+    batch.new_seismograms.append(new_seismogram)
+    return new_seismogram
 
 
-def _link_datasource(
-    session: Session,
-    sourcename: str,
-    datatype: DataType,
-    aimbat_seismogram: AimbatSeismogram,
-) -> AimbatDataSource:
-    """Dedup an AimbatDataSource by sourcename, or add one linking to `aimbat_seismogram`."""
+def _source_picks(
+    picks: Sequence[SourcePick], sourcename: str, phases: frozenset[str] | None
+) -> dict[str, Timestamp]:
+    """Return the picks of one data source to store, by phase name.
 
-    statement = select(AimbatDataSource).where(
-        AimbatDataSource.sourcename == sourcename
-    )
-    aimbat_data_source = session.exec(statement).one_or_none()
-    if aimbat_data_source is None:
-        logger.debug(f"Adding data source {sourcename} to project.")
-        aimbat_data_source = AimbatDataSource.model_validate(
-            _AimbatDataSourceCreate(sourcename=sourcename, datatype=datatype),
-            update={"seismogram": aimbat_seismogram},
-        )
-    else:
-        logger.debug(
-            f"Using existing data source {sourcename} instead of adding new one."
-        )
-        aimbat_data_source.seismogram = aimbat_seismogram
-    session.add(aimbat_data_source)
-    return aimbat_data_source
+    Times are rounded to the microseconds the project stores them at, so an
+    unchanged pick compares equal to its stored time.
 
-
-def _already_ingested_datasource(
-    session: Session, sourcename: str, datatype: DataType
-) -> AimbatDataSource | None:
-    """Return the project's data source of this name and type, if it has one.
-
-    The cheap key every ingested source is deduped on, queried before the
-    source itself is read: re-running `data add` over a mostly-imported
-    directory would otherwise parse each file only to discard what it built.
+    Raises:
+        ValueError: If a pick to store has no phase name, or the source gives
+            two times for one phase name.
     """
+    times: dict[str, tuple[Timestamp, str]] = {}
+    for pick in picks:
+        name = pick.phase_name
+        if phases is not None and name not in phases:
+            continue
+        if name is None:
+            raise ValueError(
+                f"{sourcename} has a pick without a phase name in {pick.field}. "
+                + "Name it in the data source, or list the phases to store."
+            )
+        time = pick.time.round("us")
+        seen = times.get(name)
+        if seen is not None and seen[0] != time:
+            raise ValueError(
+                f"{sourcename} gives two times for phase {name}: {seen[0]} in "
+                + f"{seen[1]} and {time} in {pick.field}."
+            )
+        times[name] = (time, pick.field)
+    return {name: time for name, (time, _) in times.items()}
 
-    statement = (
-        select(AimbatDataSource)
-        .where(AimbatDataSource.sourcename == sourcename)
-        .where(AimbatDataSource.datatype == datatype)
-    )
-    return session.exec(statement).one_or_none()
+
+def _channel_name(station: AimbatStation) -> str:
+    return f"{station.network}.{station.name}.{station.location}.{station.channel}"
+
+
+def _write_picks(
+    session: Session,
+    seismogram: AimbatSeismogram,
+    times: dict[str, Timestamp],
+    end_time: Timestamp,
+    sourcename: str,
+    batch: _Batch,
+) -> list[PickChange]:
+    """Write the initial picks of one data source by phase name.
+
+    Raises:
+        ValueError: If a pick is after `end_time`, the end of its seismogram,
+            or another data source of the call gives the pick another time.
+    """
+    stored = {pick.phase_name: pick for pick in seismogram.picks}
+    changes = []
+    for name, time in times.items():
+        if time > end_time:
+            raise ValueError(
+                f"{sourcename} has a pick for phase {name} at {time}, after the "
+                + f"end of its seismogram ({end_time})."
+            )
+        written = batch.picks.get((seismogram.id, name))
+        if written is not None:
+            if written[0] != time:
+                raise ValueError(
+                    f"{written[1]} and {sourcename} give two times for phase "
+                    + f"{name} of seismogram {seismogram.id}: {written[0]} and "
+                    + f"{time}."
+                )
+            continue
+        batch.picks[(seismogram.id, name)] = (time, sourcename)
+        pick = stored.get(name)
+        if pick is not None and pick.time == time:
+            continue
+        changes.append(
+            PickChange(
+                seismogram_id=seismogram.id,
+                channel=_channel_name(seismogram.station),
+                phase_name=name,
+                time=time,
+                previous=pick.time if pick is not None else None,
+                sourcename=sourcename,
+            )
+        )
+        if pick is None:
+            session.add(
+                AimbatPick.model_validate(
+                    {"seismogram_id": seismogram.id, "phase_name": name, "time": time}
+                )
+            )
+        else:
+            pick.time = time
+    return changes
 
 
 def _process_datasource(
     session: Session,
-    datasource: os.PathLike[str] | str,
+    sourcename: str,
     datatype: DataType,
     station_id: UUID | None,
     event_id: UUID | None,
-    dry_run: bool,
-    known_event_ids: set[UUID],
-) -> tuple[AimbatDataSource | None, str | None]:
-    """Process a single data source, creating whichever entities the data type supports.
+    batch: _Batch,
+) -> tuple[AddedSource | None, list[PickChange]]:
+    """Add one data source, returning what it is linked to and its pick changes.
 
-    Returns an `AimbatDataSource` when seismogram data are created, or `None`
-    for station-only or event-only imports.
-
-    A source already ingested under the same name and data type is returned
-    as it stands, without being read: its seismogram, station and event are
-    already linked, and none of them is updated from the source on a re-add
-    anyway. A station or event override (`station_id` / `event_id`) asks for
-    a re-link, so it takes the full path instead. One consequence of not
-    reading the source: a location mismatch that appeared in it since the
-    first ingest is no longer warned about on every re-add.
-
-    Args:
-        session: Database session.
-        datasource: Logical source identifier of the data source to process
-            (a filesystem path for file-based sources).
-        datatype: Type of data, which determines which of station, event, and
-            seismogram creation are attempted.
-        station_id: UUID of an existing station to link to instead of
-            extracting one from `datasource`.
-        event_id: UUID of an existing event to link to instead of extracting
-            one from `datasource`.
-        dry_run: If True, a near-duplicate event within
-            `settings.event_duplicate_tolerance` is surfaced as a preview
-            warning message (in addition to the log warning a real add
-            also emits).
-        known_event_ids: IDs of events eligible for near-duplicate matching;
-            updated in place as new events are created, so later data sources
-            in the same batch are checked against earlier ones too.
-
-    Returns:
-        A 2-tuple of the created or reused `AimbatDataSource` (or `None` if
-        `datatype` does not support seismogram creation) and a near-duplicate
-        warning message for a dry run (or `None` if not a dry run, no
-        near-duplicate was found, or the one found was outside
-        `settings.event_duplicate_tolerance`).
-
-    Raises:
-        ValueError: If `event_id` is given but no matching event exists, if
-            `datatype` does not support the station or event creation
-            required to link a seismogram, or if a near-duplicate event
-            falls in the "ambiguous gap" band between
-            `settings.event_duplicate_tolerance` and
-            `settings.event_duplicate_raise_tolerance` (raised regardless of
-            `dry_run`).
+    What it is linked to is `None` for a data type that creates no
+    seismogram.
     """
-
-    duplicate_warning: str | None = None
-
-    if station_id is None and event_id is None:
-        ingested = _already_ingested_datasource(session, str(datasource), datatype)
-        if ingested is not None:
-            logger.debug(
-                f"Data source {datasource} is already in the project; reusing "
-                + "its records without reading it."
-            )
-            return ingested, None
-
+    with_seismogram = supports_seismogram_creation(datatype)
     records = read_source_records(
-        datasource,
+        sourcename,
         datatype,
         station=station_id is None and supports_station_creation(datatype),
         event=event_id is None and supports_event_creation(datatype),
-        seismogram=supports_seismogram_creation(datatype),
+        seismogram=with_seismogram,
+        picks=with_seismogram,
     )
 
-    # Resolve station: use the provided UUID, extract from the source, or skip
+    station: AimbatStation | None
     if station_id is not None:
-        aimbat_station: AimbatStation | None = session.get(AimbatStation, station_id)
-        if aimbat_station is None:
-            raise ValueError(f"No station found with ID={station_id}.")
-        logger.debug(
-            f"Using station {getattr(aimbat_station, 'name', 'Unknown')} - "
-            + f"{getattr(aimbat_station, 'network', 'Unknown')} (ID={station_id})."
-        )
+        station = session.get_one(AimbatStation, station_id)
     elif records.station is not None:
-        aimbat_station = _link_station(session, records.station, str(datasource))
+        station = _link_station(session, records.station, sourcename)
     else:
-        aimbat_station = None
+        station = None
 
-    # Resolve event: use the provided UUID, extract from the source, or skip
+    event: AimbatEvent | None
     if event_id is not None:
-        aimbat_event: AimbatEvent | None = session.get(AimbatEvent, event_id)
-        if aimbat_event is None:
-            raise ValueError(f"No event found with ID={event_id}.")
-        logger.debug(f"Using event {aimbat_event.time} (ID={event_id}).")
+        event = session.get_one(AimbatEvent, event_id)
     elif records.event is not None:
-        aimbat_event, duplicate_warning = _link_event(
-            session, records.event, dry_run, known_event_ids, str(datasource)
-        )
+        event = _link_event(session, records.event, sourcename)
     else:
-        aimbat_event = None
+        event = None
 
-    # No seismogram creation → station/event-only import, nothing more to do
     if records.seismogram is None:
-        return None, duplicate_warning
-
-    # Seismogram creation requires both a station and an event to link to
-    if aimbat_station is None:
+        return None, []
+    if station is None:
         raise ValueError(
-            f"{datatype} does not support station creation. Provide a station UUID"
-            + " via --use-station."
+            f"{datatype} does not support station creation. Provide a station ID."
         )
-    if aimbat_event is None:
+    if event is None:
         raise ValueError(
-            f"{datatype} does not support event creation. Provide an event UUID "
-            + "via --use-event."
+            f"{datatype} does not support event creation. Provide an event ID."
         )
 
-    aimbat_seismogram = _link_seismogram(session, records.seismogram, str(datasource))
-    # TODO: perhaps updating station/event info from the source should be optional
-    aimbat_seismogram.station = aimbat_station
-    aimbat_seismogram.event = aimbat_event
-
-    logger.debug(
-        f"Linking seismogram from {datasource} to Station="
-        + f"{aimbat_station.name} and EventTime={aimbat_event.time}."
+    seismogram = _link_seismogram(
+        session, records.seismogram, station, event, sourcename, datatype, batch
     )
-
-    aimbat_data_source = _link_datasource(
-        session, str(datasource), datatype, aimbat_seismogram
+    session.flush()
+    times = _source_picks(records.picks, sourcename, batch.phases)
+    changes = (
+        _write_picks(
+            session,
+            seismogram,
+            times,
+            records.end_time if records.end_time is not None else seismogram.end_time,
+            sourcename,
+            batch,
+        )
+        if times
+        else []
     )
-    return aimbat_data_source, duplicate_warning
+    added = AddedSource(
+        sourcename=sourcename,
+        seismogram_id=seismogram.id,
+        station_id=station.id,
+        event_id=event.id,
+    )
+    return added, changes
 
 
-def _existing_entity_ids(session: Session) -> tuple[set[UUID], set[UUID], set[UUID]]:
-    """Return the station, event and seismogram IDs already in the project.
+def _resolve_seismogram(
+    session: Session, record: PickRecord, sourcename: str
+) -> AimbatSeismogram:
+    """Return the seismogram a pick record names.
 
-    Read before ingestion starts, and before the savepoint is opened, so a
-    caller can tell the records a call created from the ones it reused.
+    The event is matched by its origin time within
+    `settings.event_duplicate_tolerance`, or exactly if
+    `settings.event_duplicate_strict` is set.
+
+    Raises:
+        ValueError: If the record names no seismogram, or several.
     """
-    return (
-        set(session.exec(select(AimbatStation.id)).all()),
-        set(session.exec(select(AimbatEvent.id)).all()),
-        set(session.exec(select(AimbatSeismogram.id)).all()),
+    event_time = record.event_time.round("us")
+    if settings.event_duplicate_strict:
+        event_filter = col(AimbatEvent.time) == event_time
+    else:
+        tolerance = settings.event_duplicate_tolerance
+        event_filter = col(AimbatEvent.time).between(
+            event_time - tolerance, event_time + tolerance
+        )
+    found = session.exec(
+        select(AimbatSeismogram)
+        .join(AimbatStation)
+        .join(AimbatEvent)
+        .where(AimbatStation.network == record.network)
+        .where(AimbatStation.name == record.station)
+        .where(AimbatStation.location == record.location)
+        .where(AimbatStation.channel == record.channel)
+        .where(event_filter)
+    ).all()
+    if len(found) == 1:
+        return found[0]
+    what = (
+        f"{sourcename} has a pick for phase {record.pick.phase_name} in "
+        + f"{record.pick.field}, for channel {record.network}.{record.station}."
+        + f"{record.location}.{record.channel} and event {record.event_time},"
+    )
+    if not found:
+        raise ValueError(f"{what} that matches no seismogram in the project.")
+    raise ValueError(
+        f"{what} that matches {len(found)} seismograms: "
+        + ", ".join(str(s.id) for s in found)
+        + "."
     )
 
 
-def _roll_back_dry_run(
-    session: Session,
-    nested: SessionTransaction,
-    added_datasources: Sequence[AimbatDataSource],
+def _process_pick_source(
+    session: Session, sourcename: str, datatype: DataType, batch: _Batch
+) -> list[PickChange]:
+    """Write the picks of a data source whose picks name their seismograms."""
+    by_seismogram: dict[UUID, tuple[AimbatSeismogram, list[SourcePick]]] = {}
+    for record in read_pick_records(sourcename, datatype):
+        if batch.phases is not None and record.pick.phase_name not in batch.phases:
+            continue
+        seismogram = _resolve_seismogram(session, record, sourcename)
+        by_seismogram.setdefault(seismogram.id, (seismogram, []))[1].append(record.pick)
+    changes = []
+    for seismogram, picks in by_seismogram.values():
+        times = _source_picks(picks, sourcename, batch.phases)
+        changes.extend(
+            _write_picks(
+                session, seismogram, times, seismogram.end_time, sourcename, batch
+            )
+        )
+    return changes
+
+
+def _create_member_parameters(
+    session: Session, seismograms: Sequence[AimbatSeismogram]
 ) -> None:
-    """Undo everything an ingestion call staged, leaving it readable.
-
-    Flushing first fills in the database-assigned values on the records the
-    caller is about to return for display; rolling the savepoint back then
-    leaves the project unchanged.
-
-    Args:
-        session: Database session.
-        nested: Savepoint the ingestion ran in.
-        added_datasources: Data sources staged so far, flushed if any.
-    """
-    logger.info("Dry run: displaying data that would be added.")
-    if added_datasources:
-        session.flush()
-    nested.rollback()
-    logger.info("Dry run complete. Rolling back changes.")
+    """Create seismogram parameters for new seismograms in the existing phases."""
+    event_ids = {s.event_id for s in seismograms}
+    if not event_ids:
+        return
+    phases = session.exec(
+        select(AimbatPhase).where(col(AimbatPhase.event_id).in_(event_ids))
+    ).all()
+    for phase in phases:
+        create_member_parameters(session, phase)
 
 
 def add_data_to_project(
@@ -501,361 +632,134 @@ def add_data_to_project(
     data_type: DataType,
     station_id: UUID | None = None,
     event_id: UUID | None = None,
+    phases: Sequence[str] | None = None,
     dry_run: bool = False,
     on_progress: Callable[[int, int], None] | None = None,
-) -> tuple[list[AimbatDataSource], set[UUID], set[UUID], set[UUID], list[str]]:
-    """Add data sources to the AIMBAT database.
+) -> AddDataReport:
+    """Add data sources to a project.
 
-    What gets created depends on which capabilities `data_type` supports:
+    Every data source is read, those already in the project included. Each
+    supplies what its data type can: a station, an event, a seismogram and
+    initial picks. A data type that creates no seismogram (`JSON_STATION`,
+    `JSON_EVENT`) adds only its station or event. A data type whose picks
+    name their own seismograms (`JSON_PICKS`) adds only picks, to
+    seismograms already in the project, and is not recorded as a data
+    source.
 
-    - Station + event + seismogram: all three records are created and linked,
-      and an `AimbatDataSource` entry is stored.
-    - Station or event only (e.g. `JSON_STATION`, `JSON_EVENT`): only the
-      relevant metadata records are created; no seismogram or data source entry
-      is stored.
+    A station is reused by its codes, an event by its time (see
+    `settings.event_duplicate_tolerance`), and a seismogram by its data
+    source. Initial picks are written by seismogram and phase name. A new
+    seismogram gets seismogram parameters in each existing phase it is a
+    member of. Nothing is deleted. A pick that is new or changes time, with
+    a phase name not in the IASPEI standard phase list, is stored with a
+    warning in the report.
 
-    Use `station_id` or `event_id` to skip extracting station or event metadata
-    from the data source and link to a pre-existing record instead.
+    Refused, with nothing stored:
 
-    A new event whose origin time nearly, but not exactly, matches a
-    pre-existing event's time is handled per
-    `settings.event_duplicate_tolerance`, `event_duplicate_raise_tolerance`,
-    and `event_duplicate_strict`. Within the tighter tolerance the existing
-    event is reused, with a log warning (a dry run additionally returns the
-    message in `duplicate_warnings`). Within the wider "ambiguous gap" band,
-    a `ValueError` is raised unconditionally, even during a dry run.
+    - a reused station placed further than
+      `settings.station_coordinate_tolerance` from the stored one, or a
+      reused event whose coordinates differ beyond float32 precision, naming
+      both data sources;
+    - a data source already in the project, with another station or event;
+    - a second seismogram for an event, station and component;
+    - without `phases`, a pick without a phase name;
+    - a data source that gives two times for one phase name;
+    - two data sources that give different times for one seismogram and
+      phase name;
+    - a pick that names no seismogram in the project, or several;
+    - a pick after the end of its seismogram.
 
     Args:
-        session: The SQLModel database session.
-        data_sources: List of data sources to add.
-        data_type: Type of data.
-        station_id: UUID of an existing station to use instead of extracting
-            one from each data source.
-        event_id: UUID of an existing event to use instead of extracting one
-            from each data source.
-        dry_run: If True, leave the session as it was.
-        on_progress: Optional callback invoked as `on_progress(done, total)`
-            after each data source is processed, for callers that want to
-            display progress.
-
-    Returns:
-        A 5-tuple of `(added_datasources, existing_station_ids,
-        existing_event_ids, existing_seismogram_ids, duplicate_warnings)`.
-        `added_datasources` is every `AimbatDataSource` touched by this call,
-        new or reused. `existing_*_ids` are the sets of station/event/
-        seismogram IDs that already existed in the database *before* this
-        call, so callers can tell which entries in `added_datasources` are
-        newly created versus reused by comparing IDs against these sets.
-        `duplicate_warnings` lists near-duplicate-event reuse messages
-        collected during a dry run (always empty on a real-add call, which
-        logs the same message as a warning instead).
+        session: Database session.
+        data_sources: Data sources to add.
+        data_type: Data type of the data sources.
+        station_id: Existing station to link every data source to, instead
+            of the station read from each source.
+        event_id: Existing event to link every data source to, instead of
+            the event read from each source.
+        phases: Names of the phases whose picks are stored. Other picks,
+            those without a name included, are ignored. Without it, every
+            pick is stored.
+        dry_run: If True, leave the project as it was.
+        on_progress: Called as `on_progress(done, total)` after each data
+            source.
 
     Raises:
-        ValueError: If a near-duplicate event falls in the "ambiguous gap"
-            band (see above).
-
-    Anything raised while a data source is being processed carries a
-    `Data source: <name>` note identifying it, which
-    `utils.exception_message` renders alongside the message.
+        FileNotFoundError: If a data source does not exist.
+        NoResultFound: If `station_id` or `event_id` names no record.
+        ValueError: If `station_id` or `event_id` is given for a data type
+            whose picks name their own seismograms.
+        ValueError: If a data source is refused, with a `Data source: <name>`
+            note naming it.
+        ValidationError: If a record read from a data source, or a name in
+            `phases`, is not valid.
     """
-
     logger.info(f"Adding {len(data_sources)} {data_type} data sources to project.")
 
-    missing_sources = [str(ds) for ds in data_sources if not Path(ds).exists()]
-    if missing_sources:
-        raise FileNotFoundError(
-            "Data source(s) not found: " + ", ".join(missing_sources)
+    missing = [str(ds) for ds in data_sources if not Path(ds).exists()]
+    if missing:
+        raise FileNotFoundError("Data source(s) not found: " + ", ".join(missing))
+    picks_only = supports_pick_records_reading(data_type)
+    if picks_only and (station_id is not None or event_id is not None):
+        raise ValueError(
+            f"{data_type} names the seismogram of each pick. A station or event "
+            + "ID does not apply."
         )
-
     if station_id is not None and session.get(AimbatStation, station_id) is None:
         raise NoResultFound(f"No station found with ID {station_id}.")
     if event_id is not None and session.get(AimbatEvent, event_id) is None:
         raise NoResultFound(f"No event found with ID {event_id}.")
 
-    existing_station_ids, existing_event_ids, existing_seismogram_ids = (
-        _existing_entity_ids(session)
+    batch = _Batch(
+        phases=frozenset(_phase_names.validate_python(list(phases)))
+        if phases is not None
+        else None
+    )
+    report = AddDataReport(
+        existing_station_ids=set(session.exec(select(AimbatStation.id)).all()),
+        existing_event_ids=set(session.exec(select(AimbatEvent.id)).all()),
+        existing_seismogram_ids=set(session.exec(select(AimbatSeismogram.id)).all()),
     )
 
-    # Mutated in place as new events are created, so near-duplicate
-    # detection also covers events created earlier in this same batch,
-    # unlike existing_event_ids, which stays a frozen pre-batch snapshot
-    # for the return value's new-vs-reused semantics.
-    known_event_ids = set(existing_event_ids)
-
     try:
-        added_datasources: list[AimbatDataSource] = []
-        duplicate_warnings: list[str] = []
-        total = len(data_sources)
         with session.begin_nested() as nested:
+            total = len(data_sources)
             for done, datasource in enumerate(data_sources, start=1):
+                sourcename = str(datasource)
                 try:
-                    result, duplicate_warning = _process_datasource(
-                        session,
-                        datasource,
-                        data_type,
-                        station_id,
-                        event_id,
-                        dry_run,
-                        known_event_ids,
-                    )
+                    if picks_only:
+                        added = None
+                        changes = _process_pick_source(
+                            session, sourcename, data_type, batch
+                        )
+                    else:
+                        added, changes = _process_datasource(
+                            session, sourcename, data_type, station_id, event_id, batch
+                        )
                 except Exception as e:
-                    # A note rather than a wrapping exception, so callers
-                    # catching the documented ValidationError/ValueError/
-                    # NoResultFound still do. Displayed by
-                    # `utils.exception_message`.
-                    e.add_note(f"Data source: {datasource}")
+                    e.add_note(f"Data source: {sourcename}")
                     raise
-                if result is not None:
-                    added_datasources.append(result)
-                if duplicate_warning is not None:
-                    duplicate_warnings.append(duplicate_warning)
+                if added is not None:
+                    report.sources.append(added)
+                report.pick_changes.extend(changes)
                 if on_progress is not None:
                     on_progress(done, total)
-
+            _create_member_parameters(session, batch.new_seismograms)
+            session.flush()
+            for name in sorted({c.phase_name for c in report.pick_changes}):
+                if (warning := phase_name_warning(name)) is not None:
+                    logger.warning(warning)
+                    report.warnings.append(warning)
             if dry_run:
-                _roll_back_dry_run(session, nested, added_datasources)
-                return (
-                    added_datasources,
-                    existing_station_ids,
-                    existing_event_ids,
-                    existing_seismogram_ids,
-                    duplicate_warnings,
-                )
-
-        session.flush()
-        logger.info("Data added successfully.")
-        return (
-            added_datasources,
-            existing_station_ids,
-            existing_event_ids,
-            existing_seismogram_ids,
-            duplicate_warnings,
-        )
-
+                nested.rollback()
+                logger.info("Dry run complete. Rolling back changes.")
+                return report
     except Exception as e:
         logger.error("Failed to add data. Error: " + exception_message(e))
         raise
 
-
-def _seismogram_path(
-    seismogram: IccsSeismogram, station: Station, data_dir: Path
-) -> Path:
-    """Compute the deterministic miniSEED path for a seismogram.
-
-    The filename is derived from the station identity and the seismogram's
-    begin time, so re-ingesting the same triple again resolves to the same
-    `sourcename` and is deduped by `_link_seismogram`/`_link_datasource`
-    rather than creating a duplicate.
-
-    This is the seam that bakes the file assumption into the in-memory
-    ingestion path: it manufactures a filesystem-path `sourcename`. A future
-    non-file data source would replace this with its own identifier scheme.
-    """
-
-    filename = (
-        f"{station.network}.{station.name}.{station.location}."
-        + f"{station.channel}__{seismogram.begin_time:%Y%m%dT%H%M%S%f}.mseed"
-    )
-    return data_dir / filename
-
-
-def _persist(seismogram: IccsSeismogram, station: Station, path: Path) -> None:
-    """Write a seismogram's waveform to `path` as miniSEED."""
-
-    write_mseed(
-        [
-            (
-                MiniStationCode(
-                    network=station.network,
-                    name=station.name,
-                    location=station.location,
-                    channel=station.channel,
-                ),
-                seismogram,
-            )
-        ],
-        path,
-    )
-
-
-def add_seismograms_to_project(
-    session: Session,
-    items: Sequence[tuple[IccsSeismogram, Station, Event]],
-    *,
-    data_dir: str | os.PathLike[str],
-    dry_run: bool = False,
-    on_progress: Callable[[int, int], None] | None = None,
-) -> tuple[list[AimbatDataSource], set[UUID], set[UUID], set[UUID], list[str]]:
-    """Ingest already-built (seismogram, station, event) triples directly.
-
-    The general-purpose counterpart to `add_data_to_project` for a caller
-    that already has pysmo `Seismogram`/`Station`/`Event`-shaped objects in
-    memory - fetched from a web service, built in a notebook, or produced by
-    a library such as `pysmo.tools.project.PysmoProject` - with no file
-    round-trip through a `DataType` AIMBAT already understands. Each
-    seismogram's waveform is persisted as a miniSEED file under `data_dir`
-    so it can be read back later like any other data source; station and
-    event metadata are taken directly from the objects given.
-
-    Every triple must carry a real `Event`: `AimbatSeismogram.event_id` is a
-    required foreign key, and AIMBAT's processing model (ICCS, MCCC,
-    snapshots, the active-event mechanism) is per-event throughout, so an
-    event-less seismogram would have nothing to attach to. Reuse the same
-    `Event` object across several triples to link them to one event -
-    `_link_event`'s near-duplicate detection still applies, so a second,
-    slightly different `Event` object (e.g. from a re-run) resolves to the
-    same row rather than duplicating it.
-
-    Args:
-        session: The SQLModel database session.
-        items: Sequence of `(seismogram, station, event)` triples to add.
-        data_dir: Directory the persisted miniSEED files are written to.
-            Created (with any missing parents) if it does not exist yet.
-        dry_run: If True, leave the session as it was and write no files.
-        on_progress: Optional callback invoked as `on_progress(done, total)`
-            after each triple is processed, for callers that want to
-            display progress.
-
-    Returns:
-        Same 5-tuple shape as `add_data_to_project`:
-        `(added_datasources, existing_station_ids, existing_event_ids,
-        existing_seismogram_ids, duplicate_warnings)`.
-
-    Raises:
-        ValueError: If a near-duplicate event falls in the "ambiguous gap"
-            band (see `add_data_to_project`).
-
-    Note:
-        Miniseed files are written to `data_dir` before the caller commits.
-        If that commit fails or never happens (disk full, a constraint
-        violation surfaced only at commit time, a concurrent writer, a
-        rollback), the files already written
-        survive on disk with no corresponding database row - an orphan
-        `aimbat data prune` cannot detect, since prune only looks for
-        database rows whose file has vanished, never the reverse. Low
-        severity (disk clutter, not data loss) and the failure window is
-        narrow, but worth knowing about before relying on `data_dir` being
-        an exact mirror of the database.
-    """
-
-    logger.info(f"Adding {len(items)} seismogram(s) to project directly.")
-
-    data_dir = Path(data_dir)
-
-    existing_station_ids, existing_event_ids, existing_seismogram_ids = (
-        _existing_entity_ids(session)
-    )
-
-    known_event_ids = set(existing_event_ids)
-
-    try:
-        added_datasources: list[AimbatDataSource] = []
-        duplicate_warnings: list[str] = []
-        pending_writes: list[tuple[IccsSeismogram, Station, Path]] = []
-        total = len(items)
-        with session.begin_nested() as nested:
-            for done, (seismogram, station, event) in enumerate(items, start=1):
-                label = f"{station.network}.{station.name}"
-                aimbat_station = _link_station(
-                    session, AimbatStation.model_validate(station), label
-                )
-
-                new_aimbat_event = AimbatEvent.model_validate(
-                    event, update={"parameters": AimbatEventParameters()}
-                )
-                aimbat_event, duplicate_warning = _link_event(
-                    session, new_aimbat_event, dry_run, known_event_ids, label
-                )
-                if duplicate_warning is not None:
-                    duplicate_warnings.append(duplicate_warning)
-
-                path = _seismogram_path(seismogram, station, data_dir)
-                sourcename, datatype = str(path), DataType.MSEED
-                already_persisted = (
-                    session.exec(
-                        select(AimbatDataSource.id).where(
-                            AimbatDataSource.sourcename == sourcename
-                        )
-                    ).first()
-                    is not None
-                )
-                if already_persisted:
-                    message = _format_seismogram_collision_message(label, sourcename)
-                    logger.warning(message)
-                    if dry_run:
-                        duplicate_warnings.append(message)
-                else:
-                    # Writing is deferred until the whole batch has been
-                    # validated and linked, so a later triple's failure (e.g.
-                    # an ambiguous-gap event) never leaves earlier triples'
-                    # files orphaned on disk with no committed DB row.
-                    pending_writes.append((seismogram, station, path))
-
-                new_aimbat_seismogram = AimbatSeismogram.model_validate(
-                    seismogram,
-                    update={
-                        "t0": seismogram.initial_pick,
-                        "parameters": AimbatSeismogramParameters(),
-                    },
-                )
-                aimbat_seismogram = _link_seismogram(
-                    session, new_aimbat_seismogram, sourcename
-                )
-                aimbat_seismogram.station = aimbat_station
-                aimbat_seismogram.event = aimbat_event
-
-                logger.debug(
-                    f"Linking seismogram from {sourcename} to Station="
-                    + f"{aimbat_station.name} and EventTime={aimbat_event.time}."
-                )
-
-                aimbat_data_source = _link_datasource(
-                    session, sourcename, datatype, aimbat_seismogram
-                )
-                added_datasources.append(aimbat_data_source)
-
-                if on_progress is not None:
-                    on_progress(done, total)
-
-            if dry_run:
-                _roll_back_dry_run(session, nested, added_datasources)
-                return (
-                    added_datasources,
-                    existing_station_ids,
-                    existing_event_ids,
-                    existing_seismogram_ids,
-                    duplicate_warnings,
-                )
-
-            if pending_writes:
-                data_dir.mkdir(parents=True, exist_ok=True)
-                written: list[Path] = []
-                try:
-                    for (
-                        pending_seismogram,
-                        pending_station,
-                        pending_path,
-                    ) in pending_writes:
-                        _persist(pending_seismogram, pending_station, pending_path)
-                        written.append(pending_path)
-                except Exception:
-                    for written_path in written:
-                        written_path.unlink(missing_ok=True)
-                    raise
-
-        session.flush()
-        logger.info("Data added successfully.")
-        return (
-            added_datasources,
-            existing_station_ids,
-            existing_event_ids,
-            existing_seismogram_ids,
-            duplicate_warnings,
-        )
-
-    except Exception as e:
-        logger.error(f"Failed to add data. Error: {e}")
-        raise
+    logger.info("Data added successfully.")
+    return report
 
 
 def get_data_for_event(session: Session, event_id: UUID) -> Sequence[AimbatDataSource]:

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from pandas import Timedelta
 from pydantic import ValidationError
+from rich.markup import escape
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session
 from textual import on
@@ -21,11 +22,12 @@ from textual.widgets import DataTable, Input, Label, Markdown, Static
 from aimbat._cli.common import CAUSAL_DEFAULTS
 from aimbat._tui._tools import CAUSAL_TOOL_REGISTRY, TOOL_REGISTRY
 from aimbat._tui._widgets import VimDataTable
-from aimbat.actions import set_event_parameters
+from aimbat.actions import set_phase_parameters
+from aimbat.core import get_phases
 from aimbat.db import engine
-from aimbat.models import AimbatEvent
-from aimbat.models._parameters import AimbatEventParametersBase
-from aimbat.types import EventParameter
+from aimbat.models import AimbatPhase, phase_label
+from aimbat.models._parameters import AimbatPhaseParametersBase
+from aimbat.types import PhaseParameter
 from aimbat.utils import format_validation_error
 
 if TYPE_CHECKING:
@@ -73,6 +75,7 @@ __all__ = [
     "NoProjectModal",
     "ParameterInputModal",
     "ParametersModal",
+    "PhaseSelectModal",
     "SnapshotActionMenuModal",
     "SnapshotCommentModal",
     "SnapshotDetailsModal",
@@ -202,7 +205,7 @@ class SchemaStaleModal(ModalScreen[bool]):
         """Initialise the modal.
 
         Args:
-            message: The staleness message from `_build_staleness_warning`.
+            message: The staleness message from `_build_staleness_error`.
             upgradeable: Whether an upgrade can bring the database up to date.
         """
         super().__init__()
@@ -326,21 +329,21 @@ class SnapshotCommentModal(ModalScreen[str | None]):
 
 
 class ParametersModal(ModalScreen[bool]):
-    """View and edit all event processing parameters inline.
+    """View and edit the processing parameters of a phase inline.
 
     Dismisses with True if any parameter was changed, False otherwise.
     """
 
     BINDINGS = [Binding("escape", "cancel", show=False)]
 
-    def __init__(self, event_id: uuid.UUID) -> None:
+    def __init__(self, phase_id: uuid.UUID) -> None:
         """Initialise the modal.
 
         Args:
-            event_id: ID of the event whose parameters are displayed.
+            phase_id: ID of the phase whose parameters are displayed.
         """
         super().__init__()
-        self._event_id = event_id
+        self._phase_id = phase_id
         self._changed = False
 
     def compose(self) -> ComposeResult:
@@ -364,11 +367,11 @@ class ParametersModal(ModalScreen[bool]):
         saved_row = table.cursor_row
         table.clear()
         with Session(engine) as session:
-            event = session.get(AimbatEvent, self._event_id)
-            if event is None:
+            phase = session.get(AimbatPhase, self._phase_id)
+            if phase is None:
                 return
-            fields = list(AimbatEventParametersBase.model_fields.items())
-            p = event.parameters
+            fields = list(AimbatPhaseParametersBase.model_fields.items())
+            p = phase.parameters
             for attr, field_info in fields:
                 value = getattr(p, attr)
                 if isinstance(value, bool):
@@ -395,10 +398,10 @@ class ParametersModal(ModalScreen[bool]):
     def _edit_parameter(self, attr: str) -> None:
         """Open an edit dialog for `attr`, toggling booleans inline."""
         with Session(engine) as session:
-            ev = session.get(AimbatEvent, self._event_id)
-            if ev is None:
+            phase = session.get(AimbatPhase, self._phase_id)
+            if phase is None:
                 return
-            current = getattr(ev.parameters, attr)
+            current = getattr(phase.parameters, attr)
 
         if isinstance(current, bool):
             self._apply_parameter(attr, not current)
@@ -424,7 +427,7 @@ class ParametersModal(ModalScreen[bool]):
             except ValueError as exc:
                 self.notify(str(exc), severity="error")
 
-        label = AimbatEventParametersBase.model_fields[attr].title or attr
+        label = AimbatPhaseParametersBase.model_fields[attr].title or attr
         self.app.push_screen(ParameterInputModal(label, current_str, unit), on_input)
 
     def _apply_parameter(
@@ -432,8 +435,8 @@ class ParametersModal(ModalScreen[bool]):
     ) -> None:
         """Persist a validated parameter change to the database."""
         try:
-            set_event_parameters(
-                self._event_id, {EventParameter(attr): value}, validate_iccs=True
+            set_phase_parameters(
+                self._phase_id, {PhaseParameter(attr): value}, validate_iccs=True
             )
         except NoResultFound:
             return
@@ -514,6 +517,51 @@ class ActionMenuModal(ModalScreen[str | None]):
     def action_cancel(self) -> None:
         """Dismiss without choosing an action."""
         self.dismiss(None)
+
+
+# ---------------------------------------------------------------------------
+# Phase selection modal
+# ---------------------------------------------------------------------------
+
+
+class PhaseSelectModal(ActionMenuModal):
+    """Menu of the phases of an event.
+
+    Dismisses with the ID of the chosen phase, or None on cancel.
+    """
+
+    def __init__(self, event_id: uuid.UUID, current: uuid.UUID | None = None) -> None:
+        """Initialise the modal.
+
+        Args:
+            event_id: ID of the event whose phases are listed.
+            current: ID of the phase the cursor starts on.
+        """
+        with Session(engine) as session:
+            phases = get_phases(session, event_id)
+            rows = [
+                (
+                    str(phase.id),
+                    f"{escape(phase_label(phase.name, phase.component))}  "
+                    + f"[dim]{len(phase.seismogram_parameters)} "
+                    + "seismograms"
+                    + (", completed" if phase.parameters.completed else "")
+                    + "[/dim]",
+                )
+                for phase in phases
+            ]
+        super().__init__("Select phase", rows)
+        self._current = None if current is None else str(current)
+
+    def on_mount(self) -> None:
+        """Move the cursor to the current phase once the table is populated."""
+        # Textual also runs `ActionMenuModal.on_mount`, after this one.
+        ids = [key for key, _ in self._actions]
+        if self._current in ids:
+            row = ids.index(self._current)
+            self.call_after_refresh(
+                lambda: self.query_one(DataTable).move_cursor(row=row)
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -856,7 +904,7 @@ class AlignModal(ModalScreen[tuple[str, bool, bool, bool] | None]):
 
 
 class SnapshotDetailsModal(ModalScreen[None]):
-    """Read-only view of the event parameters captured in a snapshot."""
+    """Read-only view of the phase parameters captured in a snapshot."""
 
     BINDINGS = [
         Binding("escape", "cancel", show=False),

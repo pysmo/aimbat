@@ -7,7 +7,6 @@ import pandas as pd
 from pysmo import MiniSeismogram
 from pysmo.functions import clone_to_mini, detrend, normalize, resample
 from pysmo.tools.azdist import distance
-from pysmo.tools.signal import bandpass
 
 from aimbat.logger import logger
 from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatStation
@@ -28,9 +27,9 @@ def clean_timedelta(x: float, _: int | None) -> str:
 def _prepare_seismogram_for_plotting(seismogram: AimbatSeismogram) -> MiniSeismogram:
     """Prepare a copy of a seismogram for plotting.
 
-    Removes any linear trend, applies the event's bandpass filter if enabled,
-    resamples to a fixed sample interval, and normalises the amplitude by its
-    absolute maximum.
+    Removes any linear trend, resamples to a fixed sample interval, and
+    normalises the amplitude by its absolute maximum. No filter is applied,
+    since filters are parameters of a phase.
 
     Args:
         seismogram: Seismogram to prepare.
@@ -41,44 +40,32 @@ def _prepare_seismogram_for_plotting(seismogram: AimbatSeismogram) -> MiniSeismo
     logger.debug(f"Preparing seismogram {seismogram.id} for plotting.")
     preped_seis = clone_to_mini(MiniSeismogram, seismogram)
     detrend(preped_seis)
-    if seismogram.event.parameters.bandpass_apply is True:
-        fmin = seismogram.event.parameters.bandpass_fmin
-        fmax = seismogram.event.parameters.bandpass_fmax
-        logger.debug(f"Applying bandpass filter: {fmin}-{fmax} Hz.")
-        bandpass(preped_seis, fmin, fmax)
     resample(preped_seis, _RESAMPLE_DELTA)
     normalize(preped_seis)
     return preped_seis
 
 
+def _initial_picks(seismogram: AimbatSeismogram) -> list[pd.Timestamp]:
+    return sorted(pick.time for pick in seismogram.picks)
+
+
 def event_seismograms(
     event: AimbatEvent,
-) -> list[
-    tuple[
-        MiniSeismogram,
-        AimbatStation,
-        float,
-        pd.Timestamp,
-        pd.Timestamp | None,
-        uuid.UUID,
-    ]
-]:
-    """Get all seismograms for a particular event ordered by descending great circle distance.
+) -> list[tuple[MiniSeismogram, AimbatStation, float, list[pd.Timestamp], uuid.UUID]]:
+    """Get all seismograms of an event ordered by descending great circle distance.
 
     Note:
-        Each seismogram is detrended/filtered/resampled/normalised
-        synchronously in `_prepare_seismogram_for_plotting`, with no
-        batching or progress feedback - for an event with a large number of
-        seismograms, the plot window can take a noticeable moment to appear
-        with no indication that anything is happening.
+        Each seismogram is prepared synchronously in
+        `_prepare_seismogram_for_plotting`, with no batching or progress
+        feedback. For an event with a large number of seismograms, the plot
+        window can take a noticeable moment to appear.
 
     Args:
         event: AimbatEvent.
 
     Returns:
         List of tuples containing the seismogram, station, distance from the
-            event, initial pick `t0`, working pick `t1` (or `None` if not
-            set), and seismogram ID for each seismogram.
+            event, initial picks, and seismogram ID for each seismogram.
     """
 
     data = [
@@ -86,8 +73,7 @@ def event_seismograms(
             _prepare_seismogram_for_plotting(s),
             s.station,
             distance(s.station, s.event) / 1000,
-            s.t0,
-            s.parameters.t1,
+            _initial_picks(s),
             s.id,
         )
         for s in event.seismograms
@@ -98,26 +84,23 @@ def event_seismograms(
 
 def station_seismograms(
     station: AimbatStation,
-) -> list[
-    tuple[MiniSeismogram, AimbatEvent, pd.Timestamp, pd.Timestamp | None, uuid.UUID]
-]:
-    """Get all seismograms for a particular station ordered by pick time.
+) -> list[tuple[MiniSeismogram, AimbatEvent, list[pd.Timestamp], uuid.UUID]]:
+    """Get all seismograms of a station ordered by event time.
 
     Note:
-        See `event_seismograms` - the same synchronous, unbatched
-        preparation cost applies here.
+        See `event_seismograms`. The same synchronous, unbatched preparation
+        cost applies here.
 
     Args:
         station: AimbatStation.
 
     Returns:
-        List of tuples containing the seismogram, event, initial pick `t0`,
-            working pick `t1` (or `None` if not set), and seismogram ID for
-            each seismogram.
+        List of tuples containing the seismogram, event, initial picks, and
+            seismogram ID for each seismogram.
     """
     data = [
-        (_prepare_seismogram_for_plotting(s), s.event, s.t0, s.parameters.t1, s.id)
+        (_prepare_seismogram_for_plotting(s), s.event, _initial_picks(s), s.id)
         for s in station.seismograms
     ]
-    data.sort(key=lambda x: x[3] or x[2])
+    data.sort(key=lambda x: x[1].time)
     return data

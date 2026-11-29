@@ -5,17 +5,21 @@ it was computed from are unchanged. Each value is stored with a digest of
 those parameters, and is valid while that digest equals the digest of the
 current parameters.
 
-Five digests are kept per event:
+Five digests are kept per phase:
 
 | Digest | Covers |
 |---|---|
-| stack | event parameters that are inputs to the stack, and the stack inputs of each selected seismogram |
-| seismogram CC | the stack digest, and that seismogram's own stack inputs |
-| MCCC | event parameters that are inputs to MCCC, and the MCCC inputs of each seismogram in the run |
-| instance | every seismogram CC digest of the event |
-| tracked | every parameter of the event and its seismograms that is not bookkeeping |
+| stack | phase parameters that are inputs to the stack, and the stack inputs of each selected member with an initial pick |
+| seismogram CC | the stack digest, and that member's own stack inputs |
+| MCCC | phase parameters that are inputs to MCCC, and the MCCC inputs of each member in the run |
+| instance | every seismogram CC digest of the phase |
+| tracked | every parameter of the phase and its members that is not bookkeeping, and each member's initial pick |
 
-Which parameter belongs to which digest is read from the parameter specs.
+Which parameter belongs to which digest is read from the parameter specs. A
+member's pick enters the stack and MCCC digests as its effective pick: the
+refined pick if it is set, otherwise the initial pick. A member without an
+initial pick is not processed, so it has no seismogram CC digest and its
+stored `iccs_cc` is never valid.
 
 ## Encoding
 
@@ -30,8 +34,9 @@ stores them:
 - booleans as the integers 0 and 1,
 - floats as stored.
 
-Seismograms are listed in ascending order of ID. Any change to what goes into
-a payload, or to how a value is written, must bump `ENCODING_VERSION`.
+Members are listed in ascending order of seismogram ID. Any change to what
+goes into a payload, or to how a value is written, must bump
+`ENCODING_VERSION`.
 """
 
 import hashlib
@@ -41,28 +46,32 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Self
 
-from sqlalchemy import column, select, table
+from sqlalchemy import and_, column, select, table
 from sqlmodel import Session
 
 from aimbat.models._parameters import (
-    EVENT_PARAMETER_SPECS,
+    PHASE_PARAMETER_SPECS,
     SEISMOGRAM_PARAMETER_SPECS,
     Reach,
 )
 
 __all__ = ["Validity"]
 
-ENCODING_VERSION = 1
+ENCODING_VERSION = 2
 """Version of the payload encoding. Part of every digest."""
 
-_STACK_EVENT_FIELDS = sorted(
-    name for name, spec in EVENT_PARAMETER_SPECS.items() if spec.stack is Reach.EVENT
+_REFINED_PICK = "refined_pick"
+_INITIAL_PICK = "initial_pick"
+_EFFECTIVE_PICK = "pick"
+
+_STACK_PHASE_FIELDS = sorted(
+    name for name, spec in PHASE_PARAMETER_SPECS.items() if spec.stack is Reach.PHASE
 )
-_MCCC_EVENT_FIELDS = sorted(
-    name for name, spec in EVENT_PARAMETER_SPECS.items() if spec.mccc is Reach.EVENT
+_MCCC_PHASE_FIELDS = sorted(
+    name for name, spec in PHASE_PARAMETER_SPECS.items() if spec.mccc is Reach.PHASE
 )
-_TRACKED_EVENT_FIELDS = sorted(
-    name for name, spec in EVENT_PARAMETER_SPECS.items() if not spec.bookkeeping
+_TRACKED_PHASE_FIELDS = sorted(
+    name for name, spec in PHASE_PARAMETER_SPECS.items() if not spec.bookkeeping
 )
 _STACK_SEISMOGRAM_FIELDS = sorted(
     name
@@ -77,29 +86,30 @@ _MCCC_SEISMOGRAM_FIELDS = sorted(
 _TRACKED_SEISMOGRAM_FIELDS = sorted(
     name for name, spec in SEISMOGRAM_PARAMETER_SPECS.items() if not spec.bookkeeping
 )
-# A seismogram parameter that is an input to the stack for the whole event
-# decides whether the seismogram is part of the stack.
+# A seismogram parameter that is an input to the stack for the whole phase
+# decides whether the member is part of the stack.
 (_STACK_MEMBERSHIP_FIELD,) = (
     name
     for name, spec in SEISMOGRAM_PARAMETER_SPECS.items()
-    if spec.stack is Reach.EVENT
+    if spec.stack is Reach.PHASE
 )
-_EVENT_FIELDS = sorted(EVENT_PARAMETER_SPECS)
+_PHASE_FIELDS = sorted(PHASE_PARAMETER_SPECS)
 _SEISMOGRAM_FIELDS = sorted(SEISMOGRAM_PARAMETER_SPECS)
 
 
 @dataclass(frozen=True)
-class EventInputs:
-    """The stored parameters of one event and its seismograms."""
+class PhaseInputs:
+    """The stored parameters of one phase and its members."""
 
-    event_id: str
-    """Event ID, as stored."""
+    phase_id: str
+    """Phase ID, as stored."""
 
     parameters: Mapping[str, Any]
-    """Event parameters by field name, as stored."""
+    """Phase parameters by field name, as stored."""
 
-    seismograms: Mapping[str, Mapping[str, Any]]
-    """Seismogram parameters by field name, keyed by seismogram ID as stored."""
+    members: Mapping[str, Mapping[str, Any]]
+    """Seismogram parameters by field name, with `initial_pick`, keyed by
+    seismogram ID as stored."""
 
 
 def _digest(name: str, content: Any) -> str:
@@ -113,52 +123,79 @@ def _pick(values: Mapping[str, Any], names: list[str]) -> dict[str, Any]:
     return {name: values[name] for name in names}
 
 
-@dataclass(frozen=True)
-class EventDigests:
-    """The digests of one event's parameters.
+def _processing_inputs(values: Mapping[str, Any], names: list[str]) -> dict[str, Any]:
+    """A member's inputs to processing, with the effective pick for the refined one."""
+    picked = {name: values[name] for name in names if name != _REFINED_PICK}
+    if _REFINED_PICK in names:
+        refined = values[_REFINED_PICK]
+        picked[_EFFECTIVE_PICK] = (
+            refined if refined is not None else values[_INITIAL_PICK]
+        )
+    return picked
 
-    The MCCC digest depends on which seismograms took part in the run, so it
-    is computed on request with `mccc`.
+
+@dataclass(frozen=True)
+class PhaseDigests:
+    """The digests of one phase's parameters.
+
+    The MCCC digest depends on which members took part in the run, so it is
+    computed on request with `mccc`.
     """
 
-    inputs: EventInputs = field(repr=False)
+    inputs: PhaseInputs = field(repr=False)
     stack: str
     seismogram_cc: Mapping[uuid.UUID, str]
+    """Seismogram CC digest by seismogram ID, for members with an initial pick."""
     instance: str
     tracked: str
 
     @classmethod
-    def of(cls, inputs: EventInputs) -> Self:
-        """Compute the digests of an event's parameters."""
-        seismograms = sorted(inputs.seismograms.items())
+    def of(cls, inputs: PhaseInputs) -> Self:
+        """Compute the digests of a phase's parameters."""
+        members = sorted(inputs.members.items())
+        picked = [
+            (seismogram_id, values)
+            for seismogram_id, values in members
+            if values[_INITIAL_PICK] is not None
+        ]
         stack = _digest(
             "stack",
             {
-                "event": inputs.event_id,
-                "parameters": _pick(inputs.parameters, _STACK_EVENT_FIELDS),
-                "seismograms": [
-                    [seismogram_id, _pick(parameters, _STACK_SEISMOGRAM_FIELDS)]
-                    for seismogram_id, parameters in seismograms
-                    if parameters[_STACK_MEMBERSHIP_FIELD]
+                "phase": inputs.phase_id,
+                "parameters": _pick(inputs.parameters, _STACK_PHASE_FIELDS),
+                "members": [
+                    [
+                        seismogram_id,
+                        _processing_inputs(values, _STACK_SEISMOGRAM_FIELDS),
+                    ]
+                    for seismogram_id, values in picked
+                    if values[_STACK_MEMBERSHIP_FIELD]
                 ],
             },
         )
         seismogram_cc = {
             seismogram_id: _digest(
                 "seismogram_cc",
-                [stack, seismogram_id, _pick(parameters, _STACK_SEISMOGRAM_FIELDS)],
+                [
+                    stack,
+                    seismogram_id,
+                    _processing_inputs(values, _STACK_SEISMOGRAM_FIELDS),
+                ],
             )
-            for seismogram_id, parameters in seismograms
+            for seismogram_id, values in picked
         }
-        instance = _digest("instance", [inputs.event_id, list(seismogram_cc.values())])
+        instance = _digest("instance", [inputs.phase_id, list(seismogram_cc.values())])
         tracked = _digest(
             "tracked",
             {
-                "event": inputs.event_id,
-                "parameters": _pick(inputs.parameters, _TRACKED_EVENT_FIELDS),
-                "seismograms": [
-                    [seismogram_id, _pick(parameters, _TRACKED_SEISMOGRAM_FIELDS)]
-                    for seismogram_id, parameters in seismograms
+                "phase": inputs.phase_id,
+                "parameters": _pick(inputs.parameters, _TRACKED_PHASE_FIELDS),
+                "members": [
+                    [
+                        seismogram_id,
+                        _pick(values, [*_TRACKED_SEISMOGRAM_FIELDS, _INITIAL_PICK]),
+                    ]
+                    for seismogram_id, values in members
                 ],
             },
         )
@@ -174,21 +211,23 @@ class EventDigests:
         )
 
     def mccc(self, members: Collection[uuid.UUID]) -> str:
-        """The MCCC digest for a run over the given seismograms.
+        """The MCCC digest for a run over the given members, by seismogram ID.
 
-        A member that is no longer part of the event counts as changed.
+        A seismogram that is not a member of the phase, or has no initial pick,
+        counts as changed.
         """
-        seismograms = self.inputs.seismograms
+        current = self.inputs.members
         return _digest(
             "mccc",
             {
-                "event": self.inputs.event_id,
-                "parameters": _pick(self.inputs.parameters, _MCCC_EVENT_FIELDS),
-                "seismograms": [
+                "phase": self.inputs.phase_id,
+                "parameters": _pick(self.inputs.parameters, _MCCC_PHASE_FIELDS),
+                "members": [
                     [
                         member,
-                        _pick(seismograms[member], _MCCC_SEISMOGRAM_FIELDS)
-                        if member in seismograms
+                        _processing_inputs(current[member], _MCCC_SEISMOGRAM_FIELDS)
+                        if member in current
+                        and current[member][_INITIAL_PICK] is not None
                         else None,
                     ]
                     for member in sorted({m.hex for m in members})
@@ -198,116 +237,146 @@ class EventDigests:
 
 
 def read_inputs(
-    session: Session, event_id: uuid.UUID | None = None
-) -> dict[uuid.UUID, EventInputs]:
-    """Read the stored parameters of one event, or of every event.
+    session: Session, phase_id: uuid.UUID | None = None
+) -> dict[uuid.UUID, PhaseInputs]:
+    """Read the stored parameters of one phase, or of every phase.
 
     Pending changes in the session are flushed first, so they are included.
 
     Args:
         session: Database session.
-        event_id: Event to read. All events if `None`.
+        phase_id: Phase to read. All phases if `None`.
 
     Returns:
-        The parameters of each event, keyed by event ID.
+        The parameters of each phase, keyed by phase ID.
     """
     session.flush()
 
     # Untyped columns, so the values come back as stored.
-    event_parameters = table(
-        "aimbateventparameters",
-        column("event_id"),
-        *(column(name) for name in _EVENT_FIELDS),
+    phase = table("aimbatphase", column("id"), column("name"))
+    phase_parameters = table(
+        "aimbatphaseparameters",
+        column("phase_id"),
+        *(column(name) for name in _PHASE_FIELDS),
     )
-    seismogram = table("aimbatseismogram", column("id"), column("event_id"))
     seismogram_parameters = table(
         "aimbatseismogramparameters",
+        column("phase_id"),
         column("seismogram_id"),
         *(column(name) for name in _SEISMOGRAM_FIELDS),
     )
-
-    event_query = select(event_parameters)
-    seismogram_query = select(
-        seismogram.c.event_id,
-        seismogram.c.id,
-        *(seismogram_parameters.c[name] for name in _SEISMOGRAM_FIELDS),
-    ).join(
-        seismogram_parameters,
-        seismogram_parameters.c.seismogram_id == seismogram.c.id,
+    pick = table(
+        "aimbatpick", column("seismogram_id"), column("phase_name"), column("time")
     )
-    if event_id is not None:
-        event_query = event_query.where(event_parameters.c.event_id == event_id.hex)
-        seismogram_query = seismogram_query.where(seismogram.c.event_id == event_id.hex)
 
-    seismograms: dict[str, dict[str, Mapping[str, Any]]] = {}
-    for row in session.execute(seismogram_query).mappings():
-        seismograms.setdefault(row["event_id"], {})[row["id"]] = {
-            name: row[name] for name in _SEISMOGRAM_FIELDS
+    phase_query = select(phase_parameters)
+    member_query = (
+        select(
+            seismogram_parameters.c.phase_id,
+            seismogram_parameters.c.seismogram_id,
+            *(seismogram_parameters.c[name] for name in _SEISMOGRAM_FIELDS),
+            pick.c.time.label(_INITIAL_PICK),
+        )
+        .join(phase, phase.c.id == seismogram_parameters.c.phase_id)
+        .outerjoin(
+            pick,
+            and_(
+                pick.c.seismogram_id == seismogram_parameters.c.seismogram_id,
+                pick.c.phase_name == phase.c.name,
+            ),
+        )
+    )
+    if phase_id is not None:
+        phase_query = phase_query.where(phase_parameters.c.phase_id == phase_id.hex)
+        member_query = member_query.where(
+            seismogram_parameters.c.phase_id == phase_id.hex
+        )
+
+    members: dict[str, dict[str, Mapping[str, Any]]] = {}
+    for row in session.execute(member_query).mappings():
+        members.setdefault(row["phase_id"], {})[row["seismogram_id"]] = {
+            name: row[name] for name in [*_SEISMOGRAM_FIELDS, _INITIAL_PICK]
         }
 
-    inputs: dict[uuid.UUID, EventInputs] = {}
-    for row in session.execute(event_query).mappings():
-        stored_id = row["event_id"]
-        inputs[uuid.UUID(hex=stored_id)] = EventInputs(
-            event_id=stored_id,
-            parameters={name: row[name] for name in _EVENT_FIELDS},
-            seismograms=seismograms.get(stored_id, {}),
+    inputs: dict[uuid.UUID, PhaseInputs] = {}
+    for row in session.execute(phase_query).mappings():
+        stored_id = row["phase_id"]
+        inputs[uuid.UUID(hex=stored_id)] = PhaseInputs(
+            phase_id=stored_id,
+            parameters={name: row[name] for name in _PHASE_FIELDS},
+            members=members.get(stored_id, {}),
         )
     return inputs
 
 
 def compute_digests(
-    session: Session, event_id: uuid.UUID | None = None
-) -> dict[uuid.UUID, EventDigests]:
-    """Compute the digests of one event, or of every event, in one pass.
+    session: Session, phase_id: uuid.UUID | None = None
+) -> dict[uuid.UUID, PhaseDigests]:
+    """Compute the digests of one phase, or of every phase, in one pass.
 
     Args:
         session: Database session.
-        event_id: Event to compute. All events if `None`.
+        phase_id: Phase to compute. All phases if `None`.
 
     Returns:
-        The digests of each event, keyed by event ID.
+        The digests of each phase, keyed by phase ID.
     """
     return {
-        key: EventDigests.of(inputs)
-        for key, inputs in read_inputs(session, event_id).items()
+        key: PhaseDigests.of(inputs)
+        for key, inputs in read_inputs(session, phase_id).items()
     }
 
 
 def encode_members(members: Collection[uuid.UUID]) -> list[str]:
-    """The stored form of an MCCC run's members: hex IDs, sorted, no duplicates."""
+    """The stored form of an MCCC run's members: hex seismogram IDs, sorted, no duplicates."""
     return sorted({member.hex for member in members})
 
 
 def _read_fingerprints(
-    session: Session, event_id: uuid.UUID | None
-) -> tuple[dict[uuid.UUID, str | None], dict[uuid.UUID, tuple[str | None, Any]]]:
-    """Read the stored fingerprints of one event, or of every event.
+    session: Session, phase_id: uuid.UUID | None
+) -> tuple[
+    dict[tuple[uuid.UUID, uuid.UUID], str | None],
+    dict[uuid.UUID, tuple[str | None, Any]],
+]:
+    """Read the stored fingerprints of one phase, or of every phase.
 
     Returns:
-        The `iccs_fingerprint` of each seismogram quality row, and the
-        `mccc_fingerprint` and `mccc_members` of each event quality row.
+        The `iccs_fingerprint` of each member's quality, keyed by phase and
+        seismogram ID, and the `mccc_fingerprint` and `mccc_members` of each
+        phase's quality.
     """
-    seismogram = table("aimbatseismogram", column("id"), column("event_id"))
-    seismogram_quality = table(
-        "aimbatseismogramquality", column("seismogram_id"), column("iccs_fingerprint")
+    seismogram_parameters = table(
+        "aimbatseismogramparameters",
+        column("id"),
+        column("phase_id"),
+        column("seismogram_id"),
     )
-    event_quality = table(
-        "aimbateventquality",
-        column("event_id"),
+    seismogram_quality = table(
+        "aimbatseismogramquality",
+        column("seismogram_parameters_id"),
+        column("iccs_fingerprint"),
+    )
+    phase_quality = table(
+        "aimbatphasequality",
+        column("phase_id"),
         column("mccc_fingerprint"),
         column("mccc_members"),
     )
     iccs_query = select(
-        seismogram_quality.c.seismogram_id, seismogram_quality.c.iccs_fingerprint
-    ).join(seismogram, seismogram.c.id == seismogram_quality.c.seismogram_id)
-    mccc_query = select(event_quality)
-    if event_id is not None:
-        iccs_query = iccs_query.where(seismogram.c.event_id == event_id.hex)
-        mccc_query = mccc_query.where(event_quality.c.event_id == event_id.hex)
+        seismogram_parameters.c.phase_id,
+        seismogram_parameters.c.seismogram_id,
+        seismogram_quality.c.iccs_fingerprint,
+    ).join(
+        seismogram_parameters,
+        seismogram_parameters.c.id == seismogram_quality.c.seismogram_parameters_id,
+    )
+    mccc_query = select(phase_quality)
+    if phase_id is not None:
+        iccs_query = iccs_query.where(seismogram_parameters.c.phase_id == phase_id.hex)
+        mccc_query = mccc_query.where(phase_quality.c.phase_id == phase_id.hex)
     iccs = {
-        uuid.UUID(hex=seismogram_id): fingerprint
-        for seismogram_id, fingerprint in session.execute(iccs_query)
+        (uuid.UUID(hex=stored_phase), uuid.UUID(hex=seismogram_id)): fingerprint
+        for stored_phase, seismogram_id, fingerprint in session.execute(iccs_query)
     }
     mccc = {
         uuid.UUID(hex=stored_id): (
@@ -328,65 +397,70 @@ class Validity:
 
     def __init__(
         self,
-        digests: Mapping[uuid.UUID, EventDigests],
-        iccs_fingerprints: Mapping[uuid.UUID, str | None],
+        digests: Mapping[uuid.UUID, PhaseDigests],
+        iccs_fingerprints: Mapping[tuple[uuid.UUID, uuid.UUID], str | None],
         mccc_stamps: Mapping[uuid.UUID, tuple[str | None, Collection[str] | None]],
     ) -> None:
         """Initialise from current digests and stored fingerprints.
 
         Args:
-            digests: Digests of every event that will be asked about.
-            iccs_fingerprints: Stored `iccs_fingerprint` by seismogram ID.
-            mccc_stamps: Stored `mccc_fingerprint` and `mccc_members` by event ID.
+            digests: Digests of every phase that will be asked about.
+            iccs_fingerprints: Stored `iccs_fingerprint` by phase and seismogram ID.
+            mccc_stamps: Stored `mccc_fingerprint` and `mccc_members` by phase ID.
         """
         self._digests = dict(digests)
-        self._iccs: dict[uuid.UUID, bool] = {}
         self._mccc: dict[uuid.UUID, bool] = {}
-        for event_id, event in digests.items():
-            for seismogram_id, digest in event.seismogram_cc.items():
-                stored = iccs_fingerprints.get(seismogram_id)
-                self._iccs[seismogram_id] = stored is not None and stored == digest
-            fingerprint, members = mccc_stamps.get(event_id, (None, None))
-            self._mccc[event_id] = (
+        self._iccs: dict[tuple[uuid.UUID, uuid.UUID], bool] = {}
+        for phase_id, phase in digests.items():
+            for seismogram_id in phase.inputs.members:
+                key = (phase_id, uuid.UUID(hex=seismogram_id))
+                digest = phase.seismogram_cc.get(key[1])
+                stored = iccs_fingerprints.get(key)
+                self._iccs[key] = digest is not None and stored == digest
+            fingerprint, members = mccc_stamps.get(phase_id, (None, None))
+            self._mccc[phase_id] = (
                 fingerprint is not None
                 and members is not None
                 and fingerprint
-                == event.mccc([uuid.UUID(hex=member) for member in members])
+                == phase.mccc([uuid.UUID(hex=member) for member in members])
             )
 
     @classmethod
-    def read(cls, session: Session, event_id: uuid.UUID | None = None) -> Self:
-        """Compare the stored fingerprints of one event, or of every event.
+    def read(cls, session: Session, phase_id: uuid.UUID | None = None) -> Self:
+        """Compare the stored fingerprints of one phase, or of every phase.
 
         Pending changes in the session are flushed first.
 
         Args:
             session: Database session.
-            event_id: Event to cover. All events if `None`.
+            phase_id: Phase to cover. All phases if `None`.
         """
-        digests = compute_digests(session, event_id)
-        return cls(digests, *_read_fingerprints(session, event_id))
+        digests = compute_digests(session, phase_id)
+        return cls(digests, *_read_fingerprints(session, phase_id))
 
-    def digests(self, event_id: uuid.UUID) -> EventDigests:
-        """The current digests of an event.
+    def digests(self, phase_id: uuid.UUID) -> PhaseDigests:
+        """The current digests of a phase.
 
         Raises:
-            KeyError: If the event is not covered.
+            KeyError: If the phase is not covered.
         """
-        return self._digests[event_id]
+        return self._digests[phase_id]
 
-    def iccs_cc(self, seismogram_id: uuid.UUID) -> bool:
-        """Whether a seismogram's stored `iccs_cc` is valid.
+    def iccs_cc(self, phase_id: uuid.UUID, seismogram_id: uuid.UUID) -> bool:
+        """Whether a member's stored `iccs_cc` is valid.
+
+        A member without an initial pick is not processed, so its value is
+        never valid.
 
         Raises:
-            KeyError: If the seismogram is not covered.
+            KeyError: If the seismogram is not a member of a covered phase.
         """
-        return self._iccs[seismogram_id]
+        return self._iccs[(phase_id, seismogram_id)]
 
-    def mccc(self, event_id: uuid.UUID) -> bool:
-        """Whether an event's stored MCCC results are valid.
+    def mccc(self, phase_id: uuid.UUID) -> bool:
+        """Whether a phase's stored MCCC results are valid.
 
         Raises:
-            KeyError: If the event is not covered.
+            KeyError: If the phase is not covered.
         """
-        return self._mccc[event_id]
+        return self._mccc[phase_id]

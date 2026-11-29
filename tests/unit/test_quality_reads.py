@@ -16,17 +16,22 @@ from pathlib import Path
 import aimbat
 
 _QUALITY_FIELDS = frozenset(
-    {"iccs_cc", "mccc_cc_mean", "mccc_cc_std", "mccc_error", "mccc_rmse"}
+    {
+        "iccs_cc",
+        "mccc_cc_mean",
+        "mccc_cc_std",
+        "mccc_error",
+        "mccc_refused",
+        "mccc_rmse",
+    }
 )
 
 _ALLOWED: dict[str, frozenset[str]] = {
     # Live quality, checked against a `Validity`.
     "models/_readers.py": frozenset(
         {
-            "SeismogramQualityStats.from_event",
-            "SeismogramQualityStats.from_station",
-            "AimbatStationRead.from_station",
-            "AimbatSeismogramRead.from_seismogram",
+            "SeismogramQualityStats.from_phase",
+            "AimbatSeismogramParametersRead.from_parameters",
             # Snapshot rows.
             "SeismogramQualityStats.from_snapshot",
             "AimbatSnapshotRead.from_snapshot",
@@ -38,16 +43,8 @@ _ALLOWED: dict[str, frozenset[str]] = {
             "SeismogramQualityStats.mccc_rmse_display",
         }
     ),
-    "core/_snapshot.py": frozenset(
-        {
-            # Freezes live quality, checked against a `Validity`.
-            "create_snapshot",
-            # Snapshot rows.
-            "resync_quality",
-            "_restore_iccs_cc",
-            "dump_snapshot_results",
-        }
-    ),
+    # Snapshot rows.
+    "core/_snapshot.py": frozenset({"dump_snapshot_results"}),
     # Statistics already built from checked values.
     "_tui/_format.py": frozenset({"format_quality_panel"}),
 }

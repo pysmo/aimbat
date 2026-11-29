@@ -6,6 +6,7 @@ command are tested against `aimbat.actions` and `aimbat.core`. These tests
 check that arguments reach them and that results are shown.
 """
 
+import json
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -16,6 +17,12 @@ from sqlalchemy import Engine
 
 type _Cli = Callable[[str], None]
 type _CliJson = Callable[[str], list[Any] | dict[str, Any]]
+
+
+def _only(dump: list[Any] | dict[str, Any]) -> dict[str, Any]:
+    assert isinstance(dump, list) and len(dump) == 1
+    record: dict[str, Any] = dump[0]
+    return record
 
 
 @pytest.mark.cli
@@ -59,29 +66,28 @@ class TestDataAdd:
         cli: _Cli,
         cli_json: _CliJson,
     ) -> None:
-        """Verifies that data are added and snapshotted automatically."""
+        """Verifies that data are added, with no phase and no snapshot."""
         files = " ".join(f.as_posix() for f in multi_event_data)
         cli(f"data add {files} --no-progress")
 
         assert len(cli_json("seismogram dump")) == len(multi_event_data)
+        assert cli_json("phase dump") == []
         snapshots = cli_json("snapshot dump")
         assert isinstance(snapshots, dict)
-        assert snapshots["snapshots"]
+        assert snapshots["snapshots"] == []
 
-    def test_no_snapshot_flag(
+    def test_phases_selects_the_picks(
         self,
         patched_engine: Engine,
         multi_event_data: Sequence[Path],
         cli: _Cli,
-        cli_json: _CliJson,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Verifies that `--no-snapshot` suppresses automatic snapshots."""
+        """Verifies that `--phases` reaches the import."""
         files = " ".join(f.as_posix() for f in multi_event_data)
-        cli(f"data add {files} --no-progress --no-snapshot")
-
-        snapshots = cli_json("snapshot dump")
-        assert isinstance(snapshots, dict)
-        assert snapshots["snapshots"] == []
+        capsys.readouterr()
+        cli(f"data add {files} --no-progress --dry-run --phases pP")
+        assert " P " not in capsys.readouterr().out
 
     def test_dry_run_summary_predicts_the_real_add(
         self,
@@ -99,19 +105,19 @@ class TestDataAdd:
         files = " ".join(f.as_posix() for f in multi_event_data)
         capsys.readouterr()
         cli(f"data add {files} --no-progress --dry-run")
-        summary = capsys.readouterr().out.splitlines()[-1].strip()
+        output = " ".join(capsys.readouterr().out.split())
         assert cli_json("event dump") == []
 
-        match = re.fullmatch(
+        match = re.search(
             r"(\d+) station\(s\) added, (\d+) skipped\. "
             r"(\d+) event\(s\) added, (\d+) skipped\. "
             r"(\d+) seismogram\(s\) added, (\d+) skipped\.",
-            summary,
+            output,
         )
-        assert match is not None, f"Unexpected dry-run summary line: {summary!r}"
+        assert match is not None, f"No dry-run summary in: {output!r}"
         stations, _, events, _, seismograms, _ = (int(g) for g in match.groups())
 
-        cli(f"data add {files} --no-progress --no-snapshot")
+        cli(f"data add {files} --no-progress")
         actual = {
             "station": len(cli_json("station dump")),
             "event": len(cli_json("event dump")),
@@ -126,6 +132,51 @@ class TestDataAdd:
             "Fixture no longer exercises the bug: it needs several data sources "
             "sharing one event for a per-source count to differ from a per-event one."
         )
+
+    def test_json_picks(
+        self,
+        patched_engine: Engine,
+        sac_file_good: Path,
+        cli: _Cli,
+        cli_json: _CliJson,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """Verifies that `--type json_picks` reaches the import and lists picks."""
+        cli(f"data add {sac_file_good.as_posix()} --no-progress")
+        station, event, seismogram = (
+            _only(cli_json(f"{name} dump"))
+            for name in ("station", "event", "seismogram")
+        )
+        picks = tmp_path / "picks.json"
+        picks.write_text(
+            json.dumps(
+                [
+                    {
+                        "network": station["network"],
+                        "station": station["name"],
+                        "location": station["location"],
+                        "channel": station["channel"],
+                        "event_time": event["time"],
+                        "phase": "S",
+                        "time": seismogram["begin_time"],
+                    }
+                ]
+            )
+        )
+        capsys.readouterr()
+        cli(f"data add {picks.as_posix()} --type json_picks --no-progress --dry-run")
+        output = capsys.readouterr().out
+        channel = ".".join(
+            station[k] for k in ("network", "name", "location", "channel")
+        )
+        assert " S " in output
+        assert channel in output
+        assert "added" not in output
+
+        picks.write_text(picks.read_text().replace('"S"', '"Sfoo"'))
+        cli(f"data add {picks.as_posix()} --type json_picks --no-progress")
+        assert "IASPEI" in capsys.readouterr().err
 
     def test_use_station_and_event(
         self,

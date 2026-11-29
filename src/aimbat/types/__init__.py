@@ -6,6 +6,7 @@ from .._utils import export_module_names
 _internal_names = set(dir())
 
 from ._enums import *
+from ._names import *
 from ._pydantic import *
 from ._sqlalchemy import *
 

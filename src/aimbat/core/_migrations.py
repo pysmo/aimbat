@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SchemaMismatchError",
-    "SchemaStaleWarning",
+    "SchemaStaleError",
     "get_current_revision",
     "get_head_revision",
     "stamp_head",
@@ -52,19 +52,11 @@ _UNSTAMPED_MESSAGE = (
 )
 
 
-class SchemaStaleWarning(UserWarning):
-    """A project database's schema is behind the latest Alembic revision.
+class SchemaStaleError(RuntimeError):
+    """A project database's schema is not at the latest Alembic revision.
 
-    Raised via `warnings.warn()` rather than printed directly, so that
-    library users can react to it programmatically - e.g. promote it to a
-    hard error with `warnings.simplefilter("error", SchemaStaleWarning)` -
-    without AIMBAT itself having to decide whether a stale schema should
-    block execution. For CLI/subprocess scripting, use the
-    `AIMBAT_STRICT_SCHEMA_CHECK` setting instead: `PYTHONWARNINGS`/`-W` do
-    *not* reliably work for custom warning categories like this one, since
-    Python resolves dotted category paths very early during interpreter
-    startup, before the `aimbat` package is reliably importable (see
-    `aimbat.db`'s module docstring).
+    Raised by `aimbat.db.engine` on every connection to such a project (see
+    `aimbat.db`).
 
     Attributes:
         current_revision: The revision the database is stamped at, or `None`
@@ -106,21 +98,18 @@ def _known_ancestors_of_head() -> set[str]:
     }
 
 
-def _build_staleness_warning(current_revision: str | None) -> SchemaStaleWarning | None:
-    """Build a `SchemaStaleWarning` for `current_revision`, or `None` if up to date.
+def _build_staleness_error(current_revision: str | None) -> SchemaStaleError | None:
+    """Build a `SchemaStaleError` for `current_revision`, or `None` if up to date.
 
-    Shared by `aimbat.db`'s `first_connect` listener and the TUI's own
-    toast-based equivalent (`_tui.app.AimbatTUI._warn_if_schema_stale`) so
-    the two can't drift apart - they differ only in *how* they obtain
-    `current_revision` (a raw cursor query for reentrancy-safety reasons in
-    `db.py`'s case, `get_current_revision(engine)` in the TUI's).
+    Shared by `aimbat.db` and the TUI's upgrade prompt, so their messages
+    cannot drift apart.
 
     Args:
         current_revision: The revision the database is currently stamped
             at, or `None` for a database with no version history at all.
 
     Returns:
-        A `SchemaStaleWarning` describing the mismatch, or `None` if
+        A `SchemaStaleError` describing the mismatch, or `None` if
         `current_revision` already matches head.
     """
     head_revision = get_head_revision()
@@ -138,8 +127,7 @@ def _build_staleness_warning(current_revision: str | None) -> SchemaStaleWarning
             f"This project's database schema is out of date (at {current_revision}"
             + f", latest is {head_revision}); run `aimbat db upgrade`."
         )
-    logger.warning(message)
-    return SchemaStaleWarning(message, current_revision, head_revision, upgradeable)
+    return SchemaStaleError(message, current_revision, head_revision, upgradeable)
 
 
 def _migrations_dir() -> Path:

@@ -10,7 +10,7 @@ from pandas import Timestamp
 from sqlalchemy import Engine
 
 from aimbat import core
-from aimbat.core import PruneReport
+from aimbat.core import PickChange, PruneReport
 from aimbat.io import DataType
 
 from ._session import open_session
@@ -19,6 +19,7 @@ __all__ = [
     "AddDataResult",
     "AddedDataSource",
     "OrphanSeismogram",
+    "PickChange",
     "PruneResult",
     "add_data",
     "prune_data",
@@ -46,17 +47,12 @@ class AddDataResult:
     """Outcome of `add_data`, or of a dry run."""
 
     sources: list[AddedDataSource]
-    """All data sources processed, whether newly added or already present."""
-    duplicate_warnings: list[str]
-    """Messages about near-duplicate events merged onto existing ones.
-
-    Populated in dry runs only.
-    """
-    snapshotted_event_ids: list[UUID]
-    """Events that received new seismograms and were snapshotted."""
-    snapshot_failures: list[tuple[UUID, str]]
-    """Event ID and error message for each automatic snapshot that failed."""
+    """All data sources with a seismogram, whether new or already present."""
+    pick_changes: list[PickChange]
+    """Initial picks that are new or change time."""
     dry_run: bool
+    warnings: list[str]
+    """Warnings about the phase names of `pick_changes`."""
 
 
 def add_data(
@@ -65,15 +61,16 @@ def add_data(
     *,
     station_id: UUID | None = None,
     event_id: UUID | None = None,
+    phases: Sequence[str] | None = None,
     dry_run: bool = False,
-    auto_snapshot: bool = True,
     on_progress: Callable[[int, int], None] | None = None,
     engine: Engine | None = None,
 ) -> AddDataResult:
-    """Add data sources to the project.
+    """Add data sources and their initial picks to the project.
 
-    Data sources that are already part of the project are reused rather than
-    duplicated.
+    Records already in the project are reused, and initial picks are written
+    by seismogram and phase name. See `aimbat.core.add_data_to_project` for
+    what is refused.
 
     Args:
         data_sources: Data sources to add.
@@ -82,55 +79,47 @@ def add_data(
             of the station read from each source.
         event_id: Existing event to link every data source to, instead of
             the event read from each source.
+        phases: Names of the phases whose picks are stored, ignoring every
+            other pick. Without it, every pick is stored.
         dry_run: If True, report what would be added without changing the
             project.
-        auto_snapshot: If True, snapshot every event that receives a new
-            seismogram.
         on_progress: Callback invoked as `on_progress(done, total)` after
             each data source.
         engine: Engine to use. Defaults to the project engine.
 
     Raises:
         FileNotFoundError: If a data source does not exist.
-        ValueError: If a new event nearly, but not exactly, matches an
-            existing one. See `aimbat.core.add_data_to_project`.
+        ValueError: If a data source is refused.
     """
     with open_session(engine) as session:
-        added, station_ids, event_ids, seismogram_ids, warnings = (
-            core.add_data_to_project(
-                session,
-                data_sources,
-                data_type,
-                station_id=station_id,
-                event_id=event_id,
-                dry_run=dry_run,
-                on_progress=on_progress,
-            )
+        report = core.add_data_to_project(
+            session,
+            data_sources,
+            data_type,
+            station_id=station_id,
+            event_id=event_id,
+            phases=phases,
+            dry_run=dry_run,
+            on_progress=on_progress,
         )
         sources = [
             AddedDataSource(
-                sourcename=str(ds.sourcename),
-                station_id=ds.seismogram.station_id,
-                event_id=ds.seismogram.event_id,
-                seismogram_id=ds.seismogram_id,
-                new_station=ds.seismogram.station_id not in station_ids,
-                new_event=ds.seismogram.event_id not in event_ids,
-                new_seismogram=ds.seismogram_id not in seismogram_ids,
+                sourcename=source.sourcename,
+                station_id=source.station_id,
+                event_id=source.event_id,
+                seismogram_id=source.seismogram_id,
+                new_station=source.station_id not in report.existing_station_ids,
+                new_event=source.event_id not in report.existing_event_ids,
+                new_seismogram=source.seismogram_id
+                not in report.existing_seismogram_ids,
             )
-            for ds in added
+            for source in report.sources
         ]
-        if dry_run:
-            return AddDataResult(sources, warnings, [], [], dry_run=True)
-
-        session.commit()
-        snapshotted: list[UUID] = []
-        failures: list[tuple[UUID, str]] = []
-        if auto_snapshot:
-            snapshotted, failures = core.create_snapshots_for_added_data(
-                session, added, seismogram_ids
-            )
+        if not dry_run:
             session.commit()
-    return AddDataResult(sources, warnings, snapshotted, failures, dry_run=False)
+    return AddDataResult(
+        sources, report.pick_changes, dry_run=dry_run, warnings=report.warnings
+    )
 
 
 @dataclass(frozen=True)
@@ -213,7 +202,6 @@ def prune_data(
     dry_run: bool = False,
     prune_empty_stations: bool = False,
     prune_empty_events: bool = False,
-    auto_snapshot: bool = True,
     force: bool = False,
     confirm: Callable[[PruneResult], bool] | None = None,
     engine: Engine | None = None,
@@ -228,8 +216,6 @@ def prune_data(
             seismograms.
         prune_empty_events: If True, also delete events left without
             seismograms.
-        auto_snapshot: If True, snapshot every event that loses seismograms
-            before deleting anything.
         force: If True, treat a data source whose presence cannot be
             determined (an unreadable file, an unreachable mount) as
             vanished. Otherwise such a source is an error and nothing is
@@ -251,7 +237,6 @@ def prune_data(
             dry_run=dry_run,
             prune_empty_stations=prune_empty_stations,
             prune_empty_events=prune_empty_events,
-            auto_snapshot=auto_snapshot,
             force=force,
             confirm=core_confirm,
         )

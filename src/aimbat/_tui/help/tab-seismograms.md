@@ -1,92 +1,100 @@
 # Live data tab
 
-This tab shows the seismograms for the currently selected event. If the
-table is empty, go to the **Project** tab and select an event first
-(`s`, or `Enter` → **Select event**, on any event row).
+This tab shows the members of the current phase: the seismograms of the
+selected event on the component of the phase. The table is empty until an event
+is selected on the **Project** tab (`s` on an event row) and a phase is selected
+(`p`).
 
-**Everything here is synced directly to the database.** Row actions (toggle
-select, toggle flip, reset, delete) take effect immediately — there is no
-separate save step. The table reflects the current state at all times.
+**Every change here is written to the database immediately.** Row actions
+(toggle select, toggle flip, reset, delete) take effect at once, with no save
+step.
 
 ---
 
-## What you see
+## Contents
 
-Each row is one seismogram (one station recording of one event). The columns are:
+Each row is one member of the phase. A seismogram that is a member of several
+phases, such as P and pP on Z, has a separate state in each. The columns are:
 
 | Column | Description |
 |--------|-------------|
-| Name | Recording station name (network.station) |
-| Channel | Station channel code |
-| Select | `✓` if this seismogram is included in the ICCS stack, `✗` if excluded |
-| Flip | `✓` if the waveform's polarity has been inverted (multiplied by −1) |
-| Δt (s) | Arrival time residual (t1 − t0) in seconds. Empty until a phase-arrival pick has been set. |
-| MCCC err Δt (s) | Per-seismogram timing uncertainty from the last MCCC run. Only shown after MCCC has been run. |
-| Stack CC | Correlation coefficient against the current ICCS stack. Higher is better. Seismograms below `min_cc` are excluded automatically if autoselect is on. |
-| MCCC CC | Mean cross-correlation coefficient from the MCCC cluster. Only shown after MCCC has been run. |
-| MCCC CC std | Standard deviation of cross-correlation coefficients in the MCCC cluster. Only shown after MCCC has been run. |
+| ID | Shortened ID of the seismogram |
+| Name | Station network and name |
+| Channel | Channel code |
+| Initial pick | The initial pick of the seismogram for this phase, read from its data source. Empty for a member without one |
+| Select | `✓` if the member is included in the ICCS stack |
+| Flip | Marked if the polarity of the member is inverted (multiplied by −1) |
+| Δt (s) | Refined pick minus initial pick, in seconds. Empty until a refined pick is set |
+| MCCC err Δt (s) | Timing uncertainty from the last MCCC run |
+| MCCC refused | Whether the last MCCC run left the pick unrefined |
+| Stack CC | Correlation coefficient with the current ICCS stack |
+| MCCC CC | Mean cross-correlation coefficient in the MCCC run |
+| MCCC CC std | Standard deviation of the cross-correlation coefficients in the MCCC run |
+
+Quality columns show only values that are valid for the current parameters and
+picks. MCCC columns are empty until MCCC has run.
+
+### Members without an initial pick
+
+A member without an initial pick is listed but not processed: ICCS and MCCC
+leave it out, it has no Stack CC, and its plot is empty. It is processed once a
+data source supplies the pick (`aimbat data add`, from the data source or a
+picks file). Alignment is refused for a phase with no member that has an
+initial pick.
 
 ### The ICCS stack
 
-ICCS (Iterative Cross-Correlation and Stack) is the core alignment
-algorithm. It cross-correlates each selected seismogram against the current
-stack waveform, adjusts the picks, rebuilds the stack, and repeats until
-convergence. Only seismograms with `Select = ✓` contribute to the stack.
+ICCS (Iterative Cross-Correlation and Stack) cross-correlates each selected
+member against the stack, adjusts the refined picks, rebuilds the stack, and
+repeats until it converges. Only members with `Select = ✓` contribute to the
+stack. A member without a refined pick starts from its initial pick.
 
-The Stack CC column is recalculated each time the event is loaded or after
-any parameter change — it shows how well each seismogram matches the current
-stack, even before you run alignment. After running ICCS (`a`), the picks
-(Δt) and Stack CC values are updated and written to the database immediately.
+Stack CC is computed whenever the ICCS instance is built, which happens when the
+phase is selected and after a parameter change, so it is available before any
+alignment. An ICCS run (`a`) updates the refined picks and Stack CC.
 
 ### Seismogram plot (right panel)
 
-When a row is highlighted the right panel shows the processed waveform for
-that seismogram in two tabs:
+The right panel shows the highlighted member in two tabs:
 
-- **CC** — the cross-correlation seismogram: tapered and normalised to the
-  window used for alignment. This is exactly what ICCS correlates against
-  the stack.
-- **Context** — the same trace with extra padding beyond the time window,
-  normalised within the window. Use this to check whether the window
-  boundaries fit the surrounding signal.
+- **CC**: the cross-correlation seismogram, tapered and normalised in the time
+  window. This is what ICCS correlates with the stack.
+- **Context**: the same seismogram with extra waveform beyond the time window,
+  for judging the window boundaries.
 
-The x-axis shows time in seconds relative to the phase-arrival pick (t1), or
-relative to t0 if t1 has not yet been set. The y-axis shows normalised
-amplitude — tick labels are hidden since the absolute scale is arbitrary.
+The x-axis is time in seconds relative to the refined pick, or to the initial
+pick while no refined pick is set. Amplitudes are normalised.
 
 ### Note (right panel)
 
-A free-text Markdown note for the highlighted seismogram. Switch to **Edit**
-to type, then back to **View** to render the Markdown. Notes are saved
-automatically whenever the editor loses focus. Each seismogram has its own
-note, which persists in the database.
+A Markdown note for the highlighted seismogram. **Edit** shows the text and
+**View** renders it. A note is saved whenever the editor loses focus or the View
+tab is selected. The note belongs to the seismogram, not to the phase.
 
-### Typical workflow
+### Typical sequence
 
-1. Select an event in the Project tab.
-2. Check the seismograms here — look for outliers (very low Stack CC) or
-   wrongly-polarised traces (flip flag).
-3. Run ICCS (`a`) to align all selected seismograms.
-4. Use the interactive tools (`t`) to manually adjust picks or the time
-   window if needed.
-5. Exclude obvious outliers with **Toggle select** (press `s` on the row,
-   or `Enter` for the menu).
-6. Take a snapshot (`n`) to save a checkpoint.
-7. Run MCCC (`a` → MCCC) for the final high-precision picks.
+1. Select an event on the Project tab, and a phase with `p`.
+2. Look for outliers (very low Stack CC) and reversed polarity.
+3. Run ICCS (`a`, then **ICCS**).
+4. Adjust the picks or the time window with the interactive tools (`t`) where
+   needed.
+5. Exclude clear outliers with **Toggle select** (`s` on the row).
+6. Take a snapshot (`n`).
+7. Run MCCC (`a`, then **MCCC**) for the final picks.
 
 ---
 
 ## Row actions
 
-Each action's key works directly once this table has focus, or via `Enter`
-for the equivalent menu.
+Each key runs its action while this table is focused. `Enter` opens the same
+actions as a menu.
 
 | Key | Action | Description |
 |-----|--------|-------------|
-| `s` | Toggle select | Include or exclude this seismogram from the ICCS stack |
-| `f` | Toggle flip | Invert polarity — use this if a seismogram is clearly upside down |
-| `u` | Reset seismogram | Restore all per-seismogram parameters (t1, select, flip) to their defaults |
-| `d` | Delete seismogram | Remove this seismogram from the project permanently |
+| `s` | Toggle select | Include or exclude the member from the ICCS stack |
+| `f` | Toggle flip | Invert the polarity of the member |
+| `u` | Reset seismogram | Reset the refined pick, select and flip of the member to their defaults. Other phases of the seismogram are not affected |
+| `d` | Delete seismogram | Delete the seismogram from the project, with its initial picks and its state in every phase |
 
 ---
 
@@ -98,7 +106,7 @@ for the equivalent menu.
 | `k` / `↑` | Move up |
 | `h` / `l` | Scroll left / right (wide tables) |
 | `g` / `G` | Jump to top / bottom |
-| `Enter` | Open row action menu |
+| `Enter` | Open the row action menu |
 
 ---
 
@@ -106,18 +114,19 @@ for the equivalent menu.
 
 | Key | Action |
 |-----|--------|
-| `a` | Run alignment (opens ICCS / MCCC menu) |
-| `t` | Open interactive tools |
-| `p` | Edit processing parameters |
-| `n` | Create a new snapshot |
+| `a` | Run alignment (ICCS or MCCC menu) |
+| `t` | Open the interactive tools |
+| `p` | Select the phase of the selected event |
+| `P` | Edit the parameters of the current phase |
+| `n` | Create a snapshot of the current phase |
 | `r` | Refresh all panels |
-| `c` | Toggle light/dark colour theme |
-| `H` / `L` | Switch tabs (vim-style left/right) |
+| `c` | Toggle the light and dark colour themes |
+| `H` / `L` | Switch tabs |
 | `?` | Show this help |
 | `q` | Quit |
 
-The tools modal (`t`) additionally supports `c` (toggle context waveforms)
-and `a` (include all seismograms) for every tool, and `z` (zero-phase
-instead of causal filtering) for phase pick, time window, and min CC. The
-alignment modal (`a`) supports `f` (autoflip) and `s` (autoselect) for ICCS,
-and `a` (include all seismograms) for MCCC.
+In the tools menu (`t`), `c` toggles the context waveforms and `a` includes all
+members, for every tool. `z` switches **Refined pick**, **Time window** and
+**Min CC** between zero-phase and causal filtering. In the alignment menu
+(`a`), `f` toggles autoflip and `s` autoselect for ICCS, and `a` includes all
+members for MCCC.

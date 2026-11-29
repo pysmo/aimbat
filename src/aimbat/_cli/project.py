@@ -67,13 +67,11 @@ def cli_project_info(
     from sqlalchemy.exc import NoResultFound
     from sqlmodel import Session, select
 
-    import aimbat.core._event as event
-    import aimbat.core._seismogram as seismogram
     import aimbat.core._station as station
-    from aimbat.core import resolve_event
+    from aimbat.core import get_completed_phases, resolve_event
     from aimbat.core._project import _project_exists
     from aimbat.db import engine
-    from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatStation
+    from aimbat.models import AimbatEvent, AimbatPhase, AimbatSeismogram, AimbatStation
 
     if not _project_exists(engine):
         raise RuntimeError(
@@ -91,16 +89,15 @@ def cli_project_info(
                 grid.add_row("AIMBAT Project File: ", str(engine.url.database))
 
         events = len(session.exec(select(AimbatEvent)).all())
-        completed_events = len(event.get_completed_events(session))
+        phases = len(session.exec(select(AimbatPhase)).all())
+        completed_phases = len(get_completed_phases(session))
         stations = len(session.exec(select(AimbatStation)).all())
         seismograms = len(session.exec(select(AimbatSeismogram)).all())
-        selected_seismograms = len(
-            seismogram.get_selected_seismograms(session, all_events=True)
-        )
 
+        grid.add_row("Number of Events: ", str(events))
         grid.add_row(
-            "Number of Events (total/completed): ",
-            f"({events}/{completed_events})",
+            "Number of Phases (total/completed): ",
+            f"({phases}/{completed_phases})",
         )
 
         try:
@@ -110,14 +107,12 @@ def cli_project_info(
                 station.get_stations_in_event(session, target_event.id)
             )
             seismograms_in_event = len(target_event.seismograms)
-            selected_seismograms_in_event = len(
-                seismogram.get_selected_seismograms(session, event_id=target_event_id)
-            )
+            phases_in_event = len(target_event.phases)
         except (NoResultFound, ValueError, RuntimeError):
             target_event_id = None
             active_stations = None
             seismograms_in_event = None
-            selected_seismograms_in_event = None
+            phases_in_event = None
 
         def _fmt(value: int | UUID | None) -> str:
             return "—" if value is None else str(value)
@@ -130,13 +125,10 @@ def cli_project_info(
         )
 
         grid.add_row(
-            "Number of Seismograms in Project (total/selected): ",
-            f"({seismograms}/{selected_seismograms})",
+            "Number of Seismograms in Project (total/selected event): ",
+            f"({seismograms}/{_fmt(seismograms_in_event)})",
         )
-        grid.add_row(
-            "Number of Seismograms in Selected Event (total/selected): ",
-            f"({_fmt(seismograms_in_event)}/{_fmt(selected_seismograms_in_event)})",
-        )
+        grid.add_row("Number of Phases in Selected Event: ", _fmt(phases_in_event))
 
         console = Console()
         console.print(

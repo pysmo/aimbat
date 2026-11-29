@@ -1,12 +1,14 @@
-"""Functional tests for AIMBAT db CLI commands that require a real file.
+"""Functional tests for the AIMBAT schema checks and upgrades on a real file.
 
 These tests are run via subprocess so that Alembic operates on an actual
 database file rather than an in-memory database.
 """
 
 import os
+import shutil
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
@@ -92,17 +94,11 @@ class TestDbCommands:
 
 @pytest.mark.slow
 @pytest.mark.cli
-class TestSchemaStalenessWarning:
-    """Tests for the staleness check every CLI command performs. Unlike the
-    underlying `aimbat.db` warning (advisory by default - see its module
-    docstring), `handle_issues` unconditionally promotes it to a hard
-    failure for AIMBAT's own CLI, so every command either fully succeeds or
-    cleanly fails with the same attributable message - never silently
-    continues, and never crashes later with a raw, unrelated
-    `sqlalchemy.exc.OperationalError` from whatever query happens to first
-    touch a drifted column. Each `aimbat_subprocess` call is a fresh
-    process, so the check (fired once via `first_connect`) is exercised
-    independently by each command below.
+class TestSchemaStaleness:
+    """Every command refuses a project whose schema is out of date.
+
+    Each `aimbat_subprocess` call is a fresh process, so the check runs
+    independently for each command below.
     """
 
     def test_silent_when_up_to_date(
@@ -110,7 +106,7 @@ class TestSchemaStalenessWarning:
         aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     ) -> None:
         """A freshly created (and therefore immediately-stamped) project
-        should never trigger the warning.
+        is never refused.
         """
         aimbat_subprocess(["project", "create"])
         result = aimbat_subprocess(["db", "current"])
@@ -128,7 +124,7 @@ class TestSchemaStalenessWarning:
         with closing(sqlite3.connect(db_path)) as connection, connection:
             connection.execute("DROP TABLE alembic_version")
 
-        result = aimbat_subprocess(["db", "current"])
+        result = aimbat_subprocess(["event", "list"])
 
         assert result.returncode != 0
         assert "earlier development version of AIMBAT" in result.stderr
@@ -151,13 +147,13 @@ class TestSchemaStalenessWarning:
         assert "earlier development version of AIMBAT" in result.stderr
         assert "run `aimbat db upgrade`" not in result.stderr
 
-    def test_warns_on_unrecognised_revision(
+    def test_fails_on_unrecognised_revision(
         self,
         aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
         db_path: Path,
     ) -> None:
         """A database stamped at a revision this installation doesn't
-        recognise must get a distinct warning that does not tell the user to
+        recognise is refused with a message that does not tell the user to
         run `aimbat db upgrade`, which can't resolve an unknown revision.
         "Behind a known revision" isn't constructible with only a baseline;
         see `TestUpgradeAcrossRevisions` in
@@ -169,12 +165,29 @@ class TestSchemaStalenessWarning:
                 "UPDATE alembic_version SET version_num = 'not_a_real_revision'"
             )
 
-        result = aimbat_subprocess(["db", "current"])
+        result = aimbat_subprocess(["event", "list"])
 
         assert result.returncode != 0
         assert "different version of AIMBAT" in result.stderr
         assert "not_a_real_revision" in result.stderr
         assert "run `aimbat db upgrade`" not in result.stderr
+
+    def test_current_reports_an_unrecognised_revision(
+        self,
+        aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+        db_path: Path,
+    ) -> None:
+        """`aimbat db current` is not refused on a stale project."""
+        aimbat_subprocess(["project", "create"])
+        with closing(sqlite3.connect(db_path)) as connection, connection:
+            connection.execute(
+                "UPDATE alembic_version SET version_num = 'not_a_real_revision'"
+            )
+
+        result = aimbat_subprocess(["db", "current"])
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "not_a_real_revision"
 
     def test_upgrade_fails_cleanly_on_unrecognised_revision(
         self,
@@ -197,12 +210,12 @@ class TestSchemaStalenessWarning:
         assert "different version of AIMBAT" in result.stderr
         assert "Can't locate revision" not in result.stderr
 
-    def test_no_warning_when_no_project_exists(
+    def test_no_staleness_error_when_no_project_exists(
         self,
         aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     ) -> None:
         """No project at all should surface only the existing "run aimbat
-        project create" error, not a staleness warning about it.
+        project create" error, not a staleness error.
         """
         result = aimbat_subprocess(["db", "current"])
         assert "run `aimbat db upgrade`" not in result.stderr
@@ -210,83 +223,198 @@ class TestSchemaStalenessWarning:
 
 @pytest.mark.slow
 @pytest.mark.cli
-class TestStrictSchemaCheck:
-    """Tests for `AIMBAT_STRICT_SCHEMA_CHECK`.
+class TestEngineRefusesStaleSchema:
+    """`aimbat.db.engine` used directly, outside the CLI and the TUI."""
 
-    AIMBAT's own CLI (see `TestSchemaStalenessWarning` above) and TUI always
-    treat a stale schema as a hard failure now, regardless of this setting -
-    so it no longer has any observable effect on `aimbat` commands. Its
-    remaining, narrower purpose is third-party code using `aimbat.db.engine`
-    directly (bypassing AIMBAT's CLI/TUI entirely), which is what the tests
-    below exercise. Exists because `PYTHONWARNINGS`/`-W` don't reliably work
-    for third-party warning categories (Python resolves them too early
-    during interpreter startup), so this setting sidesteps that by calling
-    `warnings.simplefilter` programmatically instead of relying on
-    env-var-driven filter parsing.
-    """
-
-    def test_still_succeeds_when_strict_and_up_to_date(
-        self,
-        aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Strict mode doesn't affect an already up-to-date project."""
-        aimbat_subprocess(["project", "create"])
-
-        monkeypatch.setenv("AIMBAT_STRICT_SCHEMA_CHECK", "true")
-        result = aimbat_subprocess(["db", "current"])
-
-        assert result.returncode == 0, result.stderr
-
-    def test_stale_warning_still_raises_only_once_per_process(
-        self,
-        aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
-        db_path: Path,
-    ) -> None:
-        """SQLAlchemy's `first_connect` is only marked complete if its
-        listener returns without raising - since strict mode makes it raise
-        deliberately, relying on `first_connect` alone would mean it fires
-        again on every subsequent *new* physical connection within the same
-        process, not just once. This matters less for AIMBAT's own CLI/TUI
-        (both exit on the first occurrence regardless) than for a
-        third-party script built directly on `aimbat.db.engine` that catches
-        the exception and keeps running - exactly what this test does:
-        opens the real `aimbat.db.engine` directly (bypassing the CLI) to
-        exercise several new connections within one process and confirm
-        only the first raises.
-        """
-        aimbat_subprocess(["project", "create"])
+    def test_every_connection_is_refused_unless_allowed(self, db_path: Path) -> None:
+        """Each connection raises, and `stale_schema_allowed` lets one through."""
+        subprocess.run(
+            [sys.executable, "-c", _SCRIPT.format(code="create_project(engine)")],
+            check=True,
+            env=_env(db_path),
+        )
         with closing(sqlite3.connect(db_path)) as connection, connection:
             connection.execute("DROP TABLE alembic_version")
 
-        env = os.environ.copy()
-        env["AIMBAT_DB_URL"] = f"sqlite+pysqlite:///{db_path}"
-        env["AIMBAT_STRICT_SCHEMA_CHECK"] = "true"
         result = subprocess.run(
-            [
-                "uv",
-                "run",
-                "python",
-                "-c",
-                (
-                    "from aimbat.db import engine\n"
-                    "raised = []\n"
-                    "for _ in range(3):\n"
-                    "    try:\n"
-                    "        with engine.connect():\n"
-                    "            pass\n"
-                    "    except Exception as e:\n"
-                    "        raised.append(type(e).__name__)\n"
-                    "print(len(raised))\n"
-                ),
-            ],
+            [sys.executable, "-c", _SCRIPT.format(code=_CONNECT_THREE_TIMES)],
             capture_output=True,
             text=True,
-            env=env,
+            env=_env(db_path),
         )
 
         assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "1", (
-            f"expected exactly 1 raise across 3 new connections, "
-            f"got stdout={result.stdout!r} stderr={result.stderr!r}"
+        assert result.stdout.split() == ["SchemaStaleError"] * 3 + ["allowed"]
+
+    def test_a_project_going_stale_in_process_is_refused(self, db_path: Path) -> None:
+        """A connection after the schema changes is refused, however many came before."""
+        result = subprocess.run(
+            [sys.executable, "-c", _SCRIPT.format(code=_GO_STALE_IN_PROCESS)],
+            capture_output=True,
+            text=True,
+            env=_env(db_path),
         )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["connected", "SchemaStaleError"]
+
+
+@pytest.mark.slow
+@pytest.mark.cli
+class TestUpgradingAStaleProject:
+    """The upgrade paths on `aimbat.db.engine`, against a project one revision behind.
+
+    The project is created with AIMBAT's migrations, and the subprocess then
+    runs with one empty revision added on top of them.
+    """
+
+    @pytest.fixture
+    def stale_env(self, db_path: Path, tmp_path: Path) -> dict[str, str]:
+        import aimbat._migrations
+        from aimbat.core import get_head_revision
+
+        migrations = tmp_path / "migrations"
+        shutil.copytree(
+            Path(aimbat._migrations.__file__).parent,
+            migrations,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (migrations / "versions" / f"{_NEW_REVISION}_empty.py").write_text(
+            _EMPTY_REVISION.format(down=get_head_revision())
+        )
+        env = _env(db_path)
+        subprocess.run(
+            [sys.executable, "-c", _SCRIPT.format(code="create_project(engine)")],
+            check=True,
+            env=env,
+        )
+        env["TEST_MIGRATIONS_DIR"] = str(migrations)
+        return env
+
+    def test_db_upgrade(self, stale_env: dict[str, str]) -> None:
+        result = _run_newer_release(_DB_UPGRADE, stale_env)
+
+        assert result.stdout.split() == ["SchemaStaleError", _NEW_REVISION]
+
+    def test_tui_upgrade_prompt(self, stale_env: dict[str, str]) -> None:
+        result = _run_newer_release(_TUI_UPGRADE, stale_env)
+
+        modal, after, revision = result.stdout.split()
+        assert (modal, revision) == ("SchemaStaleModal", _NEW_REVISION)
+        assert after != "SchemaStaleModal"
+
+
+_SCRIPT = """
+from aimbat.core import create_project
+from aimbat.db import engine, stale_schema_allowed
+{code}
+"""
+
+_GO_STALE_IN_PROCESS = """
+import sqlite3
+from contextlib import closing
+
+create_project(engine)
+for _ in range(2):
+    with engine.connect():
+        pass
+print("connected")
+with closing(sqlite3.connect(engine.url.database)) as connection, connection:
+    connection.execute("DROP TABLE alembic_version")
+try:
+    with engine.connect():
+        pass
+except Exception as e:
+    print(type(e).__name__)
+"""
+
+_NEW_REVISION = "ffffffffffff"
+
+_EMPTY_REVISION = (
+    f'revision = "{_NEW_REVISION}"\n'
+    + 'down_revision = "{down}"\n'
+    + "branch_labels = None\n"
+    + "depends_on = None\n\n\n"
+    + "def upgrade() -> None:\n    pass\n\n\n"
+    + "def downgrade() -> None:\n    pass\n"
+)
+
+_NEWER_RELEASE = """
+import os
+import shutil
+from pathlib import Path
+
+from aimbat.core import _migrations
+
+_migrations._migrations_dir = lambda: Path(os.environ["TEST_MIGRATIONS_DIR"])
+
+from aimbat.core import get_current_revision
+from aimbat.db import engine
+{code}
+print(get_current_revision(engine))
+"""
+
+_DB_UPGRADE = """
+from aimbat.app import app
+
+try:
+    with engine.connect():
+        pass
+except Exception as e:
+    print(type(e).__name__)
+try:
+    app(["db", "upgrade"])
+except SystemExit as e:
+    if e.code:
+        raise
+"""
+
+_TUI_UPGRADE = """
+import asyncio
+
+from aimbat._tui.app import AimbatTUI
+
+
+async def main() -> None:
+    async with AimbatTUI().run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        print(type(pilot.app.screen).__name__)
+        await pilot.press("u")
+        await pilot.pause()
+        print(type(pilot.app.screen).__name__)
+
+
+asyncio.run(main())
+"""
+
+
+def _run_newer_release(
+    code: str, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        [sys.executable, "-c", _NEWER_RELEASE.format(code=code)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+_CONNECT_THREE_TIMES = """
+for _ in range(3):
+    try:
+        with engine.connect():
+            pass
+    except Exception as e:
+        print(type(e).__name__)
+with stale_schema_allowed(), engine.connect():
+    print("allowed")
+"""
+
+
+def _env(db_path: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AIMBAT_")}
+    env["AIMBAT_DB_URL"] = f"sqlite+pysqlite:///{db_path}"
+    env["AIMBAT_LOGFILE"] = str(db_path.with_suffix(".log"))
+    return env

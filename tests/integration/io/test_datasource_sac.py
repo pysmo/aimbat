@@ -29,9 +29,7 @@ from aimbat.io import _base as io_base
 from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
-    AimbatEventParameters,
     AimbatSeismogram,
-    AimbatSeismogramParameters,
     AimbatStation,
 )
 
@@ -58,10 +56,7 @@ def _persist_sac(session: Session, sac_file: Path) -> AimbatSeismogram:
     """
     sac = SAC.from_file(sac_file)
 
-    event = AimbatEvent.model_validate(
-        sac.event,
-        update={"parameters": AimbatEventParameters()},
-    )
+    event = AimbatEvent.model_validate(sac.event)
     session.add(event)
     session.flush()
 
@@ -71,20 +66,17 @@ def _persist_sac(session: Session, sac_file: Path) -> AimbatSeismogram:
 
     seismogram = AimbatSeismogram.model_validate(
         sac.seismogram,
-        update={
-            "t0": sac.timestamps.t0,
-            "parameters": AimbatSeismogramParameters(),
-            "event": event,
-            "station": station,
-        },
+        update={"event": event, "station": station},
     )
     session.add(seismogram)
     session.flush()
 
-    datasource = AimbatDataSource(
-        sourcename=str(sac_file),
-        datatype=DataType.SAC,
-        seismogram=seismogram,
+    datasource = AimbatDataSource.model_validate(
+        {
+            "sourcename": str(sac_file),
+            "datatype": DataType.SAC,
+            "seismogram_id": seismogram.id,
+        }
     )
     session.add(datasource)
     session.commit()
@@ -163,10 +155,7 @@ class TestSacEvent:
             session (Session): Database session.
         """
         sac = SAC.from_file(sac_file_good)
-        event = AimbatEvent.model_validate(
-            sac.event,
-            update={"parameters": AimbatEventParameters()},
-        )
+        event = AimbatEvent.model_validate(sac.event)
         session.add(event)
         session.commit()
         session.refresh(event)
@@ -186,10 +175,7 @@ class TestSacEvent:
             session (Session): Database session.
         """
         sac = SAC.from_file(sac_file_good)
-        event = AimbatEvent.model_validate(
-            sac.event,
-            update={"parameters": AimbatEventParameters()},
-        )
+        event = AimbatEvent.model_validate(sac.event)
         session.add(event)
         session.commit()
 
@@ -223,7 +209,6 @@ class TestSacSeismogram:
 
         assert seis.begin_time == sac.seismogram.begin_time.round("us")
         assert seis.delta == sac.seismogram.delta
-        assert seis.t0 == sac.timestamps.t0.round("us")  # type: ignore
 
     def test_read_data_from_sac(self, sac_file_good: Path, session: Session) -> None:
         """Verifies that AimbatSeismogram.data returns the waveform from the SAC file.
@@ -342,7 +327,7 @@ class TestSacSeismogram:
             with Session(engine_from_file) as session_b:
                 other = session_b.get(AimbatSeismogram, seismogram_id)
                 assert other is not None
-                other.t0 = other.begin_time
+                other.delta = other.delta * 2
                 session_b.commit()
 
             # Session B's commit did not flush session A's staged write.
@@ -396,27 +381,21 @@ class TestSacSeismogram:
             np.zeros_like(original_data),
         )
 
-    def test_write_data_on_detached_instance_is_eager(
+    def test_write_data_on_detached_instance_is_refused(
         self, sac_file_good: Path, session: Session
     ) -> None:
-        """With no owning session there is no transaction, so the write is eager.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-            session (Session): Database session.
-        """
+        """With no owning session there is no commit, so the write is refused."""
         seis = _persist_sac(session, sac_file_good)
         session.commit()
         original_data = seis.data.copy()
         session.expunge(seis)
         assert seis.datasource is not None  # loaded before expunge
 
-        seis.data = np.zeros_like(original_data)
+        with pytest.raises(RuntimeError, match="no session"):
+            seis.data = np.zeros_like(original_data)
 
-        # Written straight away, no commit needed.
         np.testing.assert_array_equal(
-            SAC.from_file(sac_file_good).seismogram.data,
-            np.zeros_like(original_data),
+            SAC.from_file(sac_file_good).seismogram.data, original_data
         )
 
     def test_staged_write_survives_savepoint_rollback(
@@ -436,7 +415,7 @@ class TestSacSeismogram:
 
         with pytest.raises(RuntimeError, match="abort savepoint"):
             with session.begin_nested():
-                seis.t0 = seis.begin_time
+                seis.delta = seis.delta * 2
                 raise RuntimeError("abort savepoint")
 
         # Savepoint rolled back; the staged write is still pending.
@@ -514,8 +493,16 @@ class TestSacSeismogram:
         original_data = seis.data.copy()
 
         seis.data = np.zeros_like(original_data)
-        # A duplicate 1:1 parameters row trips the unique index at flush.
-        session.add(AimbatSeismogramParameters(seismogram_id=seis.id))
+        # A second data source for the seismogram trips the unique index.
+        session.add(
+            AimbatDataSource.model_validate(
+                {
+                    "sourcename": "other.sac",
+                    "datatype": DataType.SAC,
+                    "seismogram_id": seis.id,
+                }
+            )
+        )
 
         with pytest.raises(IntegrityError):
             session.commit()

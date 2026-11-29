@@ -1,13 +1,22 @@
+"""Read models: short IDs with a session, and the observation listing."""
+
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 from sqlmodel import Session, select
 
+from aimbat.core import add_phase, initial_picks
 from aimbat.core._snapshot import create_snapshot
 from aimbat.core._validity import Validity
 from aimbat.models import (
     AimbatEvent,
+    AimbatEventRead,
+    AimbatPhase,
+    AimbatPhaseRead,
     AimbatSeismogram,
+    AimbatSeismogramParametersRead,
     AimbatSeismogramRead,
-    AimbatSnapshot,
     AimbatSnapshotRead,
     AimbatStation,
     AimbatStationRead,
@@ -15,74 +24,64 @@ from aimbat.models import (
 
 
 @pytest.fixture
-def mock_station(loaded_session: Session) -> AimbatStation:
-    """Returns the first station from the loaded session."""
-    station = loaded_session.exec(select(AimbatStation)).first()
-    assert station is not None
-    return station
+def phase(loaded_session: Session) -> AimbatPhase:
+    event_id = loaded_session.exec(select(AimbatEvent.id)).first()
+    assert event_id is not None
+    return add_phase(loaded_session, event_id, "P", "Z")
 
 
-@pytest.fixture
-def mock_seismogram(loaded_session: Session) -> AimbatSeismogram:
-    """Returns the first seismogram from the loaded session."""
-    seismogram = loaded_session.exec(select(AimbatSeismogram)).first()
-    assert seismogram is not None
-    return seismogram
+def _first[T](session: Session, model: type[T]) -> T:
+    record = session.exec(select(model)).first()
+    assert record is not None
+    return record
 
 
-@pytest.fixture
-def mock_snapshot(loaded_session: Session) -> AimbatSnapshot:
-    """Creates and returns a snapshot for the first event."""
-    event = loaded_session.exec(select(AimbatEvent)).first()
-    assert event is not None
-    create_snapshot(loaded_session, event, comment="test snapshot")
-    snapshot = loaded_session.exec(select(AimbatSnapshot)).one_or_none()
-    assert snapshot is not None
-    return snapshot
+_READERS: dict[str, Callable[[Session, AimbatPhase], Callable[..., Any]]] = {
+    "event": lambda s, p: lambda **kw: AimbatEventRead.from_event(p.event, **kw),
+    "phase": lambda s, p: lambda **kw: AimbatPhaseRead.from_phase(p, **kw),
+    "station": lambda s, p: (
+        lambda **kw: AimbatStationRead.from_station(_first(s, AimbatStation), **kw)
+    ),
+    "seismogram": lambda s, p: (
+        lambda **kw: AimbatSeismogramRead.from_seismogram(
+            _first(s, AimbatSeismogram), **kw
+        )
+    ),
+    "snapshot": lambda s, p: (
+        lambda **kw: AimbatSnapshotRead.from_snapshot(
+            create_snapshot(s, p, comment="test"), **kw
+        )
+    ),
+}
 
 
-def test_station_read_short_id(
-    loaded_session: Session, mock_station: AimbatStation
+@pytest.mark.parametrize("reader", _READERS.values(), ids=_READERS.keys())
+def test_short_id_needs_a_session(
+    loaded_session: Session,
+    phase: AimbatPhase,
+    reader: Callable[[Session, AimbatPhase], Callable[..., Any]],
 ) -> None:
-    # Without session
-    read = AimbatStationRead.from_station(mock_station, Validity.read(loaded_session))
-    assert read.short_id is None
+    read = reader(loaded_session, phase)
+    assert read().short_id is None
+    short_id = read(session=loaded_session).short_id
+    assert short_id is not None
+    assert len(short_id) >= 2
 
-    # With session
-    read_with_session = AimbatStationRead.from_station(
-        mock_station, Validity.read(loaded_session), session=loaded_session
+
+def test_member_read(loaded_session: Session, phase: AimbatPhase) -> None:
+    member = phase.seismogram_parameters[0]
+    initial = initial_picks(loaded_session, phase)[member.seismogram_id]
+    read = AimbatSeismogramParametersRead.from_parameters(
+        member, initial, Validity.read(loaded_session, phase.id), loaded_session
     )
-    assert read_with_session.short_id is not None
-    assert len(read_with_session.short_id) >= 2
+    assert read.seismogram_id == member.seismogram_id
+    assert read.short_seismogram_id is not None
+    assert read.initial_pick == initial
+    assert read.delta_t is None
+    assert read.phase_id == phase.id
 
 
-def test_seismogram_read_short_id(
-    loaded_session: Session, mock_seismogram: AimbatSeismogram
-) -> None:
-    # Without session
-    read = AimbatSeismogramRead.from_seismogram(
-        mock_seismogram, Validity.read(loaded_session)
-    )
-    assert read.short_id is None
-
-    # With session
-    read_with_session = AimbatSeismogramRead.from_seismogram(
-        mock_seismogram, Validity.read(loaded_session), session=loaded_session
-    )
-    assert read_with_session.short_id is not None
-    assert len(read_with_session.short_id) >= 2
-
-
-def test_snapshot_read_short_id(
-    loaded_session: Session, mock_snapshot: AimbatSnapshot
-) -> None:
-    # Without session
-    read = AimbatSnapshotRead.from_snapshot(mock_snapshot)
-    assert read.short_id is None
-
-    # With session
-    read_with_session = AimbatSnapshotRead.from_snapshot(
-        mock_snapshot, session=loaded_session
-    )
-    assert read_with_session.short_id is not None
-    assert len(read_with_session.short_id) >= 2
+def test_seismogram_read_lists_its_picks(loaded_session: Session) -> None:
+    seismogram = _first(loaded_session, AimbatSeismogram)
+    read = AimbatSeismogramRead.from_seismogram(seismogram)
+    assert all(pick.phase_name in read.picks for pick in seismogram.picks)

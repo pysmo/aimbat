@@ -4,14 +4,18 @@ Helper functions are tested directly (no subprocess).  The REPL itself is
 exercised via subprocess with piped stdin.
 """
 
+import io
 import os
 import subprocess
+import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from rich.console import Console
+from sqlalchemy import Engine
 
-from aimbat._cli.shell import _build_completion_dict, _extract_event_flag
+from aimbat._cli.shell import _build_completion_dict, _check_iccs, _extract_event_flag
 from aimbat.app import app as aimbat_app
 
 _LOG_DIR = Path(__file__).parents[1] / ".logs"
@@ -102,6 +106,27 @@ class TestExtractEventFlag:
 # ===========================================================================
 # _build_completion_dict
 # ===========================================================================
+
+
+@pytest.mark.cli
+class TestCheckIccs:
+    @pytest.mark.parametrize("component", ["z", ""])
+    def test_component_from_the_environment(
+        self,
+        loaded_engine: Engine,
+        cli: Callable[[str | list[str]], None],
+        event_id: str,
+        monkeypatch: pytest.MonkeyPatch,
+        component: str,
+    ) -> None:
+        """`DEFAULT_COMPONENT` is read as the commands read it."""
+        cli(f"phase add P Z --event-id {event_id}")
+        monkeypatch.setenv("DEFAULT_COMPONENT", component)
+        console = Console(file=io.StringIO())
+
+        bound = _check_iccs(console, None, startup=True, event_id=uuid.UUID(event_id))
+
+        assert bound is not None
 
 
 class TestBuildCompletionDict:

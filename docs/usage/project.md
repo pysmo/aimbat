@@ -24,8 +24,8 @@ database schema in a new SQLite file.
 
 === "TUI"
 
-    Launch the TUI. If no project exists in the current directory, a prompt
-    offers to create one or quit.
+    Launch the TUI. If no project exists in the current directory, a prompt offers
+    to create one or quit.
 
     ```bash
     aimbat tui
@@ -52,8 +52,8 @@ directory. The location only needs to be set once.
 !!! warning "Keep the project on local storage"
 
     SQLite relies on POSIX file locking, which is not reliable over network
-    filesystems (NFS, SMB, and similar). A project database on a network share
-    can be corrupted. Keep `aimbat.db` on a local disk.
+    filesystems (NFS, SMB, and similar). A project database on a network share can
+    be corrupted. Keep `aimbat.db` on a local disk.
 
 ### A different path
 
@@ -96,8 +96,8 @@ AIMBAT_DB_URL=sqlite+pysqlite:////absolute/path/to/project.db aimbat tui
 
     AIMBAT supports only `sqlite`-family URLs. A non-SQLite backend will not work
     correctly even with a driver installed: AIMBAT tells whether stored quality
-    metrics are still up to date by comparing parameter values in the form
-    SQLite stores them.
+    metrics are still up to date by comparing parameter values in the form SQLite
+    stores them.
 
 ### Precedence
 
@@ -113,8 +113,8 @@ Check what is in effect with `aimbat utils settings`, or
 
 ## Upgrading a project
 
-AIMBAT changes the database schema between some releases. A project created by an
-older version must be brought up to date:
+AIMBAT changes the database schema between some releases. A project created by
+an older version must be brought up to date:
 
 === "CLI"
 
@@ -130,9 +130,9 @@ older version must be brought up to date:
 
 === "TUI"
 
-    Launch the TUI. A stale schema is caught on startup, before any panel that
-    might query a column the live schema doesn't have: a modal offers to
-    upgrade now (`u` or **Enter**) or quit.
+    Launch the TUI. A stale schema is caught on startup, before any panel that might
+    query a column the live schema doesn't have: a modal offers to upgrade now (`u`
+    or **Enter**) or quit.
 
     ```bash
     aimbat tui
@@ -141,11 +141,15 @@ older version must be brought up to date:
 === "API"
 
     ```python
-    from aimbat.db import engine
+    from aimbat.db import engine, stale_schema_allowed
     from aimbat.core import upgrade_project
 
-    upgrade_project(engine)
+    with stale_schema_allowed():
+        upgrade_project(engine)
     ```
+
+    Outside [`stale_schema_allowed`][aimbat.db.stale_schema_allowed], the engine
+    refuses to connect to an out-of-date project.
 
 This is safe to run at any time. It does nothing if the project is already
 current, and otherwise upgrades the schema without touching events, seismograms,
@@ -153,17 +157,16 @@ parameters, or snapshots.
 
 !!! warning "Projects from development versions"
 
-    A project made with an earlier development version of AIMBAT cannot be
-    upgraded, and AIMBAT will not open it. Your seismogram files are not
-    affected. Rename or move the project file (or point `AIMBAT_PROJECT` at a
-    new one), run `aimbat project create`, and add the same files again with
-    `aimbat data add`. Picks and parameters from the old project are not
-    carried over.
+    A project made with an earlier development version of AIMBAT cannot be upgraded,
+    and AIMBAT will not open it. Your seismogram files are not affected. Rename or
+    move the project file (or point `AIMBAT_PROJECT` at a new one), run
+    `aimbat project create`, and add the same files again with `aimbat data add`.
+    Picks and parameters from the old project are not carried over.
 
-Until a project is upgraded, every other `aimbat` command refuses to run against
-it: the CLI and shell report the error, and the TUI shows a blocking dialog.
-The Python API differs: see
-[What every interface enforces](index.md#what-every-interface-enforces).
+Until a project is upgraded, every `aimbat` command other than `db upgrade` and
+`db current` refuses to run against it. The CLI and shell report the error, and
+the TUI shows a blocking dialog. In the Python API, every connection through
+`aimbat.db.engine` raises `SchemaStaleError`.
 
 Check the current schema version without upgrading:
 
@@ -182,10 +185,11 @@ Check the current schema version without upgrading:
 === "API"
 
     ```python
-    from aimbat.db import engine
+    from aimbat.db import engine, stale_schema_allowed
     from aimbat.core import get_current_revision
 
-    revision = get_current_revision(engine)  # None if never stamped
+    with stale_schema_allowed():
+        revision = get_current_revision(engine)  # None if never stamped
     ```
 
 The TUI has no equivalent command; it runs this same check automatically on

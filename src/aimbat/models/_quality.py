@@ -9,15 +9,16 @@ from aimbat.types import (
 )
 
 __all__ = [
-    "AimbatEventQualityBase",
+    "AimbatPhaseQualityBase",
     "AimbatSeismogramQualityBase",
 ]
 
 
-class AimbatEventQualityBase(SQLModel):
-    """Base class defining event-level quality metrics.
+class AimbatPhaseQualityBase(SQLModel):
+    """Quality metrics of a phase.
 
-    Fields are `None` when the corresponding algorithm has not been run yet.
+    Inherited by the live and the snapshot table. Fields are `None` until
+    MCCC has run.
     """
 
     mccc_rmse: PydanticNonNegativeTimedelta | None = Field(
@@ -37,12 +38,22 @@ class AimbatEventQualityBase(SQLModel):
         ),
     )
 
+    mccc_fingerprint: str | None = Field(
+        default=None,
+        title="MCCC fingerprint",
+        description=(
+            "Digest of the parameters the MCCC results of the phase and its "
+            + "members were computed from."
+        ),
+    )
+
 
 class AimbatSeismogramQualityBase(SQLModel):
-    """Base class defining seismogram-level quality metrics.
+    """Quality metrics of one seismogram in one phase.
 
-    Fields are `None` when the corresponding algorithm has not been run for
-    this seismogram.
+    Inherited by the live and the snapshot table. Fields are `None` until the
+    corresponding algorithm has run for this seismogram. The MCCC values are
+    valid while the phase's `mccc_fingerprint` matches.
     """
 
     iccs_cc: float | None = Field(
@@ -51,6 +62,12 @@ class AimbatSeismogramQualityBase(SQLModel):
         le=1.0,
         title="ICCS CC",
         description="Pearson cross-correlation coefficient of this seismogram with the ICCS stack.",
+    )
+
+    iccs_fingerprint: str | None = Field(
+        default=None,
+        title="ICCS fingerprint",
+        description="Digest of the parameters `iccs_cc` was computed from.",
     )
 
     mccc_cc_mean: float | None = Field(
@@ -72,5 +89,17 @@ class AimbatSeismogramQualityBase(SQLModel):
         default=None,
         sa_type=SAPandasTimedelta,
         title="MCCC error",
-        description="Timing precision (standard error from covariance matrix) from the MCCC run.",
+        description=(
+            "Timing precision (standard error from covariance matrix) from the "
+            + "MCCC run. `None` for a pick MCCC left unrefined."
+        ),
+    )
+
+    mccc_refused: bool | None = Field(
+        default=None,
+        title="MCCC refused",
+        description=(
+            "Whether MCCC left the pick unrefined, because its shift would have "
+            + "moved the window outside the data. `None` until MCCC has run."
+        ),
     )

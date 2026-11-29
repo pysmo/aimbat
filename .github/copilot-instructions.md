@@ -37,7 +37,7 @@ AIMBAT is not just a tool for producing delay times for tomographic inversions. 
 
 ## Architecture
 
-AIMBAT is a seismological tool for automated and interactive measurement of body-wave arrival times. It processes SAC-format seismograms and stores state in a SQLite database.
+AIMBAT is a seismological tool for automated and interactive measurement of body-wave arrival times. It reads seismograms and their initial picks from data sources (SAC, miniSEED, JSON) and stores state in a SQLite database.
 
 ### Module Layout
 
@@ -47,15 +47,21 @@ src/aimbat/
 ├── _cli/            # CLI commands (thin layer, writes go through actions/)
 ├── _tui/            # Textual TUI application
 ├── actions/         # One function per user action: own session, one commit
-├── core/            # Building blocks: flush only, the caller commits
+├── core/            # Building blocks: flush only, the caller commits (one module per record type, plus:)
 │   ├── _data.py          # Data ingestion entry point
-│   ├── _iccs.py          # ICCS/MCCC alignment (wraps pysmo.tools.iccs), BoundICCS cache
+│   ├── _phase.py         # Phases, their members' parameters, phase selection (resolve_phase)
+│   ├── _pick.py          # Initial picks
+│   ├── _iccs.py          # ICCS/MCCC alignment (wraps pysmo.tools.iccs), BoundICCS cache per phase
 │   ├── _snapshot.py      # Parameter and quality capture for rollback/comparison
+│   ├── _prune.py         # Deletion of seismograms whose data source has vanished
+│   ├── _project.py       # Project creation and deletion
+│   ├── _migrations.py    # Alembic wrappers and the schema staleness check
+│   ├── _session.py       # Session helpers
 │   └── _validity.py      # Parameter digests that decide whether quality values are valid
 ├── models/          # SQLModel ORM definitions (events, seismograms, stations, etc.)
 │   ├── _models.py        # All table models
 │   ├── _parameters.py    # Parameter bases and ParameterSpec (what each parameter affects)
-│   ├── _quality.py       # AimbatEventQualityBase, AimbatSeismogramQualityBase
+│   ├── _quality.py       # AimbatPhaseQualityBase, AimbatSeismogramQualityBase
 │   └── _readers.py       # Read models for display and export
 ├── plot/            # Matplotlib plots and interactive tools
 ├── types/           # Custom Pydantic and SQLAlchemy types
@@ -69,11 +75,12 @@ src/aimbat/
 
 ### Data Flow
 
-1. Data are ingested via `aimbat data add` → `actions` → `core/_data.py` → `io/` → stored in SQLite
-2. Commands that act on an event take `--event-id`, defaulting to the `DEFAULT_EVENT_ID` environment variable; nothing about the selection is stored in the project. `core` functions take the event ID directly
-3. ICCS (Iterative Cross-Correlation and Stack) aligns seismograms: `core/_iccs.py` wraps `pysmo.tools.iccs`; ICCS CC values are written to `AimbatSeismogramQuality` whenever an instance is built
-4. MCCC (Multi-Channel Cross-Correlation) refines arrival time picks; results are written to `AimbatEventQuality` and `AimbatSeismogramQuality`
-5. Snapshots (`core/_snapshot.py`) capture a point-in-time copy of parameters **and** quality metrics
+1. Data are ingested via `aimbat data add` → `actions` → `core/_data.py` → `io/` → stored in SQLite. Import brings observations only (station, event, seismogram, initial picks) and refuses what the models cannot represent; it never creates a phase
+2. A phase (`aimbat phase add NAME COMPONENT`) is one phase name on one component of an event, the unit of processing. Its members are the seismograms of the event on that component
+3. Commands that act on a phase take `--event` (alias `--event-id`), `--phase` and `--component`, defaulting to the `DEFAULT_EVENT_ID`, `DEFAULT_PHASE` and `DEFAULT_COMPONENT` environment variables; nothing about the selection is stored in the project. `core` and `actions` functions take the phase or its ID directly
+4. ICCS (Iterative Cross-Correlation and Stack) aligns the members of a phase that have an initial pick: `core/_iccs.py` wraps `pysmo.tools.iccs` and caches one `BoundICCS` per phase; ICCS CC values are written to `AimbatSeismogramQuality` whenever an instance is built
+5. MCCC (Multi-Channel Cross-Correlation) refines arrival time picks; results are written to `AimbatPhaseQuality` and `AimbatSeismogramQuality`
+6. Snapshots (`core/_snapshot.py`) capture a point-in-time copy of the parameters **and** quality of a phase and its members; initial picks are not frozen
 
 ### Transactions
 
@@ -87,26 +94,29 @@ Parameters and quality follow the same three-layer pattern:
 
 | Layer | Parameters | Quality |
 |-------|-----------|---------|
-| Base (fields only) | `AimbatEventParametersBase` / `AimbatSeismogramParametersBase` | `AimbatEventQualityBase` / `AimbatSeismogramQualityBase` |
-| Live table (one row per event/seismogram) | `AimbatEventParameters` / `AimbatSeismogramParameters` | `AimbatEventQuality` / `AimbatSeismogramQuality` |
-| Snapshot table (point-in-time copy) | `AimbatEventParametersSnapshot` / `AimbatSeismogramParametersSnapshot` | `AimbatEventQualitySnapshot` / `AimbatSeismogramQualitySnapshot` |
+| Base (fields only) | `AimbatPhaseParametersBase` / `AimbatSeismogramParametersBase` | `AimbatPhaseQualityBase` / `AimbatSeismogramQualityBase` |
+| Live table (one row per phase / member of a phase) | `AimbatPhaseParameters` / `AimbatSeismogramParameters` | `AimbatPhaseQuality` / `AimbatSeismogramQuality` |
+| Snapshot table (point-in-time copy) | `AimbatPhaseParametersSnapshot` / `AimbatSeismogramParametersSnapshot` | `AimbatPhaseQualitySnapshot` / `AimbatSeismogramQualitySnapshot` |
 
-- **AimbatEvent**: seismic event; its parameters, quality and snapshots hang off it
-- **AimbatSeismogram**: links to AimbatEvent + AimbatStation; stores `t0` (initial pick); delegates `data` to the data source
-- **AimbatSeismogramParameters**: per-seismogram `t1` (refined pick), `flip`, `select`
-- **AimbatSeismogramQuality**: live quality: `iccs_cc` (written whenever an ICCS instance is built), `mccc_error`, `mccc_cc_mean`, `mccc_cc_std` (written after MCCC runs)
-- **AimbatEventQuality**: live quality: `mccc_rmse` (written after MCCC runs)
-- **AimbatSnapshot**: point-in-time container; holds parameter snapshots for all seismograms and, when available, quality snapshots
+- **AimbatEvent**: seismic event; its phases hang off it
+- **AimbatSeismogram**: links to AimbatEvent + AimbatStation, unique on both; its component is the last character of the channel code; delegates `data` to the data source
+- **AimbatPick**: an initial pick, an observation: `seismogram_id`, `phase_name`, `time`, unique on (`seismogram_id`, `phase_name`). The initial pick of a member is found by key; nothing refers to a pick
+- **AimbatPhase**: `event_id`, `name`, `component`, unique on all three; owns its parameters (with `completed`), quality and snapshots
+- **AimbatSeismogramParameters**: one seismogram in one phase: `refined_pick`, `flip`, `select`, unique on (`phase_id`, `seismogram_id`). One function (`create_member_parameters`) creates them, on `phase add` and on import of a new seismogram
+- **AimbatSeismogramQuality**: live quality of a member, 1:1 through `seismogram_parameters_id`: `iccs_cc` (written whenever an ICCS instance is built), `mccc_error`, `mccc_cc_mean`, `mccc_cc_std`, `mccc_refused` (written after MCCC runs)
+- **AimbatPhaseQuality**: live quality: `mccc_rmse` (written after MCCC runs)
+- **AimbatSnapshot**: point-in-time container of a phase; holds parameter and quality snapshots for its members, matched to live records by phase and `seismogram_id` (no foreign key)
+- Every write of a table model in `src` goes through `model_validate` (table models skip validation in `__init__`); an AST test fails on a direct constructor call
 - **SAPandasTimestamp / SAPandasTimedelta** in `types/_sqlalchemy.py`: custom SQLAlchemy type decorators storing pandas timestamps as UTC datetimes and timedeltas as nanosecond integers
 
 ### Quality validity
 
 - Each parameter declares what it affects through a `ParameterSpec` in `models/_parameters.py` (stack, MCCC, or bookkeeping).
-- Quality values are stored with a fingerprint of the parameters they were computed from: `AimbatSeismogramQuality.iccs_fingerprint` and `AimbatEventQuality.mccc_fingerprint`.
+- Quality values are stored with a fingerprint of the inputs they were computed from: `AimbatSeismogramQuality.iccs_fingerprint` and `AimbatPhaseQuality.mccc_fingerprint`. Digests are computed per phase and include each member's effective pick (refined pick, else initial pick).
 - `core/_validity.py` computes the current digests. A stored value counts only while its fingerprint matches; a `Validity` object, built once per command, is passed to every reader of quality values.
-- Nothing nulls stale values. There are no database triggers; a parameter change simply makes the old fingerprint stop matching.
-- Snapshots store quality values without fingerprints. A rollback restores parameters first, then restores quality values from a snapshot whose digests match (`resync_quality`) and stamps them with the current digests.
-- MCCC membership is stored explicitly (`AimbatEventQuality.mccc_members`), not inferred from `select`, since MCCC can be run with `--all`.
+- Nothing nulls stale values. There are no database triggers; a parameter or initial pick change simply makes the old fingerprint stop matching.
+- Snapshots freeze all quality, valid or not, with its fingerprints. A rollback restores parameters, member state and quality together, and validity judges the restored values like any other. Quality is never restored outside a rollback.
+- MCCC membership is stored explicitly (`AimbatPhaseQuality.mccc_members`), not inferred from `select`, since MCCC can be run with `--all`.
 
 ### Configuration
 
@@ -120,7 +130,7 @@ Settings live in `_config.py` as a `pydantic-settings` class. All settings can b
 - **UUID generation is seeded** (`random.Random(42)`) in tests via `mock_uuid4` autouse fixture — do not rely on random UUIDs in assertions
 - Override a setting with `monkeypatch.setattr(aimbat.settings, "<name>", value)`
 - `loaded_engine` / `loaded_session` give a project with the multi-event test data already ingested (built once per worker and copied)
-- Test assets (SAC files) live in `tests/assets/`; use `tmp_path_factory` copies to avoid mutating them
+- Test data come from testkit (`testkit.fixtures`), including two-phase and three-component events; use `tmp_path_factory` copies to avoid mutating them
 - Mirror `src/aimbat/` directory structure under `tests/` (e.g. `tests/unit/core/`, `tests/unit/models/`)
 - Matplotlib comparison tests use `--mpl` flag; baseline images live in `baseline/`
 - Tests run in parallel with pytest-xdist; subprocess-based functional tests are marked `slow`

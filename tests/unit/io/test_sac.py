@@ -11,7 +11,7 @@ from pysmo.classes import SAC
 from aimbat.io import DataType, SeismogramReadContext
 from aimbat.io.sac import (
     create_event_from_sacfile,
-    create_seismogram_from_sacfile_and_pick_header,
+    create_seismogram_from_sacfile,
     create_station_from_sacfile,
     read_seismogram_data_from_sacfile,
     write_seismogram_data_to_sacfile,
@@ -177,15 +177,6 @@ class TestCreateEvent:
         assert event.longitude == sac.event.longitude
         assert event.depth == sac.event.depth
 
-    def test_has_parameters(self, sac_file_good: Path) -> None:
-        """Verifies that the created event has initialised parameters.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        event = create_event_from_sacfile(sac_file_good)
-        assert event.parameters is not None
-
     def test_nonexistent_file_raises(self, tmp_path: Path) -> None:
         """Verifies that creating an event from a non-existent file raises FileNotFoundError.
 
@@ -197,7 +188,7 @@ class TestCreateEvent:
 
 
 # ===================================================================
-# create_seismogram_from_sacfile_and_pick_header
+# create_seismogram_from_sacfile
 # ===================================================================
 
 
@@ -210,7 +201,7 @@ class TestCreateSeismogram:
         Args:
             sac_file_good (Path): Path to a valid SAC file.
         """
-        seis = create_seismogram_from_sacfile_and_pick_header(sac_file_good, "t0")
+        seis = create_seismogram_from_sacfile(sac_file_good)
         assert isinstance(seis, AimbatSeismogram)
 
     def test_fields_match_sac(self, sac_file_good: Path) -> None:
@@ -220,35 +211,12 @@ class TestCreateSeismogram:
             sac_file_good (Path): Path to a valid SAC file.
         """
         sac = SAC.from_file(sac_file_good)
-        seis = create_seismogram_from_sacfile_and_pick_header(sac_file_good, "t0")
+        seis = create_seismogram_from_sacfile(sac_file_good)
 
         assert isinstance(seis.begin_time, Timestamp)
         assert seis.begin_time == sac.seismogram.begin_time
         assert isinstance(seis.delta, Timedelta)
         assert seis.delta == sac.seismogram.delta
-
-    def test_t0_uses_requested_pick_header(self, sac_file_good: Path) -> None:
-        """Verifies that t0 is populated from the specified pick header.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        sac = SAC.from_file(sac_file_good)
-
-        seis_t0 = create_seismogram_from_sacfile_and_pick_header(sac_file_good, "t0")
-        assert seis_t0.t0 == sac.timestamps.t0
-
-        seis_t1 = create_seismogram_from_sacfile_and_pick_header(sac_file_good, "t1")
-        assert seis_t1.t0 == sac.timestamps.t1
-
-    def test_has_parameters(self, sac_file_good: Path) -> None:
-        """Verifies that the created seismogram has initialised parameters.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        seis = create_seismogram_from_sacfile_and_pick_header(sac_file_good, "t0")
-        assert seis.parameters is not None
 
     def test_nonexistent_file_raises(self, tmp_path: Path) -> None:
         """Verifies that creating a seismogram from a non-existent file raises FileNotFoundError.
@@ -257,38 +225,4 @@ class TestCreateSeismogram:
             tmp_path (Path): Temporary directory path.
         """
         with pytest.raises(FileNotFoundError):
-            create_seismogram_from_sacfile_and_pick_header(
-                tmp_path / "missing.sac", "t0"
-            )
-
-    def test_invalid_pick_header_raises(self, sac_file_good: Path) -> None:
-        """Verifies that an invalid pick header names the setting that selects it.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        with pytest.raises(ValueError, match="is not a SAC pick header") as excinfo:
-            create_seismogram_from_sacfile_and_pick_header(
-                sac_file_good, "nonexistent_header"
-            )
-        assert "sac_pick_header" in str(excinfo.value)
-
-    def test_none_pick_raises(self, sac_file_good: Path) -> None:
-        """Verifies that an unset pick header names the header and the setting.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        sac = SAC.from_file(sac_file_good)
-        # Find a timestamp header that is None.
-        none_header = None
-        for name in ["t4", "t5", "t6", "t7", "t8", "t9"]:
-            if getattr(sac.timestamps, name) is None:
-                none_header = name
-                break
-        assert none_header is not None, "expected at least one None timestamp header"
-
-        with pytest.raises(ValueError, match="No initial pick found") as excinfo:
-            create_seismogram_from_sacfile_and_pick_header(sac_file_good, none_header)
-        assert none_header in str(excinfo.value)
-        assert "sac_pick_header" in str(excinfo.value)
+            create_seismogram_from_sacfile(tmp_path / "missing.sac")

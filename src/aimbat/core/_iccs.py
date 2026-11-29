@@ -1,17 +1,19 @@
-"""Build and run ICCS/MCCC instances for AIMBAT events, and track their live quality metrics.
+"""Build and run ICCS/MCCC instances for AIMBAT phases, and track their live quality metrics.
 
-Wraps `pysmo.tools.iccs.ICCS` with AIMBAT's database-backed event and
-seismogram parameters. `create_iccs_instance` builds (or reuses a
-process-level cached) `ICCS` instance for an event and keeps the
-`iccs_cc` quality field in sync with it; `run_iccs` and `run_mccc` run
-the corresponding alignment/picking algorithms and persist their
-results.
+Wraps `pysmo.tools.iccs.ICCS` with AIMBAT's database-backed phase and
+seismogram parameters. An instance holds the members of one phase that have
+an initial pick. `create_iccs_instance` builds (or reuses a process-level
+cached) instance for a phase and keeps the `iccs_cc` quality field in sync
+with it. `run_iccs` and `run_mccc` run the corresponding alignment and
+picking algorithms and persist their results.
 """
 
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from uuid import UUID, uuid4
+from uuid import UUID
 
+from pandas import Timestamp
 from sqlalchemy import event as sa_event
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, select
@@ -27,20 +29,21 @@ from pysmo.tools.iccs import (
 from aimbat import settings
 from aimbat.logger import logger
 from aimbat.models import (
-    AimbatEvent,
-    AimbatEventQuality,
-    AimbatSeismogram,
+    AimbatPhase,
+    AimbatPhaseQuality,
+    AimbatSeismogramParameters,
     AimbatSeismogramQuality,
     AimbatSnapshot,
 )
 from aimbat.models._parameters import (
-    EVENT_PARAMETER_SPECS,
+    PHASE_PARAMETER_SPECS,
     SEISMOGRAM_PARAMETER_SPECS,
-    AimbatEventParametersBase,
+    AimbatPhaseParametersBase,
     AimbatSeismogramParametersBase,
 )
 from aimbat.utils import mean_and_sem, rel
 
+from ._phase import initial_picks
 from ._validity import compute_digests, encode_members
 
 __all__ = [
@@ -68,7 +71,7 @@ __all__ = [
 
 
 class IccsValidationError(ValueError):
-    """Raised when an event's parameters cannot produce an ICCS instance.
+    """Raised when a phase's parameters cannot produce an ICCS instance.
 
     A `ValueError` subclass, so callers that only care that the parameters
     were rejected can keep catching `ValueError`.
@@ -76,51 +79,51 @@ class IccsValidationError(ValueError):
 
 
 class NoSeismogramsError(RuntimeError):
-    """Raised when an ICCS instance is requested for an event with no seismograms.
+    """Raised when an ICCS instance is requested for a phase with nothing to align.
 
-    An event with no seismograms has no stack, so any downstream access to
-    correlation values or the stack raises deep inside pysmo. Callers get
-    this clear, catchable error up front instead.
+    A phase without a member that has an initial pick has no stack, so any
+    downstream access to correlation values or the stack would fail deep
+    inside pysmo. Callers get this clear, catchable error up front instead.
     """
 
 
 @dataclass
 class BoundICCS:
-    """An ICCS instance explicitly bound to a specific event.
+    """An ICCS instance explicitly bound to a specific phase.
 
     Use `is_stale` to detect whether a parameter the instance is built from
     has changed (e.g. by a CLI command) since it was created.
     """
 
     iccs: ICCS
-    event_id: UUID
+    phase_id: UUID
     instance_digest: str | None
     """Instance digest of the parameters the instance reflects. `None` when
     it does not reflect the live parameters (built from a snapshot)."""
 
-    def is_stale(self, event_id: UUID, instance_digest: str) -> bool:
-        """Return True if this ICCS instance no longer matches the event.
+    def is_stale(self, phase_id: UUID, instance_digest: str) -> bool:
+        """Return True if this ICCS instance no longer matches the phase.
 
         An MCCC-only or `min_cc` change does not make it stale (`run_iccs`
         refreshes `min_cc` on the instance per run).
 
         Args:
-            event_id: The event to check against.
-            instance_digest: The event's current instance digest.
+            phase_id: The phase to check against.
+            instance_digest: The phase's current instance digest.
         """
-        return event_id != self.event_id or instance_digest != self.instance_digest
+        return phase_id != self.phase_id or instance_digest != self.instance_digest
 
     def mark_current(self, session: Session) -> None:
-        """Record that the instance reflects the event's stored parameters.
+        """Record that the instance reflects the phase's stored parameters.
 
         Call after writing the instance's own changes to the database.
         """
-        self.instance_digest = current_instance_digest(session, self.event_id)
+        self.instance_digest = current_instance_digest(session, self.phase_id)
 
 
-def current_instance_digest(session: Session, event_id: UUID) -> str:
-    """The instance digest of an event's stored parameters."""
-    return compute_digests(session, event_id)[event_id].instance
+def current_instance_digest(session: Session, phase_id: UUID) -> str:
+    """The instance digest of a phase's stored parameters."""
+    return compute_digests(session, phase_id)[phase_id].instance
 
 
 @dataclass
@@ -143,6 +146,7 @@ class IccsLifecycle:
     bound: BoundICCS | None = None
     retry_pending: bool = False
     instance_digest_seen: str | None = None
+    aligning: bool = False
     _creating: bool = field(default=False, repr=False, init=False)
 
     @property
@@ -150,19 +154,19 @@ class IccsLifecycle:
         """Whether a bound ICCS instance is currently available."""
         return self.bound is not None
 
-    def is_stale(self, event_id: UUID, instance_digest: str) -> bool:
+    def is_stale(self, phase_id: UUID, instance_digest: str) -> bool:
         """Return True if the bound instance (or lack of one) needs rebuilding.
 
-        Delegates to `BoundICCS.is_stale` when an instance exists; otherwise
-        compares `instance_digest` with the one last recorded via
+        Delegates to `BoundICCS.is_stale` when an instance exists, and
+        otherwise compares `instance_digest` with the one last recorded via
         `note_checked`.
 
         Args:
-            event_id: The event to check against.
-            instance_digest: The event's current instance digest.
+            phase_id: The phase to check against.
+            instance_digest: The phase's current instance digest.
         """
         if self.bound is not None:
-            return self.bound.is_stale(event_id, instance_digest)
+            return self.bound.is_stale(phase_id, instance_digest)
         return instance_digest != self.instance_digest_seen
 
     def start_creating(self) -> bool:
@@ -182,7 +186,7 @@ class IccsLifecycle:
     def mark_aborted(self) -> None:
         """Clear the in-progress flag without arming a retry.
 
-        Use when creation could not even be attempted (e.g. no event
+        Use when creation could not even be attempted (e.g. no phase
         selected) rather than when it was attempted and failed.
         """
         self._creating = False
@@ -193,12 +197,31 @@ class IccsLifecycle:
         Args:
             is_retry: Whether this attempt was itself the one-shot retry. A
                 retry is not allowed to re-arm itself, so a persistently
-                failing event gets exactly one automatic retry rather than
+                failing phase gets exactly one automatic retry rather than
                 retrying forever.
         """
         self._creating = False
         if not is_retry:
             self.retry_pending = True
+
+    def start_aligning(self) -> bool:
+        """Begin an alignment run on the bound instance.
+
+        While it runs, the run changes the instance in place, so the caller
+        must neither read nor replace the instance until `finish_aligning`.
+
+        Returns:
+            False if an alignment is already running, in which case the
+            caller should not start another.
+        """
+        if self.aligning:
+            return False
+        self.aligning = True
+        return True
+
+    def finish_aligning(self) -> None:
+        """Record that the alignment run has ended, in any state."""
+        self.aligning = False
 
     def assign(self, bound_iccs: BoundICCS) -> None:
         """Record a newly created instance as ready."""
@@ -209,15 +232,15 @@ class IccsLifecycle:
         """Discard the bound instance without arming a retry.
 
         Use when the instance is invalidated by something other than a
-        failed creation attempt (e.g. its event was deleted).
+        failed creation attempt (e.g. its phase was deleted).
         """
         self.bound = None
 
     def note_checked(self, instance_digest: str) -> None:
         """Record the instance digest observed at a staleness check.
 
-        Only meaningful while `bound` is `None`; used by `is_stale` to
-        detect further changes before a new instance can be created.
+        Only meaningful while `bound` is `None`. Used by `is_stale` to detect
+        further changes before a new instance can be created.
         """
         self.instance_digest_seen = instance_digest
 
@@ -227,12 +250,12 @@ class CcStats:
     """Live CC summary statistics for an ICCS instance.
 
     `mean_selected`/`sem_selected` are computed from seismograms with
-    `select=True` only; `mean_all`/`sem_all` from every seismogram. SEM
+    `select=True` only, `mean_all`/`sem_all` from every seismogram. SEM
     fields are `None` when fewer than two values are available.
 
     Computed directly from `ICCS.ccs` against the current stack, so it is
     always up to date without a DB round-trip. For the persisted-quality
-    equivalent (event/station/snapshot scoped, DB-backed), see
+    equivalent (phase or snapshot scoped, DB-backed), see
     `aimbat.models.SeismogramQualityStats`.
     """
 
@@ -271,12 +294,11 @@ def cc_stats(iccs: ICCS) -> CcStats:
     )
 
 
-# Process-level ICCS cache. In normal CLI use this is always cold (one command
-# per process). In the shell/TUI a warm entry is reused across commands,
-# avoiding redundant data loading and ICCS computation. Bounded LRU (evict
-# least-recently-used once full) so visiting many events in one long-running
-# process doesn't pin every event's seismogram data in memory forever - each
-# entry holds a full copy-by-reference waveform list for its event.
+# Process-level ICCS cache, keyed by phase. In normal CLI use this is always
+# cold (one command per process). In the shell/TUI a warm entry is reused
+# across commands, avoiding redundant data loading and ICCS computation.
+# Bounded LRU, so visiting many phases in one long-running process does not
+# pin every phase's seismogram data in memory forever.
 _ICCS_CACHE_MAX_ENTRIES = 32
 _iccs_cache: OrderedDict[UUID, BoundICCS] = OrderedDict()
 
@@ -286,17 +308,16 @@ def clear_iccs_cache() -> None:
     _iccs_cache.clear()
 
 
-def evict_iccs_cache_entry(event_id: UUID) -> None:
-    """Remove one event's cached ICCS instance, if present.
+def evict_iccs_cache_entry(phase_id: UUID) -> None:
+    """Remove one phase's cached ICCS instance, if present.
 
-    Call this whenever an event is deleted, so its cached waveform data
-    don't linger in memory for the rest of the process on the strength of
-    an ID that no longer refers to anything.
+    Call this whenever a phase is deleted, so its cached waveform data do not
+    linger in memory for the rest of the process.
 
     Args:
-        event_id: ID of the deleted event.
+        phase_id: ID of the deleted phase.
     """
-    _iccs_cache.pop(event_id, None)
+    _iccs_cache.pop(phase_id, None)
 
 
 _PENDING_KEY = "aimbat_iccs_pending"
@@ -305,8 +326,8 @@ _PENDING_KEY = "aimbat_iccs_pending"
 def _evict_on_rollback(session: Session, bound: BoundICCS) -> None:
     """Drop `bound` from the cache if `session` rolls back before committing.
 
-    The instance was built on the assumption that its flushed CC rows would be
-    kept. Once they are discarded, a cache hit would skip the write that
+    The instance was built on the assumption that its flushed CC values would
+    be kept. Once they are discarded, a cache hit would skip the write that
     repopulates them.
     """
     pending: list[BoundICCS] | None = session.info.get(_PENDING_KEY)
@@ -315,8 +336,8 @@ def _evict_on_rollback(session: Session, bound: BoundICCS) -> None:
 
         def _on_rollback(_session: Session, _previous: object) -> None:
             for item in pending:
-                if _iccs_cache.get(item.event_id) is item:
-                    del _iccs_cache[item.event_id]
+                if _iccs_cache.get(item.phase_id) is item:
+                    del _iccs_cache[item.phase_id]
             pending.clear()
 
         def _on_commit(_session: Session) -> None:
@@ -329,9 +350,9 @@ def _evict_on_rollback(session: Session, bound: BoundICCS) -> None:
 
 # AIMBAT parameter field name -> ICCS attribute name, for the parameters ICCS
 # knows about.
-_ICCS_EVENT_ATTRIBUTES = {
+_ICCS_PHASE_ATTRIBUTES = {
     name: spec.iccs_attribute
-    for name, spec in EVENT_PARAMETER_SPECS.items()
+    for name, spec in PHASE_PARAMETER_SPECS.items()
     if spec.iccs_attribute is not None
 }
 _ICCS_SEISMOGRAM_ATTRIBUTES = {
@@ -341,135 +362,167 @@ _ICCS_SEISMOGRAM_ATTRIBUTES = {
 }
 
 
-def _build_iccs(
-    event: AimbatEvent, parameters: AimbatEventParametersBase | None = None
-) -> ICCS:
-    """Build an ICCS instance from an event's parameters and seismograms.
-
-    Args:
-        event: AimbatEvent.
-        parameters: Optional AimbatEventParametersBase to use instead of the live
-            event parameters (useful for validation).
-
-    Returns:
-        A freshly constructed ICCS instance.
-
-    """
-    p = parameters or event.parameters
-    seismograms = [
-        MiniIccsSeismogram(
-            begin_time=seis.begin_time,
-            delta=seis.delta,
-            data=seis.data,
-            initial_pick=seis.t0,
-            extra={"id": seis.id},
-            **{
-                attribute: getattr(seis.parameters, name)
-                for name, attribute in _ICCS_SEISMOGRAM_ATTRIBUTES.items()
-            },
-        )
-        for seis in event.seismograms
-    ]
-    return ICCS(
-        seismograms=seismograms,
-        context_width=settings.context_width,
-        # Includes `min_cc`, the autoselect threshold. Baked in here and
-        # refreshed per run in `run_iccs` - a bare `min_cc` change does not
-        # rebuild the instance (it is not in the instance digest).
-        **{
-            attribute: getattr(p, name)
-            for name, attribute in _ICCS_EVENT_ATTRIBUTES.items()
-        },
-    )
-
-
-def create_iccs_instance(session: Session, event: AimbatEvent) -> BoundICCS:
-    """Return a BoundICCS instance for the given event.
-
-    Returns the cached instance when it is still fresh (its instance digest
-    equals that of the stored parameters). Otherwise builds a new one
-    and updates the cache. Building one writes each seismogram's ICCS CC value to
-    the live quality table on `session`, flushed but not committed: the caller
-    decides whether those values are kept. If `session` rolls back first, the
-    new instance is dropped from the cache again.
-
-    `MiniIccsSeismogram` instances are constructed directly from each
-    `AimbatSeismogram`, passing `data` by reference to the read-only io cache.
-    No waveform data are copied.
-
-    Only `event.id` is trusted from the passed `event`: on a cache miss the
-    function re-selects it from `session`, eagerly loading `parameters` and
-    `seismograms`. `event` must therefore already be attached to `session`.
-
-    Args:
-        session: Database session.
-        event: AimbatEvent.
-
-    Returns:
-        BoundICCS instance tied to the given event.
-
-    """
-    instance_digest = current_instance_digest(session, event.id)
-    cached = _iccs_cache.get(event.id)
-    if cached is not None and not cached.is_stale(event.id, instance_digest):
-        logger.debug(f"Returning cached BoundICCS for event {event.id}.")
-        _iccs_cache.move_to_end(event.id)
-        return cached
-
+def _load_phase(session: Session, phase_id: UUID) -> AimbatPhase:
+    """Select a phase with its parameters, members and their quality, fresh."""
     # pysqlite runs SELECTs outside a transaction, so objects already in the
-    # identity map can be older than the rows the digest was computed from.
-    event = session.exec(
-        select(AimbatEvent)
-        .where(AimbatEvent.id == event.id)
+    # identity map can be older than the rows a digest was computed from.
+    return session.exec(
+        select(AimbatPhase)
+        .where(AimbatPhase.id == phase_id)
         .options(
-            selectinload(rel(AimbatEvent.parameters)),
-            selectinload(rel(AimbatEvent.seismograms)).selectinload(
-                rel(AimbatSeismogram.parameters)
+            selectinload(rel(AimbatPhase.parameters)),
+            selectinload(rel(AimbatPhase.quality)),
+            selectinload(rel(AimbatPhase.seismogram_parameters)).options(
+                selectinload(rel(AimbatSeismogramParameters.seismogram)),
+                selectinload(rel(AimbatSeismogramParameters.quality)),
             ),
         )
         .execution_options(populate_existing=True)
     ).one()
 
-    if not event.seismograms:
-        raise NoSeismogramsError(
-            f"Event {event.id} has no seismograms; cannot build an ICCS instance."
-        )
 
-    logger.debug(f"Creating ICCS instance for event {event.id}.")
+def _iccs_seismograms(
+    members: Sequence[AimbatSeismogramParameters],
+    picks: dict[UUID, Timestamp],
+    parameters: dict[UUID, AimbatSeismogramParametersBase] | None = None,
+) -> list[MiniIccsSeismogram]:
+    """ICCS seismograms for the members with an initial pick.
+
+    `parameters` replaces the stored parameters of the members it covers.
+    """
+    seismograms = []
+    for member in members:
+        pick = picks.get(member.seismogram_id)
+        if pick is None:
+            continue
+        source = (parameters or {}).get(member.seismogram_id, member)
+        seismogram = member.seismogram
+        seismograms.append(
+            MiniIccsSeismogram(
+                begin_time=seismogram.begin_time,
+                delta=seismogram.delta,
+                data=seismogram.data,
+                initial_pick=pick,
+                extra={"id": seismogram.id},
+                **{
+                    attribute: getattr(source, name)
+                    for name, attribute in _ICCS_SEISMOGRAM_ATTRIBUTES.items()
+                },
+            )
+        )
+    return seismograms
+
+
+def _build_iccs(
+    session: Session,
+    phase: AimbatPhase,
+    parameters: AimbatPhaseParametersBase | None = None,
+) -> ICCS:
+    """Build an ICCS instance from a phase's parameters and its members.
+
+    Args:
+        session: Database session.
+        phase: The phase, with its parameters and members loaded.
+        parameters: Phase parameters to use instead of the stored ones.
+
+    Raises:
+        NoSeismogramsError: If no member of the phase has an initial pick.
+    """
+    p = parameters or phase.parameters
+    seismograms = _iccs_seismograms(
+        phase.seismogram_parameters, initial_picks(session, phase)
+    )
+    if not seismograms:
+        raise NoSeismogramsError(
+            f"Phase {phase.name} ({phase.component}) of event {phase.event_id} "
+            + "has no member with an initial pick, so there is nothing to align."
+        )
+    return ICCS(
+        seismograms=seismograms,
+        context_width=settings.context_width,
+        # Includes `min_cc`, the autoselect threshold. Baked in here and
+        # refreshed per run in `run_iccs`. A bare `min_cc` change does not
+        # rebuild the instance (it is not in the instance digest).
+        **{
+            attribute: getattr(p, name)
+            for name, attribute in _ICCS_PHASE_ATTRIBUTES.items()
+        },
+    )
+
+
+def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
+    """Return a BoundICCS instance for the given phase.
+
+    Returns the cached instance when it is still fresh (its instance digest
+    equals that of the stored parameters). Otherwise builds a new one and
+    updates the cache. Building one writes each member's ICCS CC value to the
+    live quality table on `session`, flushed but not committed. The caller
+    decides whether those values are kept. If `session` rolls back first, the
+    new instance is dropped from the cache again.
+
+    `MiniIccsSeismogram` instances are constructed directly from each member,
+    passing `data` by reference to the read-only io cache. No waveform data
+    are copied.
+
+    Args:
+        session: Database session.
+        phase: The phase. Only its ID is used.
+
+    Returns:
+        BoundICCS instance tied to the phase.
+
+    Raises:
+        NoSeismogramsError: If no member of the phase has an initial pick.
+    """
+    instance_digest = current_instance_digest(session, phase.id)
+    cached = _iccs_cache.get(phase.id)
+    if cached is not None and not cached.is_stale(phase.id, instance_digest):
+        logger.debug(f"Returning cached BoundICCS for phase {phase.id}.")
+        _iccs_cache.move_to_end(phase.id)
+        return cached
+
+    phase = _load_phase(session, phase.id)
+    logger.debug(f"Creating ICCS instance for phase {phase.id}.")
     bound = BoundICCS(
-        iccs=_build_iccs(event),
-        event_id=event.id,
+        iccs=_build_iccs(session, phase),
+        phase_id=phase.id,
         instance_digest=instance_digest,
     )
     # Cache only after the stats write succeeds: a half-initialised instance
     # left in the cache would be returned (without re-raising) on the next
     # call and blow up later on first stack access.
-    _write_iccs_stats(session, event.id, bound.iccs)
-    _iccs_cache[event.id] = bound
-    _iccs_cache.move_to_end(event.id)
+    _write_iccs_stats(session, phase.id, bound.iccs)
+    _iccs_cache[phase.id] = bound
+    _iccs_cache.move_to_end(phase.id)
     _evict_on_rollback(session, bound)
     if len(_iccs_cache) > _ICCS_CACHE_MAX_ENTRIES:
         _iccs_cache.popitem(last=False)
     return bound
 
 
-def _find_seismogram_quality(
-    session: Session, seismogram_id: UUID
-) -> AimbatSeismogramQuality | None:
-    """Look up a seismogram's live quality row by seismogram ID, if one exists."""
-    return session.exec(
-        select(AimbatSeismogramQuality).where(
-            col(AimbatSeismogramQuality.seismogram_id) == seismogram_id
+def _members_by_seismogram(
+    session: Session, phase_id: UUID
+) -> dict[UUID, AimbatSeismogramParameters]:
+    """The seismogram parameters of a phase's members, with quality, by seismogram ID."""
+    members = session.exec(
+        select(AimbatSeismogramParameters)
+        .where(col(AimbatSeismogramParameters.phase_id) == phase_id)
+        .options(selectinload(rel(AimbatSeismogramParameters.quality)))
+    ).all()
+    return {member.seismogram_id: member for member in members}
+
+
+def _quality(member: AimbatSeismogramParameters) -> AimbatSeismogramQuality:
+    """A member's live quality, created empty if it has none."""
+    if member.quality is None:
+        member.quality = AimbatSeismogramQuality.model_validate(
+            {"seismogram_parameters_id": member.id}
         )
-    ).one_or_none()
+    return member.quality
 
 
-def _write_iccs_stats(session: Session, event_id: UUID, iccs: ICCS) -> None:
-    """Upsert per-seismogram ICCS CC values into the live quality table.
-
-    Iterates over the seismograms in the ICCS instance and writes (or
-    overwrites) the Pearson cross-correlation coefficient for each one, preserving
-    any existing MCCC fields.
+def _write_iccs_stats(session: Session, phase_id: UUID, iccs: ICCS) -> None:
+    """Write each member's ICCS CC value into the live quality table.
 
     Writes on the caller's session and flushes, so the values are part of
     whatever transaction the caller is running and are discarded with it if
@@ -478,109 +531,82 @@ def _write_iccs_stats(session: Session, event_id: UUID, iccs: ICCS) -> None:
 
     Args:
         session: Database session.
-        event_id: UUID of the event whose seismograms are being updated.
+        phase_id: ID of the phase whose members are updated.
         iccs: ICCS instance whose `ccs` values are written.
     """
-    logger.debug(f"Writing ICCS stats for event {event_id}.")
-    digests = compute_digests(session, event_id)[event_id]
+    logger.debug(f"Writing ICCS stats for phase {phase_id}.")
+    digests = compute_digests(session, phase_id)[phase_id]
+    members = _members_by_seismogram(session, phase_id)
     for iccs_seis, cc in zip(iccs.seismograms, iccs.ccs):
-        seis_id = iccs_seis.extra["id"]
-        existing = _find_seismogram_quality(session, seis_id)
-        cc_val = max(-1.0, min(1.0, float(cc)))
-        fingerprint = digests.seismogram_cc[seis_id]
-        if existing is None:
-            row = AimbatSeismogramQuality(
-                id=uuid4(),
-                seismogram_id=seis_id,
-                iccs_cc=cc_val,
-                iccs_fingerprint=fingerprint,
-            )
-            session.add(row)
-        else:
-            existing.iccs_cc = cc_val
-            existing.iccs_fingerprint = fingerprint
-            session.add(existing)
+        seismogram_id = iccs_seis.extra["id"]
+        quality = _quality(members[seismogram_id])
+        quality.iccs_cc = max(-1.0, min(1.0, float(cc)))
+        quality.iccs_fingerprint = digests.seismogram_cc[seismogram_id]
+        session.add(quality)
     session.flush()
 
 
 def _write_mccc_quality(
     session: Session,
-    event_id: UUID,
+    phase_id: UUID,
     iccs: ICCS,
     result: McccResult,
 ) -> None:
     """Write MCCC quality results to the live quality tables.
 
-    Upserts the event-level RMSE, clears MCCC fields for all seismograms in
-    the ICCS instance, then writes the per-seismogram metrics for the seismograms
-    that were actually used in the inversion. A seismogram whose MCCC shift was
-    refused keeps its previous pick, so its error is stored as `NULL` rather
-    than the error of the pick it did not receive. The `iccs_cc` field is preserved
-    when an existing quality row is found; seismograms with no prior quality row
-    will have `iccs_cc = NULL` until ICCS stats are written separately.
+    Sets the phase's RMSE, members and fingerprint, clears the MCCC fields of
+    every member in the ICCS instance, then writes the metrics of the members
+    used in the inversion. A member whose MCCC shift was refused keeps its
+    previous pick, so it is marked refused and its error is stored as `NULL`
+    rather than the error of the pick it did not receive.
 
-    Writes on the caller's session and flushes, so the values are part of
-    whatever transaction the caller is running and are discarded with it if
-    the caller rolls back. The results are stamped with the digest of the
-    stored parameters, so the picks must have been written back first.
+    Writes on the caller's session and flushes. The results are stamped with
+    the digest of the stored parameters, so the picks must have been written
+    back first.
 
     Args:
         session: Database session.
-        event_id: UUID of the event that was processed.
+        phase_id: ID of the phase that was processed.
         iccs: ICCS instance used for the MCCC run.
         result: McccResult returned by `ICCS.run_mccc`.
     """
-    logger.debug(f"Writing MCCC quality for event {event_id}.")
-    members = {iccs.seismograms[index].extra["id"] for index in result.indices}
-    fingerprint = compute_digests(session, event_id)[event_id].mccc(members)
-    # Event quality
-    existing_eq = session.exec(
-        select(AimbatEventQuality).where(col(AimbatEventQuality.event_id) == event_id)
-    ).one_or_none()
-    if existing_eq is None:
-        existing_eq = AimbatEventQuality(id=uuid4(), event_id=event_id)
-    existing_eq.mccc_rmse = result.rmse
-    existing_eq.mccc_members = encode_members(members)
-    existing_eq.mccc_fingerprint = fingerprint
-    session.add(existing_eq)
+    logger.debug(f"Writing MCCC quality for phase {phase_id}.")
+    run_members = {iccs.seismograms[index].extra["id"] for index in result.indices}
+    fingerprint = compute_digests(session, phase_id)[phase_id].mccc(run_members)
 
-    # Clear MCCC fields for all seismograms first
+    phase = session.get_one(AimbatPhase, phase_id)
+    if phase.quality is None:
+        # Through the relationship, so a phase already loaded in this session
+        # sees the new record.
+        phase.quality = AimbatPhaseQuality.model_validate({"phase_id": phase_id})
+    phase_quality = phase.quality
+    phase_quality.mccc_rmse = result.rmse
+    phase_quality.mccc_members = encode_members(run_members)
+    phase_quality.mccc_fingerprint = fingerprint
+    session.add(phase_quality)
+
+    members = _members_by_seismogram(session, phase_id)
     for iccs_seis in iccs.seismograms:
-        seis_id = iccs_seis.extra["id"]
-        sq = _find_seismogram_quality(session, seis_id)
-        if sq is not None:
-            sq.mccc_error = None
-            sq.mccc_cc_mean = None
-            sq.mccc_cc_std = None
-            session.add(sq)
+        quality = members[iccs_seis.extra["id"]].quality
+        if quality is not None:
+            quality.mccc_error = None
+            quality.mccc_cc_mean = None
+            quality.mccc_cc_std = None
+            quality.mccc_refused = None
+            session.add(quality)
 
-    # Write MCCC metrics for used seismograms. CC values are clamped to
-    # their valid ranges (mean [0, 1], std >= 0) to absorb floating-point
-    # overshoot, matching `_write_iccs_stats`: table models skip the
-    # Pydantic bounds so nothing else enforces them here.
+    # CC values are clamped to their valid ranges (mean [0, 1], std >= 0) to
+    # absorb floating-point overshoot, matching `_write_iccs_stats`.
     for index, error, cc_mean, cc_std in zip(
         result.indices, result.errors, result.cc_means, result.cc_stds, strict=True
     ):
-        seis_id = iccs.seismograms[index].extra["id"]
-        if index in result.refused:
-            error = None
-        cc_mean_val = max(0.0, min(1.0, float(cc_mean)))
-        cc_std_val = max(0.0, float(cc_std))
-        sq = _find_seismogram_quality(session, seis_id)
-        if sq is None:
-            sq = AimbatSeismogramQuality(
-                id=uuid4(),
-                seismogram_id=seis_id,
-                mccc_error=error,
-                mccc_cc_mean=cc_mean_val,
-                mccc_cc_std=cc_std_val,
-            )
-            session.add(sq)
-        else:
-            sq.mccc_error = error
-            sq.mccc_cc_mean = cc_mean_val
-            sq.mccc_cc_std = cc_std_val
-            session.add(sq)
+        refused = index in result.refused
+        quality = _quality(members[iccs.seismograms[index].extra["id"]])
+        quality.mccc_error = None if refused else error
+        quality.mccc_cc_mean = max(0.0, min(1.0, float(cc_mean)))
+        quality.mccc_cc_std = max(0.0, float(cc_std))
+        quality.mccc_refused = refused
+        session.add(quality)
 
     session.flush()
 
@@ -588,168 +614,153 @@ def _write_mccc_quality(
 def build_iccs_from_snapshot(session: Session, snapshot_id: UUID) -> BoundICCS:
     """Build a read-only BoundICCS from a snapshot's parameters and live waveform data.
 
-    Uses the snapshot's event and seismogram parameters (window, t1, flip, select,
-    bandpass, etc.) but reads waveform data from the live datasources. Seismograms
-    added after the snapshot was taken are not included in the snapshot; their live
-    parameters are used instead. No DB writes occur at any point.
+    Uses the snapshot's phase and member parameters, the live initial picks
+    and the live waveform data. Members added after the snapshot was taken
+    use their live parameters. No DB writes occur at any point.
 
     Args:
         session: Database session.
-        snapshot_id: ID of the AimbatSnapshot to load.
+        snapshot_id: ID of the snapshot.
 
     Returns:
         BoundICCS instance built from the snapshot parameters.
 
     Raises:
         ValueError: If no snapshot with the given ID is found.
+        NoSeismogramsError: If no member of the phase has an initial pick.
     """
     logger.info(f"Building ICCS from snapshot {snapshot_id}.")
 
-    statement = (
+    snapshot = session.exec(
         select(AimbatSnapshot)
         .where(AimbatSnapshot.id == snapshot_id)
         .options(
-            selectinload(rel(AimbatSnapshot.event))
-            .selectinload(rel(AimbatEvent.seismograms))
-            .selectinload(rel(AimbatSeismogram.parameters)),
-            selectinload(rel(AimbatSnapshot.event_parameters_snapshot)),
+            selectinload(rel(AimbatSnapshot.phase_parameters_snapshot)),
             selectinload(rel(AimbatSnapshot.seismogram_parameters_snapshots)),
         )
-    )
-    snapshot = session.exec(statement).one_or_none()
-
+    ).one_or_none()
     if snapshot is None:
         raise ValueError(f"Snapshot {snapshot_id} not found.")
 
-    ep = snapshot.event_parameters_snapshot
-    snap_params = AimbatEventParametersBase.model_validate(ep)
-
-    # Build a map from seismogram_id → snapshot parameters
-    snap_seis_map = {
-        sp.seismogram_id: sp for sp in snapshot.seismogram_parameters_snapshots
+    phase = _load_phase(session, snapshot.phase_id)
+    frozen = {
+        sp.seismogram_id: AimbatSeismogramParametersBase.model_validate(sp)
+        for sp in snapshot.seismogram_parameters_snapshots
     }
-
-    seismograms = []
-    for seis in snapshot.event.seismograms:
-        snap_sp = snap_seis_map.get(seis.id)
-        if snap_sp is None:
-            # Seismogram was added after the snapshot: use live parameters
-            seis_params = AimbatSeismogramParametersBase.model_validate(seis.parameters)
-        else:
-            seis_params = AimbatSeismogramParametersBase.model_validate(snap_sp)
-        seismograms.append(
-            MiniIccsSeismogram(
-                begin_time=seis.begin_time,
-                delta=seis.delta,
-                data=seis.data,
-                initial_pick=seis.t0,
-                refined_pick=seis_params.t1,
-                flip=seis_params.flip,
-                select=seis_params.select,
-                extra={"id": seis.id},
-            )
+    seismograms = _iccs_seismograms(
+        phase.seismogram_parameters, initial_picks(session, phase), frozen
+    )
+    if not seismograms:
+        raise NoSeismogramsError(
+            f"Phase {phase.name} ({phase.component}) has no member with an "
+            + "initial pick, so there is nothing to align."
         )
-
+    snap_params = AimbatPhaseParametersBase.model_validate(
+        snapshot.phase_parameters_snapshot
+    )
     iccs = ICCS(
         seismograms=seismograms,
-        window_pre=snap_params.window_pre,
-        window_post=snap_params.window_post,
-        ramp_width=snap_params.ramp_width,
-        bandpass_apply=snap_params.bandpass_apply,
-        bandpass_fmin=snap_params.bandpass_fmin,
-        bandpass_fmax=snap_params.bandpass_fmax,
-        corners=snap_params.corners,
-        min_cc=snap_params.min_cc,
         context_width=settings.context_width,
+        **{
+            attribute: getattr(snap_params, name)
+            for name, attribute in _ICCS_PHASE_ATTRIBUTES.items()
+        },
     )
-    return BoundICCS(
-        iccs=iccs,
-        event_id=snapshot.event_id,
-        instance_digest=None,
-    )
+    return BoundICCS(iccs=iccs, phase_id=phase.id, instance_digest=None)
 
 
 def validate_iccs_construction(
-    event: AimbatEvent, parameters: AimbatEventParametersBase | None = None
+    session: Session,
+    phase: AimbatPhase,
+    parameters: AimbatPhaseParametersBase | None = None,
 ) -> None:
-    """Try to construct an ICCS instance for the event without caching the result.
+    """Try to construct an ICCS instance for the phase without caching the result.
 
-    Use this to check whether the event's current (possibly uncommitted) parameters
-    are compatible with ICCS construction before persisting them to the database.
-
-    Args:
-        event: AimbatEvent.
-        parameters: Optional AimbatEventParametersBase to use instead of the live
-            event parameters (useful for validation).
-
-    Raises:
-        IccsValidationError: If the parameters are rejected by ICCS construction.
-    """
-    try:
-        _build_iccs(event, parameters=parameters)
-    except ValueError as exc:
-        # pysmo's attrs validators and pydantic both reject bad parameter
-        # values with a ValueError. Anything else - a missing data source, an
-        # AttributeError - is not the parameters' fault and propagates as
-        # itself rather than being relabelled.
-        logger.exception("ICCS validation failed during parameter check.")
-        raise IccsValidationError(f"ICCS validation failed: {exc}") from exc
-
-
-def write_back_seismograms(session: Session, iccs: ICCS) -> None:
-    """Write t1, flip, and select from ICCS seismograms back to the database.
-
-    Flushes but does not commit; the caller owns the transaction and must
-    commit it. If `iccs` is cached and matched the stored parameters before
-    the write, its cached digest is updated to match them again.
+    Use this to check whether the phase's current (possibly uncommitted)
+    parameters are compatible with ICCS construction before persisting them.
+    A phase without a member that has an initial pick has no instance to
+    check against, and passes.
 
     Args:
         session: Database session.
-        iccs: ICCS instance whose seismograms carry UUIDs in their extra dict.
+        phase: The phase, with its parameters and members loaded.
+        parameters: Phase parameters to use instead of the stored ones.
+
+    Raises:
+        IccsValidationError: If the parameters are rejected by ICCS
+            construction, with the message of the rejection.
+    """
+    try:
+        _build_iccs(session, phase, parameters=parameters)
+    except NoSeismogramsError:
+        return
+    except ValueError as exc:
+        # pysmo's attrs validators and pydantic both reject bad parameter
+        # values with a ValueError. Anything else (a missing data source, an
+        # AttributeError) is not the parameters' fault and propagates as
+        # itself rather than being relabelled.
+        logger.exception("ICCS validation failed during parameter check.")
+        raise IccsValidationError(str(exc)) from exc
+
+
+def write_back_seismograms(session: Session, phase_id: UUID, iccs: ICCS) -> None:
+    """Write the refined pick, flip and select from an ICCS instance to the members.
+
+    Flushes, the caller commits. If `iccs` is cached and matched the stored
+    parameters before the write, its cached digest is updated to match them
+    again.
+
+    Args:
+        session: Database session.
+        phase_id: ID of the phase the instance belongs to.
+        iccs: ICCS instance whose seismograms carry seismogram IDs in their
+            extra dict.
     """
     logger.debug(f"Writing back {len(iccs.seismograms)} seismogram parameters to DB.")
 
-    bound = next((b for b in _iccs_cache.values() if b.iccs is iccs), None)
+    bound = _iccs_cache.get(phase_id)
+    if bound is not None and bound.iccs is not iccs:
+        bound = None
     was_current = bound is not None and not bound.is_stale(
-        bound.event_id, current_instance_digest(session, bound.event_id)
+        phase_id, current_instance_digest(session, phase_id)
     )
 
+    members = _members_by_seismogram(session, phase_id)
     for seis in iccs.seismograms:
-        db_seis = session.get(AimbatSeismogram, seis.extra["id"])
-        if db_seis is not None:
+        member = members.get(seis.extra["id"])
+        if member is not None:
             for name, attribute in _ICCS_SEISMOGRAM_ATTRIBUTES.items():
-                setattr(db_seis.parameters, name, getattr(seis, attribute))
+                setattr(member, name, getattr(seis, attribute))
+            session.add(member)
     session.flush()
 
     if bound is not None and was_current:
         bound.mark_current(session)
 
 
-def sync_iccs_parameters(session: Session, event: AimbatEvent, iccs: ICCS) -> None:
+def sync_iccs_parameters(session: Session, phase: AimbatPhase, iccs: ICCS) -> None:
     """Sync an existing ICCS instance's parameters from the database.
 
-    Updates event-level and per-seismogram parameters without re-reading waveform
+    Updates phase-level and per-member parameters without re-reading waveform
     data. Use this after operations that change parameters but not the
-    seismogram list (e.g. rolling back to a snapshot).
+    members (e.g. rolling back to a snapshot).
 
     Args:
         session: Database session.
-        event: AimbatEvent.
+        phase: The phase.
         iccs: ICCS instance to update in-place.
     """
+    logger.debug(f"Syncing ICCS parameters from database for phase {phase.id}.")
 
-    logger.debug(f"Syncing ICCS parameters from database for event {event.id}.")
+    phase_params = AimbatPhaseParametersBase.model_validate(phase.parameters)
+    for name, attribute in _ICCS_PHASE_ATTRIBUTES.items():
+        setattr(iccs, attribute, getattr(phase_params, name))
 
-    event_params = AimbatEventParametersBase.model_validate(event.parameters)
-    for name, attribute in _ICCS_EVENT_ATTRIBUTES.items():
-        setattr(iccs, attribute, getattr(event_params, name))
-
+    members = _members_by_seismogram(session, phase.id)
     for iccs_seis in iccs.seismograms:
-        db_seis = session.get(AimbatSeismogram, iccs_seis.extra["id"])
-        if db_seis is not None:
-            seis_params = AimbatSeismogramParametersBase.model_validate(
-                db_seis.parameters
-            )
+        member = members.get(iccs_seis.extra["id"])
+        if member is not None:
+            seis_params = AimbatSeismogramParametersBase.model_validate(member)
             for name, attribute in _ICCS_SEISMOGRAM_ATTRIBUTES.items():
                 setattr(iccs_seis, attribute, getattr(seis_params, name))
 
@@ -883,14 +894,14 @@ def _log_summary(
 
 
 def run_iccs(
-    session: Session, event: AimbatEvent, iccs: ICCS, autoflip: bool, autoselect: bool
+    session: Session, phase: AimbatPhase, iccs: ICCS, autoflip: bool, autoselect: bool
 ) -> IccsResult:
-    """Run the Iterative Cross-Correlation and Stack (ICCS) algorithm.
+    """Run the Iterative Cross-Correlation and Stack (ICCS) algorithm on a phase.
 
     Args:
         session: Database session.
-        event: AimbatEvent.
-        iccs: ICCS instance.
+        phase: The phase.
+        iccs: ICCS instance of the phase.
         autoflip: If True, automatically flip seismograms to maximise cross-correlation.
         autoselect: If True, automatically deselect seismograms whose cross-correlation
             falls below the threshold.
@@ -905,7 +916,7 @@ def run_iccs(
     # parameters, is not re-read per call. A bare `min_cc` change does not
     # rebuild the instance (it does not affect the stack), so refresh it here
     # before an autoselect run picks up a stale threshold.
-    iccs.min_cc = event.parameters.min_cc
+    iccs.min_cc = phase.parameters.min_cc
     result = iccs(autoflip=autoflip, autoselect=autoselect)
     _log_summary(
         summarise_iccs_result(result, len(iccs.seismograms)),
@@ -919,21 +930,21 @@ def run_iccs(
     )
     # ICCS writes its own inputs, so the results are stamped after the picks
     # are written back.
-    write_back_seismograms(session, iccs)
-    _write_iccs_stats(session, event.id, iccs)
+    write_back_seismograms(session, phase.id, iccs)
+    _write_iccs_stats(session, phase.id, iccs)
     session.flush()
     return result
 
 
 def run_mccc(
-    session: Session, event: AimbatEvent, iccs: ICCS, all_seismograms: bool
+    session: Session, phase: AimbatPhase, iccs: ICCS, all_seismograms: bool
 ) -> McccResult:
-    """Run the Multi-Channel Cross-Correlation (MCCC) algorithm.
+    """Run the Multi-Channel Cross-Correlation (MCCC) algorithm on a phase.
 
     Args:
         session: Database session.
-        event: AimbatEvent.
-        iccs: ICCS instance.
+        phase: The phase.
+        iccs: ICCS instance of the phase.
         all_seismograms: If True, include deselected seismograms in the alignment.
 
     Returns:
@@ -941,21 +952,21 @@ def run_mccc(
     """
 
     logger.info(
-        f"Running MCCC for event {event.id} (all_seismograms={all_seismograms})."
+        f"Running MCCC for phase {phase.id} (all_seismograms={all_seismograms})."
     )
 
     result = iccs.run_mccc(
         all_seismograms=all_seismograms,
-        min_cc=event.parameters.mccc_min_cc,
-        damping=event.parameters.mccc_damp,
+        min_cc=phase.parameters.mccc_min_cc,
+        damping=phase.parameters.mccc_damp,
     )
     _log_summary(
         summarise_mccc_result(result), iccs, {"MCCC refused picks": result.refused}
     )
     # MCCC writes its own inputs, so the results are stamped after the picks
     # are written back.
-    write_back_seismograms(session, iccs)
-    _write_iccs_stats(session, event.id, iccs)
-    _write_mccc_quality(session, event.id, iccs, result)
+    write_back_seismograms(session, phase.id, iccs)
+    _write_iccs_stats(session, phase.id, iccs)
+    _write_mccc_quality(session, phase.id, iccs, result)
     session.flush()
     return result

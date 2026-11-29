@@ -51,7 +51,7 @@ class TestDataPrune:
         gone = Path(_sourcenames(loaded_engine)[0])
         gone.unlink()
 
-        cli("data prune all --yes --no-snapshot")
+        cli("data prune all --yes")
 
         assert _seismogram_count(loaded_engine) == before - 1
         assert gone.name not in [Path(s).name for s in _sourcenames(loaded_engine)]
@@ -66,7 +66,7 @@ class TestDataPrune:
         Path(_sourcenames(loaded_engine)[0]).unlink()
         monkeypatch.setattr("rich.prompt.Confirm.ask", lambda *a, **k: False)
 
-        cli("data prune all --no-snapshot")
+        cli("data prune all")
 
         assert _seismogram_count(loaded_engine) == before
 
@@ -96,7 +96,7 @@ class TestDataPrune:
         # Debug log level is on in tests, so handle_issues re-raises instead of
         # exiting; a real terminal would see a red panel and exit 1.
         with pytest.raises((SystemExit, SourceUnavailableError)):
-            cli("data prune all --yes --no-snapshot")
+            cli("data prune all --yes")
 
-        cli("data prune all --yes --no-snapshot --force")
+        cli("data prune all --yes --force")
         assert _seismogram_count(loaded_engine) == before - 1

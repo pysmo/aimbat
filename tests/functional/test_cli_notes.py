@@ -55,7 +55,7 @@ class TestNoteCommands:
     def test_edited_note_is_read_back(
         self,
         target: str,
-        loaded_engine: Engine,
+        phased_engine: Engine,
         editor: None,
         cli: Callable[[str], None],
         cli_json: Callable[[str], list[Any] | dict[str, Any]],
@@ -66,7 +66,7 @@ class TestNoteCommands:
 
         Args:
             target: The kind of record the note is attached to.
-            loaded_engine: The monkeypatched engine with data loaded.
+            phased_engine: The monkeypatched engine with data and phases.
             editor: The fake `$EDITOR`.
             cli: The in-process CLI callable.
             cli_json: The in-process CLI JSON dump callable.
@@ -91,7 +91,7 @@ class TestNoteCommands:
     def test_unknown_id_is_reported(
         self,
         target: str,
-        loaded_engine: Engine,
+        phased_engine: Engine,
         editor: None,
         cli: Callable[[str], None],
         event_id: str,
@@ -100,7 +100,7 @@ class TestNoteCommands:
 
         Args:
             target: The kind of record the note is attached to.
-            loaded_engine: The monkeypatched engine with data loaded.
+            phased_engine: The monkeypatched engine with data and phases.
             editor: The fake `$EDITOR`.
             cli: The in-process CLI callable.
             event_id: ID of the event a snapshot is created for.

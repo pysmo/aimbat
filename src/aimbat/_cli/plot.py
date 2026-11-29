@@ -26,6 +26,7 @@ from cyclopts import App
 from .common import (
     DebugParameter,
     IccsPlotParameters,
+    PhaseDebugParameters,
     event_parameter,
     handle_issues,
 )
@@ -57,12 +58,11 @@ def cli_seismogram_plot(
 @app.command(name="stack")
 @handle_issues
 def cli_plot_stack(
-    event_id: Annotated[UUID, event_parameter()],
     *,
+    phase_parameters: PhaseDebugParameters,
     iccs_plot_parameters: IccsPlotParameters = IccsPlotParameters(),
-    _: DebugParameter = DebugParameter(),
 ) -> None:
-    """Plot the ICCS stack of an event.
+    """Plot the ICCS stack of a phase.
 
     Building the ICCS instance writes each seismogram's cross-correlation
     value to the project database, so this command writes to the database
@@ -72,7 +72,7 @@ def cli_plot_stack(
     from aimbat.plot import plot_stack
 
     plot_stack(
-        prepare_iccs(event_id).iccs,
+        prepare_iccs(phase_parameters.phase_id()).iccs,
         iccs_plot_parameters.context,
         all_seismograms=iccs_plot_parameters.all_seismograms,
         return_fig=False,
@@ -82,12 +82,11 @@ def cli_plot_stack(
 @app.command(name="matrix")
 @handle_issues
 def cli_plot_matrix_image(
-    event_id: Annotated[UUID, event_parameter()],
     *,
+    phase_parameters: PhaseDebugParameters,
     iccs_plot_parameters: IccsPlotParameters = IccsPlotParameters(),
-    _: DebugParameter = DebugParameter(),
 ) -> None:
-    """Plot the ICCS seismograms of an event as a matrix image.
+    """Plot the ICCS seismograms of a phase as a matrix image.
 
     The matrix is assembled from individual waveforms, with each row
     representing a different seismogram. Building the ICCS instance writes
@@ -99,7 +98,7 @@ def cli_plot_matrix_image(
     from aimbat.plot import plot_matrix_image
 
     plot_matrix_image(
-        prepare_iccs(event_id).iccs,
+        prepare_iccs(phase_parameters.phase_id()).iccs,
         iccs_plot_parameters.context,
         all_seismograms=iccs_plot_parameters.all_seismograms,
         return_fig=False,

@@ -29,17 +29,23 @@ def _dump(cli_json: _CliJson) -> dict[str, Any]:
     return data
 
 
+def _created(cli_json: _CliJson) -> list[dict[str, Any]]:
+    """The snapshots that are not the automatic one of `phase add`."""
+    return [s for s in _dump(cli_json)["snapshots"] if not s["automatic"]]
+
+
 @pytest.fixture
 def snapshot_id(
-    loaded_engine: Engine, cli: _Cli, cli_json: _CliJson, event_id: str
+    phased_engine: Engine, cli: _Cli, cli_json: _CliJson, event_id: str
 ) -> str:
-    """Creates a snapshot of the first event through the CLI.
+    """Creates a snapshot of the phase of the first event through the CLI.
 
     Returns:
         The ID of the snapshot.
     """
     cli(f"snapshot create --event-id {event_id} --comment fixture")
-    return _dump(cli_json)["snapshots"][0]["id"]
+    (snapshot,) = _created(cli_json)
+    return str(snapshot["id"])
 
 
 @pytest.mark.cli
@@ -51,7 +57,7 @@ class TestSnapshotCreate:
     )
     def test_create(
         self,
-        loaded_engine: Engine,
+        phased_engine: Engine,
         cli: _Cli,
         cli_json: _CliJson,
         event_id: str,
@@ -61,12 +67,14 @@ class TestSnapshotCreate:
         """Verifies that a snapshot is created with the comment given, if any."""
         cli(f"snapshot create --event-id {event_id} {flags}")
 
-        data = _dump(cli_json)
-        (snapshot,) = data["snapshots"]
+        (snapshot,) = _created(cli_json)
         assert snapshot["comment"] == comment
-        assert snapshot["event_id"] == event_id
-        assert len(data["event_parameters"]) == 1
-        assert data["seismogram_parameters"]
+        frozen = [
+            p
+            for p in _dump(cli_json)["phase_parameters"]
+            if p["snapshot_id"] == snapshot["id"]
+        ]
+        assert len(frozen) == 1
 
 
 @pytest.mark.cli
@@ -80,7 +88,7 @@ class TestSnapshotDelete:
         """Verifies that a snapshot is deleted by its full or shortened ID."""
         cli(f"snapshot delete {snapshot_id[:8] if short else snapshot_id} --yes")
 
-        assert _dump(cli_json)["snapshots"] == []
+        assert _created(cli_json) == []
 
     def test_unknown_id_is_reported(
         self,
@@ -115,12 +123,12 @@ class TestSnapshotRollback:
         short: bool,
     ) -> None:
         """Verifies that a rollback by full or shortened ID restores parameters."""
-        cli(f"event parameter set completed true --event-id {event_id}")
+        cli(f"phase parameter set completed true --event-id {event_id}")
 
         cli(f"snapshot rollback {snapshot_id[:8] if short else snapshot_id} --yes")
 
         capsys.readouterr()
-        cli(f"event parameter get completed --event-id {event_id}")
+        cli(f"phase parameter get completed --event-id {event_id}")
         assert capsys.readouterr().out.strip() == "False"
 
 
@@ -131,26 +139,31 @@ class TestSnapshotReads:
     def test_dump_empty(self, loaded_engine: Engine, cli_json: _CliJson) -> None:
         """Verifies that every list in the dump is empty without snapshots."""
         data = _dump(cli_json)
-        assert {"snapshots", "event_parameters", "seismogram_parameters"} <= data.keys()
+        assert {"snapshots", "phase_parameters", "seismogram_parameters"} <= data.keys()
         assert all(entries == [] for entries in data.values())
 
     def test_dump_ids_are_consistent(
         self, cli_json: _CliJson, snapshot_id: str
     ) -> None:
-        """Verifies that parameter entries refer to the snapshots listed."""
+        """Verifies that frozen entries refer to the snapshots listed."""
         data = _dump(cli_json)
-        assert [s["id"] for s in data["snapshots"]] == [snapshot_id]
-        for entry in data["event_parameters"] + data["seismogram_parameters"]:
-            assert entry["snapshot_id"] == snapshot_id
+        ids = {s["id"] for s in data["snapshots"]}
+        assert snapshot_id in ids
+        for name in (
+            "phase_parameters",
+            "seismogram_parameters",
+            "phase_quality",
+            "seismogram_quality",
+        ):
+            assert {entry["snapshot_id"] for entry in data[name]} == ids
 
     @pytest.mark.parametrize(
         ("flags", "expected"),
         [
-            ("--event-id {event_id}", "AIMBAT snapshots for event"),
-            ("--event-id all", "AIMBAT snapshots for all events"),
+            ("--event-id {event_id}", "Snapshots of phase P (Z)"),
             ("--raw --event-id {event_id}", "ID"),
         ],
-        ids=["one-event", "all-events", "raw"],
+        ids=["formatted", "raw"],
     )
     def test_list(
         self,
@@ -184,7 +197,7 @@ class TestSnapshotReads:
         """Verifies that the details command shows the saved parameters."""
         capsys.readouterr()
         cli(f"snapshot details {snapshot_id[:8] if short else snapshot_id} {flags}")
-        assert "Saved event parameters" in capsys.readouterr().out
+        assert "Saved phase parameters" in capsys.readouterr().out
 
 
 @pytest.mark.cli
@@ -219,13 +232,15 @@ class TestSnapshotResults:
             "snapshot_id",
             "event_id",
             "event_time",
+            "phase_name",
+            "phase_component",
             "mccc_rmse",
             "seismograms",
         } <= result.keys()
         assert result["seismograms"]
-        assert {"seismogram_id", "name", "flip", "t1"} <= result["seismograms"][
-            0
-        ].keys()
+        assert {"seismogram_id", "name", "flip", "refined_pick"} <= result[
+            "seismograms"
+        ][0].keys()
 
     def test_by_alias(
         self, cli: _Cli, capsys: pytest.CaptureFixture[str], snapshot_id: str

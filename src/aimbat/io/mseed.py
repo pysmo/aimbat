@@ -3,12 +3,10 @@
 Registers a reader and writer only - no station, event, or seismogram
 creator. `pysmo.classes.MSeed` carries no station coordinates and no event
 data, only channel identity, timing and samples, so there is nothing for a
-creator to build a station or event from, and no pick concept to supply a
-`t0` from either.
+creator to build a station or event from, and no picks to supply either.
 
-Scope boundary: this reader round-trips files AIMBAT itself wrote (e.g. via
-`aimbat.core.add_seismograms_to_project`), it is not a general-purpose
-miniSEED ingestion path. `MSeed.from_file` requires exactly one contiguous
+Scope boundary: this reader round-trips files of one channel and one
+segment. It is not a general-purpose miniSEED ingestion path. `MSeed.from_file` requires exactly one contiguous
 segment and raises `ValueError` on a data gap or more than one channel.
 Real-world archival or downloaded miniSEED is routinely multiplexed
 (several channels in one file) and/or gappy (a channel split across
@@ -50,9 +48,7 @@ __all__ = [
 def mseed_source_present(context: SeismogramReadContext) -> bool:
     """Return whether the miniSEED file backing this seismogram still exists.
 
-    A miniSEED file written by `add_seismograms_to_project` is created once and
-    then treated exactly like any other external file, so a missing one is an
-    ordinary prunable orphan.
+    A missing file is an ordinary prunable orphan.
 
     Args:
         context: Read context whose `sourcename` names the miniSEED file.

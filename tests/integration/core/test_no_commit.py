@@ -7,12 +7,18 @@ from uuid import UUID
 import pytest
 from pandas import Timedelta
 from sqlalchemy.orm import Session as SASession
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from aimbat import core
 from aimbat.io import DataType
-from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatSnapshot, AimbatStation
-from aimbat.types import EventParameter, SeismogramParameter
+from aimbat.models import (
+    AimbatEvent,
+    AimbatPhase,
+    AimbatSeismogram,
+    AimbatSnapshot,
+    AimbatStation,
+)
+from aimbat.types import PhaseParameter, SeismogramParameter
 
 type _Case = Callable[[Session], Callable[[], object]]
 """Prepares a call on a session and returns it. Preparation may commit."""
@@ -24,6 +30,22 @@ def _event(session: Session) -> AimbatEvent:
     return event
 
 
+def _phase(session: Session) -> AimbatPhase:
+    """The phase P on Z of the first event, added and committed if needed."""
+    event = _event(session)
+    phase = session.exec(
+        select(AimbatPhase).where(AimbatPhase.event_id == event.id)
+    ).first()
+    if phase is None:
+        phase = core.add_phase(session, event.id, "P", "Z")
+        session.commit()
+    return phase
+
+
+def _member_id(session: Session) -> UUID:
+    return _phase(session).seismogram_parameters[0].seismogram_id
+
+
 def _seismogram(session: Session) -> AimbatSeismogram:
     seismogram = session.exec(select(AimbatSeismogram)).first()
     assert seismogram is not None
@@ -31,9 +53,11 @@ def _seismogram(session: Session) -> AimbatSeismogram:
 
 
 def _snapshot_id(session: Session) -> UUID:
-    core.create_snapshot(session, _event(session))
+    core.create_snapshot(session, _phase(session))
     session.commit()
-    return session.exec(select(AimbatSnapshot.id)).one()
+    return session.exec(
+        select(AimbatSnapshot.id).order_by(col(AimbatSnapshot.time).desc())
+    ).first()  # type: ignore[return-value]
 
 
 def _rollback(session: Session) -> Callable[[], object]:
@@ -47,17 +71,26 @@ def _delete_snapshot(session: Session) -> Callable[[], object]:
 
 
 def _run_iccs(session: Session) -> Callable[[], object]:
-    event = _event(session)
-    bound = core.create_iccs_instance(session, event)
+    phase = _phase(session)
+    bound = core.create_iccs_instance(session, phase)
     session.commit()
-    return lambda: core.run_iccs(session, event, bound.iccs, True, True)
+    return lambda: core.run_iccs(session, phase, bound.iccs, True, True)
 
 
 def _run_mccc(session: Session) -> Callable[[], object]:
-    event = _event(session)
-    bound = core.create_iccs_instance(session, event)
+    phase = _phase(session)
+    bound = core.create_iccs_instance(session, phase)
     session.commit()
-    return lambda: core.run_mccc(session, event, bound.iccs, False)
+    return lambda: core.run_mccc(session, phase, bound.iccs, False)
+
+
+def _set_picks(session: Session) -> Callable[[], object]:
+    phase = _phase(session)
+    picks = core.initial_picks(session, phase)
+    seismogram_id, time = next(iter(picks.items()))
+    return lambda: core.set_seismogram_picks(
+        session, phase.id, {seismogram_id: time + Timedelta(seconds=1)}
+    )
 
 
 def _prune(session: Session) -> Callable[[], object]:
@@ -73,32 +106,31 @@ def _station_id(session: Session) -> UUID:
 
 _CASES: dict[str, _Case] = {
     "delete_event": lambda s: lambda: core.delete_event(s, _event(s).id),
-    "toggle_event_completed": lambda s: (
-        lambda: core.toggle_event_completed(s, _event(s).id)
+    "add_phase": lambda s: lambda: core.add_phase(s, _event(s).id, "pP", "Z"),
+    "delete_phase": lambda s: lambda: core.delete_phase(s, _phase(s).id),
+    "toggle_phase_completed": lambda s: (
+        lambda: core.toggle_phase_completed(s, _phase(s).id)
     ),
-    "set_event_parameters": lambda s: (
-        lambda: core.set_event_parameters(s, _event(s).id, {EventParameter.MIN_CC: 0.3})
+    "set_phase_parameters": lambda s: (
+        lambda: core.set_phase_parameters(s, _phase(s).id, {PhaseParameter.MIN_CC: 0.3})
     ),
     "save_note": lambda s: lambda: core.save_note(s, "event", _event(s).id, "note"),
     "delete_station": lambda s: lambda: core.delete_station(s, _station_id(s)),
     "delete_seismogram": lambda s: lambda: core.delete_seismogram(s, _seismogram(s).id),
+    "delete_pick": lambda s: lambda: core.delete_pick(s, _seismogram(s).picks[0].id),
     "set_seismogram_parameters": lambda s: (
         lambda: core.set_seismogram_parameters(
-            s, [_seismogram(s).id], {SeismogramParameter.FLIP: True}
+            s, _phase(s).id, [_member_id(s)], {SeismogramParameter.FLIP: True}
         )
     ),
-    "set_seismogram_picks": lambda s: (
-        lambda: core.set_seismogram_picks(
-            s, {_seismogram(s).id: _seismogram(s).t0 + Timedelta(seconds=1)}
-        )
-    ),
+    "set_seismogram_picks": _set_picks,
     "reset_seismogram_parameters": lambda s: (
-        lambda: core.reset_seismogram_parameters(s, _seismogram(s).id)
+        lambda: core.reset_seismogram_parameters(s, _phase(s).id, [_member_id(s)])
     ),
-    "create_snapshot": lambda s: lambda: core.create_snapshot(s, _event(s)),
+    "create_snapshot": lambda s: lambda: core.create_snapshot(s, _phase(s)),
     "rollback_to_snapshot": _rollback,
     "delete_snapshot": _delete_snapshot,
-    "create_iccs_instance": lambda s: lambda: core.create_iccs_instance(s, _event(s)),
+    "create_iccs_instance": lambda s: lambda: core.create_iccs_instance(s, _phase(s)),
     "run_iccs": _run_iccs,
     "run_mccc": _run_mccc,
     "prune_project": _prune,
@@ -116,6 +148,7 @@ def _forbid_commit(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_does_not_commit(
     loaded_session: Session, monkeypatch: pytest.MonkeyPatch, case: _Case
 ) -> None:
+    _phase(loaded_session)
     call = case(loaded_session)
     _forbid_commit(monkeypatch)
 
@@ -127,5 +160,4 @@ def test_add_data_does_not_commit(
 ) -> None:
     _forbid_commit(monkeypatch)
 
-    added, *_ = core.add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
-    core.create_snapshots_for_added_data(patched_session, added, set())
+    core.add_data_to_project(patched_session, [sac_file_good], DataType.SAC)

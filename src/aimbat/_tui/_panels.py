@@ -25,23 +25,22 @@ from textual.widgets import DataTable, Static
 from pysmo.tools.plotutils import relative_time_array
 
 from aimbat.core import (
+    AmbiguousPhaseError,
     BoundICCS,
     NoteTarget,
     cc_stats,
     dump_event_table,
-    dump_seismogram_table,
+    dump_seismogram_parameter_table,
     dump_snapshot_table,
     dump_station_table,
-    get_event_quality,
+    get_phase_quality,
     get_snapshot_quality,
-    get_station_quality,
 )
 from aimbat.db import engine
 from aimbat.models import (
-    AimbatEvent,
     AimbatEventRead,
     AimbatSeismogram,
-    AimbatSeismogramRead,
+    AimbatSeismogramParametersRead,
     AimbatSnapshotRead,
     AimbatStationRead,
     SeismogramQualityStats,
@@ -49,15 +48,16 @@ from aimbat.models import (
 from aimbat.utils.formatters import fmt_float_sem
 
 from ._format import format_quality_panel, tui_cell, tui_display_title
+from ._iccs_lifecycle import PhaseKey, resolve_key
 from ._widgets import NoteWidget, SeismogramPlotWidget, VimDataTable
 from .modals import ActionMenuModal, SnapshotActionMenuModal
 
 __all__ = ["ProjectPanel", "SeismogramPanel", "SnapshotPanel"]
 
 _EVENT_TABLE_EXCLUDE: set[str] = set()
-_STATION_TABLE_EXCLUDE: set[str] = {"event_count"}
-_SEISMOGRAM_TABLE_EXCLUDE: set[str] = {"event_id", "short_event_id"}
-_SNAPSHOT_TABLE_EXCLUDE: set[str] = {"event_id", "short_event_id"}
+_STATION_TABLE_EXCLUDE: set[str] = {"event_count", "component"}
+_SEISMOGRAM_TABLE_EXCLUDE: set[str] = {"phase_id"}
+_SNAPSHOT_TABLE_EXCLUDE: set[str] = {"phase_id", "short_phase_id"}
 
 
 @dataclass(frozen=True)
@@ -212,21 +212,45 @@ def _update_note(
             note_widget.set_entity(entity_kind, uuid.UUID(item_id))
 
 
+def _event_quality(
+    session: Session, event_id: uuid.UUID, key: PhaseKey | None
+) -> SeismogramQualityStats:
+    """Quality statistics of a phase of an event, or of its only phase.
+
+    Raises:
+        NoResultFound: If the event does not exist or has no such phase.
+        AmbiguousPhaseError: If `key` is `None` and the event has several
+            phases.
+    """
+    return get_phase_quality(session, resolve_key(session, event_id, key).id)
+
+
 def _update_quality_panel(
     panel: Static,
     note_widget: NoteWidget,
     entity_kind: NoteTarget,
     border_title: str,
-    quality_fn: Callable[[Session, uuid.UUID], SeismogramQualityStats],
+    quality_fn: Callable[[Session, uuid.UUID], SeismogramQualityStats] | None,
     item_id: str | None,
 ) -> None:
-    """Refresh a quality `Static` panel and its associated note widget for `item_id`."""
+    """Refresh a quality `Static` panel and its associated note widget for `item_id`.
+
+    Without `quality_fn`, the panel shows no statistics.
+    """
     panel.border_title = border_title
     stats = None
-    if item_id is not None:
+    if item_id is not None and quality_fn is not None:
         try:
             with Session(engine) as session:
                 stats = quality_fn(session, uuid.UUID(item_id))
+        except AmbiguousPhaseError as exc:
+            panel.update(
+                f"[dim]Phases {', '.join(exc.labels)}. Statistics are shown for "
+                + "the selected phase of the selected event.[/dim]"
+            )
+            panel.border_subtitle = ""
+            _update_note(note_widget, entity_kind, item_id)
+            return
         except (ValueError, SQLAlchemyError):
             pass
     body, subtitle = format_quality_panel(stats)
@@ -394,6 +418,8 @@ class ProjectPanel(Widget):
         """Initialise selection state and configure the event and station table columns."""
         self._highlighted_event_id: str | None = None
         self._highlighted_station_id: str | None = None
+        self._current_event_id: uuid.UUID | None = None
+        self._current_phase: PhaseKey | None = None
         self._quality_source: Literal["event", "station"] = "event"
         self._refreshing: bool = False
         _setup_table(
@@ -413,7 +439,10 @@ class ProjectPanel(Widget):
         )
 
     def refresh_data(
-        self, session: Session, current_event_id: uuid.UUID | None
+        self,
+        session: Session,
+        current_event_id: uuid.UUID | None,
+        current_phase: PhaseKey | None = None,
     ) -> None:
         """Reload the event and station tables from the database.
 
@@ -428,7 +457,11 @@ class ProjectPanel(Widget):
                 panels refreshed in the same pass.
             current_event_id: ID of the currently active event, or `None`
                 if no event is selected.
+            current_phase: Name and component of the selected phase of the
+                active event, whose statistics the quality panel shows for it.
         """
+        self._current_event_id = current_event_id
+        self._current_phase = current_phase
         et = self.query_one("#project-event-table", DataTable)
         st = self.query_one("#project-station-table", DataTable)
         et_saved, st_saved = et.cursor_row, st.cursor_row
@@ -472,8 +505,11 @@ class ProjectPanel(Widget):
                     None,
                 )
                 if active is not None:
-                    _sc_key = tui_display_title(AimbatEventRead, "station_count")
-                    st.border_title = f"Stations  [dim]{active.get(_sc_key, '?')} in active event[/dim]"
+                    seis_key = tui_display_title(AimbatEventRead, "seismogram_count")
+                    st.border_title = (
+                        f"Stations  [dim]{active.get(seis_key, '?')} in active "
+                        + "event[/dim]"
+                    )
 
             _populate_rows(
                 et,
@@ -570,9 +606,16 @@ class ProjectPanel(Widget):
             self.query_one("#project-note", NoteWidget),
             "event",
             "Live event statistics",
-            get_event_quality,
+            self._highlighted_event_quality,
             item_id,
         )
+
+    def _highlighted_event_quality(
+        self, session: Session, event_id: uuid.UUID
+    ) -> SeismogramQualityStats:
+        """Statistics of the selected phase for the active event, else of the only phase."""
+        key = self._current_phase if event_id == self._current_event_id else None
+        return _event_quality(session, event_id, key)
 
     def _update_station_quality(self, item_id: str | None) -> None:
         """Refresh the quality panel and note widget for the given station."""
@@ -580,8 +623,8 @@ class ProjectPanel(Widget):
             self.query_one("#project-quality-panel", Static),
             self.query_one("#project-note", NoteWidget),
             "station",
-            "Live station statistics",
-            get_station_quality,
+            "Station",
+            None,
             item_id,
         )
 
@@ -631,7 +674,7 @@ class SeismogramPanel(Widget):
         _setup_table(
             self,
             "#seismogram-table",
-            AimbatSeismogramRead,
+            AimbatSeismogramParametersRead,
             _SEISMOGRAM_TABLE_EXCLUDE,
             "Seismograms",
         )
@@ -640,6 +683,7 @@ class SeismogramPanel(Widget):
         self,
         session: Session,
         current_event_id: uuid.UUID | None,
+        phase_id: uuid.UUID | None,
         bound_iccs: BoundICCS | None,
     ) -> None:
         """Reload the seismogram table from the database and cache the bound ICCS instance.
@@ -655,8 +699,9 @@ class SeismogramPanel(Widget):
             session: Database session to read from, shared with the other
                 panels refreshed in the same pass.
             current_event_id: ID of the currently active event, or `None`
-                if no event is selected.
-            bound_iccs: Current ICCS instance for the active event, or
+                if no event or phase is selected.
+            phase_id: ID of the current phase, whose rows are shown.
+            bound_iccs: Current ICCS instance for the current phase, or
                 `None` if it is not ready.
         """
         self._bound_iccs = bound_iccs
@@ -673,20 +718,15 @@ class SeismogramPanel(Widget):
                     live_cc_map[str(iccs_seis.extra["id"])] = float(cc)
 
         with suppress(NoResultFound, RuntimeError):
-            event = (
-                session.get(AimbatEvent, current_event_id)
-                if current_event_id is not None
-                else None
-            )
             rows = (
-                dump_seismogram_table(
+                dump_seismogram_parameter_table(
                     session,
+                    phase_id,
                     from_read_model=True,
                     by_title=True,
                     exclude=_SEISMOGRAM_TABLE_EXCLUDE,
-                    event_id=event.id,
                 )
-                if event is not None
+                if current_event_id is not None and phase_id is not None
                 else None
             )
 
@@ -704,7 +744,7 @@ class SeismogramPanel(Widget):
                     reverse=True,
                 )
 
-                _populate_rows(table, rows, AimbatSeismogramRead)
+                _populate_rows(table, rows, AimbatSeismogramParametersRead)
 
         stats = None
         if bound_iccs is not None:
@@ -896,35 +936,37 @@ class SnapshotPanel(Widget):
         )
 
     def refresh_data(
-        self, session: Session, current_event_id: uuid.UUID | None
+        self,
+        session: Session,
+        current_event_id: uuid.UUID | None,
+        phase_id: uuid.UUID | None,
     ) -> None:
-        """Reload the snapshot table for the active event from the database.
+        """Reload the snapshot table for the current phase from the database.
 
-        Clears the table if no event is active. Preserves cursor position
-        where possible and refreshes the quality panel once the cursor has
-        settled.
+        Clears the table if no event or phase is current. Preserves cursor
+        position where possible and refreshes the quality panel once the
+        cursor has settled.
 
         Args:
             session: Database session to read from, shared with the other
                 panels refreshed in the same pass.
             current_event_id: ID of the currently active event, or `None`
-                if no event is selected.
+                if no event or phase is selected.
+            phase_id: ID of the current phase, whose snapshots are shown.
         """
         table = self.query_one("#snapshot-table", DataTable)
         saved_row = table.cursor_row
         table.clear()
         with suppress(NoResultFound, RuntimeError):
-            if current_event_id is not None:
-                event = session.get(AimbatEvent, current_event_id)
-                if event is not None:
-                    snapshots = dump_snapshot_table(
-                        session,
-                        from_read_model=True,
-                        by_title=True,
-                        exclude=_SNAPSHOT_TABLE_EXCLUDE,
-                        event_id=event.id,
-                    )
-                    _populate_rows(table, snapshots, AimbatSnapshotRead)
+            if current_event_id is not None and phase_id is not None:
+                snapshots = dump_snapshot_table(
+                    session,
+                    from_read_model=True,
+                    by_title=True,
+                    exclude=_SNAPSHOT_TABLE_EXCLUDE,
+                    phase_id=phase_id,
+                )
+                _populate_rows(table, snapshots, AimbatSnapshotRead)
         self._refreshing = True
         if table.row_count == 0:
             self._highlighted_id = None

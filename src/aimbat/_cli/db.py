@@ -22,19 +22,11 @@ def cli_db_upgrade(*, _: DebugParameter = DebugParameter()) -> None:
     Does nothing on a database that is already up to date. A database from
     before the current project format cannot be upgraded and is refused.
     """
-    import warnings
-
     from aimbat.core import upgrade_project
-    from aimbat.core._migrations import SchemaStaleWarning
     from aimbat.core._project import _project_exists
-    from aimbat.db import engine
+    from aimbat.db import engine, stale_schema_allowed
 
-    # The staleness warning's whole message is "run `aimbat db upgrade`" -
-    # showing it while that command is already running is just noise.
-    # Scoped to this call only; restored automatically on exit.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", SchemaStaleWarning)
-
+    with stale_schema_allowed():
         if not _project_exists(engine):
             raise RuntimeError(
                 'No AIMBAT project found. Try running "aimbat project create" first.'
@@ -49,14 +41,15 @@ def cli_db_current(*, _: DebugParameter = DebugParameter()) -> None:
     """Show the schema version the project database is currently at."""
     from aimbat.core import get_current_revision
     from aimbat.core._project import _project_exists
-    from aimbat.db import engine
+    from aimbat.db import engine, stale_schema_allowed
 
-    if not _project_exists(engine):
-        raise RuntimeError(
-            'No AIMBAT project found. Try running "aimbat project create" first.'
-        )
+    with stale_schema_allowed():
+        if not _project_exists(engine):
+            raise RuntimeError(
+                'No AIMBAT project found. Try running "aimbat project create" first.'
+            )
 
-    revision = get_current_revision(engine)
+        revision = get_current_revision(engine)
     if revision is None:
         print("No schema version.")
     else:

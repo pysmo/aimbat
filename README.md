@@ -45,11 +45,12 @@ include:
   losing prior work. ICCS and MCCC can be run in any order and repeated as
   needed; results can be exported from any snapshot, not only after a final
   MCCC pass.
-- **Multi-event projects.** A single project database holds any number of
-  seismic events. Waveform files can be stored anywhere on disk; no fixed
-  directory layout is required.
+- **Multi-event, multi-phase projects.** A single project database holds any
+  number of seismic events, each processed for any number of phases on any
+  component, such as P on Z and SKS on T. Waveform files can be stored
+  anywhere on disk, in any directory layout.
 - **Structured output.** Each snapshot can be exported as a JSON document
-  containing per-station arrival times, ICCS correlation coefficients, and,
+  containing the arrival times of a phase, ICCS correlation coefficients, and,
   if MCCC has been run, formal timing standard errors. This format supports
   uses beyond tomographic inversion, such as station quality assessment or
   analysis of delay patterns as a function of back-azimuth.

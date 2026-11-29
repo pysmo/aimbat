@@ -10,14 +10,15 @@ snapshots from which earlier states can be restored. A new algorithm therefore
 normally belongs in pysmo, with AIMBAT making it available.
 
 The state of a project is held in a single database: events, stations,
-seismograms, their parameters, quality metrics and snapshots (see
+seismograms and their initial picks, and the phases of each event with their
+parameters, quality metrics and snapshots (see
 [Database models](database-models.md)). Waveforms are not stored in the
 database. Each seismogram references a data source, from which its waveform is
 read when needed.
 
 ICCS and MCCC are run through [`aimbat.core`][aimbat.core]. It builds an ICCS
-instance for an event from the stored parameters, and stores each result
-together with a fingerprint of the parameters it was computed from (see
+instance for a phase from the stored parameters and initial picks, and stores
+each result together with a fingerprint of the inputs it was computed from (see
 [Quality validity](quality-validity.md)).
 
 ## Layers
@@ -68,18 +69,18 @@ none.
 
 !!! note "Why two layers?"
 
-    A user action often combines several operations, for example a parameter change
-    followed by the restoration of quality values from a snapshot. If each operation
-    committed, a failure part way through would leave the project half changed.
-    Keeping commits out of `core` allows operations to be combined freely, and
-    leaves the action to define the unit that is committed and the caches that are
-    cleared.
+    A user action often combines several operations, for example adding a phase,
+    creating the parameters of its members and taking its first snapshot. If each
+    operation committed, a failure part way through would leave the project half
+    changed. Keeping commits out of `core` allows operations to be combined freely,
+    and leaves the action to define the unit that is committed and the caches that
+    are cleared.
 
-Neither layer stores a selected event. Functions that act on an event take its
-ID as an argument, and each interface determines the ID it passes. The
-interfaces write only through actions, and so never manage sessions, commits or
-caches themselves. The same holds for a script that uses actions, which makes
-actions the safe default for scripts.
+Neither layer stores a selected event or phase. Functions that act on a phase
+take its ID, or the phase, as an argument, and each interface determines the
+phase it passes. The interfaces write only through actions, and so never manage
+sessions, commits or caches themselves. The same holds for a script that uses
+actions, which makes actions the safe default for scripts.
 
 !!! warning "Writing through `aimbat.core`"
 
@@ -90,7 +91,7 @@ actions the safe default for scripts.
         a sequence of operations leaves the project half changed.
     - Input is not validated beforehand, so an invalid ID may only be detected after
         other records in the session have been modified.
-    - A cached ICCS instance is not discarded when its event is deleted, or when
+    - A cached ICCS instance is not discarded when its phase is deleted, or when
         storing values taken from it fails. The instance may then hold values that
         are not in the database.
 
@@ -114,19 +115,22 @@ instances, and waveform arrays read from data sources. In the CLI, both are
 empty at the start of each command. In the shell and the TUI, they persist
 between commands.
 
-A cached ICCS instance is reused only while the parameters it was built from are
-unchanged (see [Quality validity](quality-validity.md)). It is discarded when
-the transaction that built it rolls back, and when an action deletes its event.
-A cached waveform is discarded when its data source changes on disk.
+AIMBAT caches one ICCS instance per phase. It is reused only while the
+parameters and picks it was built from are unchanged (see
+[Quality validity](quality-validity.md)). It is discarded when the transaction
+that built it rolls back, and when an action deletes its phase or event. A
+cached waveform is discarded when its data source changes on disk.
 
 ## Input and output
 
 [`aimbat.io`][aimbat.io] reads and writes data sources. Each data type registers
 the operations it supports with the decorators of `aimbat.io`, for example
-creating stations, events and seismograms from a data source, reading a
-waveform, or writing one. A data type need not support every operation. A new
-data type is added as a member of [`DataType`][aimbat.io.DataType], together
-with the functions it registers.
+creating stations, events and seismograms from a data source, reading its
+initial picks, reading a waveform, or writing one. A data type need not support
+every operation, and a picks file supplies only picks for seismograms already in
+the project. The reader of a data type decides what its records mean. A new data
+type is added as a member of [`DataType`][aimbat.io.DataType], together with the
+functions it registers.
 
 ### Waveform writes
 
@@ -138,7 +142,8 @@ assignment raises an error.
 Assigning new data does not change the data source straight away. The data
 source is changed only when the script commits its session, together with the
 changes to the database. If the session is rolled back or closed without a
-commit, the data source is left untouched.
+commit, the data source is left untouched. An assignment on a seismogram
+attached to no session is refused, since there is no commit to write it on.
 
 Writing the data source and committing the database nevertheless remain two
 separate operations, which cannot be combined into a single atomic change. The

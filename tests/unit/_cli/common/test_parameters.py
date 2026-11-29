@@ -1,6 +1,5 @@
 """Unit tests for aimbat._cli.common."""
 
-import warnings
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,7 +13,6 @@ from aimbat._cli.common import (
     UuidConverter,
     handle_issues,
 )
-from aimbat.core._migrations import SchemaStaleWarning
 from aimbat.models import AimbatEvent
 
 
@@ -143,86 +141,6 @@ class TestHandleIssues:
         # Rich prints to stderr or stdout; capture via sys.stdout fallback
         captured = capsys.readouterr()
         assert "panel message" in captured.out or "panel message" in captured.err
-
-    def test_schema_stale_warning_always_exits_with_error_panel(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """A `SchemaStaleWarning` raised during the call always aborts the
-        command through the same red-panel/exit(1) path as any other
-        exception - unlike other warnings, it's unconditionally promoted to
-        an error rather than displayed and allowed to continue, so a stale
-        schema never lets a command silently proceed on drifted data.
-        """
-        settings.log_level = "INFO"
-
-        @handle_issues
-        def stale() -> str:
-            warnings.warn(SchemaStaleWarning("schema is stale", "abc", "def", True))
-            return "done"
-
-        with pytest.raises(SystemExit) as exc_info:
-            stale()
-
-        assert exc_info.value.code == 1
-        captured = capsys.readouterr()
-        assert "schema is stale" in captured.out or "schema is stale" in captured.err
-
-    def test_schema_stale_warning_promoted_even_in_debug_mode(self) -> None:
-        """Unlike every other exception (which propagates untouched in
-        DEBUG/TRACE mode - see `test_reraises_in_debug_mode`), a stale
-        schema must still be promoted to an error even then: the promoting
-        filter is installed unconditionally, only the try/except that turns
-        it into a styled panel is skipped in debugging mode.
-        """
-        settings.log_level = "DEBUG"
-
-        @handle_issues
-        def stale() -> None:
-            warnings.warn(SchemaStaleWarning("schema is stale", "abc", "def", True))
-
-        with pytest.raises(SchemaStaleWarning):
-            stale()
-
-    def test_unrelated_warning_passes_through(
-        self, recwarn: pytest.WarningsRecorder
-    ) -> None:
-        """A warning that isn't `SchemaStaleWarning` must reach the
-        previously active `showwarning`, not be swallowed by this decorator.
-        """
-        settings.log_level = "INFO"
-
-        @handle_issues
-        def emits_unrelated_warning() -> str:
-            warnings.warn("something else entirely", UserWarning)
-            return "done"
-
-        result = emits_unrelated_warning()
-
-        assert result == "done"
-        assert any("something else entirely" in str(w.message) for w in recwarn.list)
-
-    def test_strict_schema_check_still_exits_via_exception_path(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """If a warning has been promoted to an error (as
-        `AIMBAT_STRICT_SCHEMA_CHECK` does), it must still exit 1 with an
-        error panel - promotion happens during filter matching, before this
-        decorator's own warning-capturing logic would ever see it.
-        """
-        settings.log_level = "INFO"
-
-        @handle_issues
-        def stale() -> None:
-            warnings.warn(SchemaStaleWarning("schema is stale", "abc", "def", True))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", SchemaStaleWarning)
-            with pytest.raises(SystemExit) as exc_info:
-                stale()
-
-        assert exc_info.value.code == 1
-        captured = capsys.readouterr()
-        assert "schema is stale" in captured.out or "schema is stale" in captured.err
 
 
 class TestUuidConverterErrorHandling:

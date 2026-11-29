@@ -7,8 +7,8 @@ import pytest
 from sqlalchemy import Engine
 from sqlmodel import Session, select
 
-from aimbat.core import create_snapshot
-from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatSnapshot, AimbatStation
+from aimbat.core import add_phase, create_snapshot
+from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatStation
 
 _ROW = re.compile(r"\W*(Event|Station|Seismogram|Snapshot)\s")
 
@@ -104,8 +104,8 @@ class TestLookup:
         with Session(loaded_engine) as session:
             event = session.exec(select(AimbatEvent)).first()
             assert event is not None
-            create_snapshot(session, event, comment="before ICCS")
-            snapshot = session.exec(select(AimbatSnapshot)).one()
+            phase = add_phase(session, event.id, "P", "Z")
+            snapshot = create_snapshot(session, phase, comment="before ICCS")
             (row,) = _lookup(cli, capsys, str(snapshot.id))
             assert "Snapshot" in row
             assert "before ICCS" in row
@@ -169,8 +169,8 @@ class TestLookup:
         with Session(loaded_engine) as session:
             event = session.exec(select(AimbatEvent)).first()
             assert event is not None
-            create_snapshot(session, event, comment=comment)
-            snapshot = session.exec(select(AimbatSnapshot)).one()
+            phase = add_phase(session, event.id, "P", "Z")
+            snapshot = create_snapshot(session, phase, comment=comment)
             (row,) = _lookup(cli, capsys, str(snapshot.id))
             assert comment in row
 

@@ -8,43 +8,45 @@ Before a change that might need undoing:
 - before an experimental configuration (a different window or filter)
 - before running MCCC
 
-`aimbat data add` snapshots each event that received new data, so a clean
-post-import baseline already exists. See
-[Adding Data](data.md#automatic-snapshots).
+`aimbat phase add` snapshots the new phase, so a clean baseline with default
+parameters already exists. See [Adding a phase](phases.md#adding-a-phase).
 
 !!! tip "Snapshot good parameter combinations — final results are exported from snapshots"
 
-    A promising combination is only exportable once it has been snapshotted,
-    so snapshotting one as soon as it looks good works better than waiting
-    until the end. It also leaves multiple parameter sets to compare, and a
-    choice of which results to keep. See [Exporting Results](results.md).
+    A promising combination is only exportable once it has been snapshotted, so
+    snapshotting one as soon as it looks good works better than waiting until the
+    end. It also leaves multiple parameter sets to compare, and a choice of which
+    results to keep. See [Exporting Results](results.md).
 
 ## What a snapshot captures
 
-A snapshot freezes an event's processing state at a point in time:
+A snapshot freezes the processing state of a phase at a point in time:
 
-- all event-level parameters: time window, bandpass filter, minimum CC
-- per-seismogram `t1`, `select`, and `flip` for every seismogram in the event
-- quality metrics available at the time: ICCS CC per seismogram (present once the
-    event has been opened), and MCCC metrics plus the global RMSE (only if MCCC
-    has run)
-- whether it was created automatically (`aimbat data add`) or explicitly
+- the parameters of the phase: time window, bandpass filter, minimum CC, MCCC
+    settings
+- `refined_pick`, `select`, and `flip` for every member of the phase
+- the quality metrics of the phase and its members, with the fingerprints that
+    record which parameters they were computed from: ICCS CC per member, and
+    MCCC metrics plus the global RMSE once MCCC has run
+- whether it was created automatically (`aimbat phase add`) or explicitly
 
-Waveform data are not copied. A snapshot records a position in parameter space,
-not the data. Restoring one reconstructs the exact ICCS state, because the CC and
-context seismograms are fully determined by the raw data and the parameters.
+Waveform data and initial picks are not copied. A snapshot records a position in
+parameter space, not the data or the observations. Restoring one reconstructs
+the exact ICCS state as long as the initial picks of members without a refined
+pick are unchanged, because the CC and context seismograms are fully determined
+by the raw data, the picks and the parameters.
 
-Snapshots are per-event; each event keeps its own list. A seismogram added after
-a snapshot has no entry in it, and is included in a rollback with its current
-live parameters. The snapshot's event-level parameters still apply to it.
+Each phase keeps its own list of snapshots. A member added after a snapshot has
+no entry in it, and keeps its current live state on a rollback. The snapshot's
+phase parameters still apply to it.
 
 ## Creating a snapshot
 
 === "CLI"
 
     ```bash
-    aimbat snapshot create <ID>                        # no comment
-    aimbat snapshot create <ID> "after bandpass 1–3Hz" # with comment
+    aimbat snapshot create --event <ID>                         # no comment
+    aimbat snapshot create --event <ID> "after bandpass 1–3Hz"  # with comment
     ```
 
 === "Shell"
@@ -56,21 +58,15 @@ live parameters. The snapshot's event-level parameters still apply to it.
 
 === "TUI"
 
-    Press `n`, optionally enter a comment, and confirm. The snapshot appears in
-    the **Snapshots** tab.
+    Press `n`, optionally enter a comment, and confirm. The snapshot appears in the
+    **Snapshots** tab.
 
 === "API"
 
     ```python
-    from sqlmodel import Session, select
-    from aimbat.db import engine
-    from aimbat.core import create_snapshot
-    from aimbat.models import AimbatEvent
+    from aimbat import actions
 
-    with Session(engine) as session:
-        event = session.exec(select(AimbatEvent)).first()
-        create_snapshot(session, event, comment="after bandpass 1–3Hz")
-        session.commit()
+    snapshot_id = actions.create_snapshot(phase_id, comment="after bandpass 1–3Hz")
     ```
 
 The comment is optional but helps identify the snapshot later.
@@ -80,21 +76,20 @@ The comment is optional but helps identify the snapshot later.
 === "CLI"
 
     ```bash
-    aimbat snapshot list <ID>  # one event
-    aimbat snapshot list all   # every event
+    aimbat snapshot list --event <ID>
+    aimbat snapshot list --event <ID> --phase pP
     ```
 
 === "Shell"
 
     ```bash
-    snapshot list <ID>
-    snapshot list all
+    snapshot list
     ```
 
 === "TUI"
 
-    The **Snapshots** tab lists the selected event's snapshots. Select another
-    event first to see its snapshots.
+    The **Snapshots** tab lists the snapshots of the current phase. Another phase or
+    event is selected first to see its snapshots.
 
 === "API"
 
@@ -104,20 +99,20 @@ The comment is optional but helps identify the snapshot later.
     from aimbat.core import get_snapshots
 
     with Session(engine) as session:
-        snapshots = get_snapshots(session, event_id)  # one event
-        all_snapshots = get_snapshots(session)         # every event
+        snapshots = get_snapshots(session, phase_id)  # one phase
+        all_snapshots = get_snapshots(session)         # every phase
     ```
 
-The CLI, shell, and TUI table shows the ID, timestamp, comment, the automatic
-flag, and the seismogram count. The API returns `AimbatSnapshot` objects with
-the same information as attributes.
+The CLI, shell, and TUI table shows the ID, sequence number, timestamp, comment,
+the automatic flag, the member, selected and flipped counts, and the frozen
+quality. The API returns `AimbatSnapshot` objects.
 
 ## Inspecting a snapshot
 
 === "CLI"
 
     ```bash
-    aimbat snapshot details <SNAPSHOT_ID>          # saved event parameters
+    aimbat snapshot details <SNAPSHOT_ID>          # saved phase parameters
     aimbat snapshot preview <SNAPSHOT_ID>          # stack plot
     aimbat snapshot preview --matrix <SNAPSHOT_ID> # matrix image
     ```
@@ -150,19 +145,19 @@ the same information as attributes.
     ```
 
     [`build_iccs_from_snapshot`][aimbat.core.build_iccs_from_snapshot] reads
-    waveform data live but uses the snapshot's parameters; it never writes to
-    the database.
+    waveform data live but uses the snapshot's parameters; it never writes to the
+    database.
 
-`details` shows the event-level parameters as they were when the snapshot was
-taken. `preview` builds the stack from the snapshot's parameters without
-modifying the database.
+`details` shows the phase parameters as they were when the snapshot was taken.
+`preview` builds the stack from the snapshot's parameters and the current
+initial picks without modifying the database.
 
 ## Rolling back
 
-Rolling back restores the snapshot's parameters as the current live values,
-overwriting the event's current parameters. Any ICCS runs or parameter changes
-made since are undone. The snapshot is not deleted and can be rolled back to
-again.
+Rolling back restores the snapshot's phase parameters, and the processing state
+and quality of each member recorded in it, as the current live values. Any ICCS
+runs or parameter changes made since are undone. Members added since keep their
+current values. The snapshot is not deleted and can be rolled back to again.
 
 === "CLI"
 
@@ -184,19 +179,17 @@ again.
 === "API"
 
     ```python
-    from sqlmodel import Session
-    from aimbat.db import engine
-    from aimbat.core import rollback_to_snapshot
+    from aimbat import actions
 
-    with Session(engine) as session:
-        rollback_to_snapshot(session, snapshot_id)
-        session.commit()
+    actions.rollback_to_snapshot(snapshot_id)
     ```
 
-If the snapshot holds MCCC quality data, the live quality metrics are restored
-too. See
-[`aimbat snapshot rollback`][aimbat._cli.snapshot.cli_snapshot_rollback] for the
-rule used to pick which snapshot's quality data are restored.
+The restored quality counts only while it matches the current parameters and
+picks, like any other quality value. A member without a refined pick in the
+snapshot starts again from its current initial pick. If that initial pick has
+changed since the snapshot was taken, the restored values computed from the old
+pick are shown as out of date. A member with a refined pick in the snapshot is
+not affected by a changed initial pick.
 
 ## Deleting a snapshot
 
@@ -219,35 +212,29 @@ rule used to pick which snapshot's quality data are restored.
 === "API"
 
     ```python
-    from sqlmodel import Session
-    from aimbat.db import engine
-    from aimbat.core import delete_snapshot
+    from aimbat import actions
 
-    with Session(engine) as session:
-        delete_snapshot(session, snapshot_id)
-        session.commit()
+    actions.delete_snapshots([snapshot_id])
     ```
 
 Deletion is permanent.
 
 ## Quality statistics
 
-A summary of quality metrics across all of an event's snapshots, without opening
+A summary of quality metrics across all of a phase's snapshots, without opening
 each one:
 
 === "CLI"
 
     ```bash
-    aimbat snapshot quality list <ID>  # one event
-    aimbat snapshot quality list all   # every event
-    aimbat snapshot quality dump       # raw JSON
+    aimbat snapshot quality list --event <ID>
+    aimbat snapshot quality dump              # raw JSON
     ```
 
 === "Shell"
 
     ```bash
-    snapshot quality list <ID>
-    snapshot quality list all
+    snapshot quality list
     snapshot quality dump
     ```
 
@@ -259,8 +246,8 @@ each one:
     from aimbat.core import dump_snapshot_quality_table
 
     with Session(engine) as session:
-        stats = dump_snapshot_quality_table(session, event_id=event_id)  # one event
-        all_stats = dump_snapshot_quality_table(session)                 # every event
+        stats = dump_snapshot_quality_table(session, phase_id=phase_id)  # one phase
+        all_stats = dump_snapshot_quality_table(session)                 # every phase
     ```
 
 All three surface per-snapshot aggregated ICCS CC and, where MCCC has run, its

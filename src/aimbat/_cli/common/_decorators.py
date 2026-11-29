@@ -54,15 +54,9 @@ def run_reporting_issues[T](func: Callable[[], T]) -> T:
     itself is invoked - gets the same styled-panel / debug-mode-passthrough
     behaviour instead of a raw, unstyled traceback.
 
-    Any `aimbat.core.SchemaStaleWarning` raised during the call is always
-    promoted to an error first, so a stale database schema is reported
-    through the same red-panel path as any other failure, regardless of
-    `AIMBAT_STRICT_SCHEMA_CHECK`.
-
     In debugging mode (`AIMBAT_LOG_LEVEL=DEBUG`/`TRACE`, or a `--debug` flag
-    on the command line), the schema staleness promotion still applies, but
-    exceptions are no longer caught and rendered as a panel; they propagate
-    as a normal Python traceback instead.
+    on the command line), exceptions are not caught and rendered as a panel;
+    they propagate as a normal Python traceback instead.
 
     A converter runs while cyclopts is still parsing arguments, before it
     constructs the `_DebugTrait`-derived dataclass whose `__post_init__`
@@ -72,37 +66,26 @@ def run_reporting_issues[T](func: Callable[[], T]) -> T:
     here as well, rather than relying solely on `settings.log_level`.
     """
     import sys
-    import warnings
 
-    from aimbat.core._migrations import SchemaStaleWarning
+    if settings.log_level in ("TRACE", "DEBUG") or "--debug" in sys.argv:
+        return func()
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings("error", category=SchemaStaleWarning)
-
-        if settings.log_level in ("TRACE", "DEBUG") or "--debug" in sys.argv:
-            return func()
-
-        try:
-            return func()
-        except Exception as e:
-            print_error_panel(e)
-            sys.exit(1)
+    try:
+        return func()
+    except Exception as e:
+        print_error_panel(e)
+        sys.exit(1)
 
 
 def handle_issues[F: Callable[..., Any]](func: F) -> F:
     """Decorator that reports exceptions to the console and exits cleanly.
 
     Exceptions raised by the wrapped command are printed (without traceback)
-    in a red panel, then the process exits with status 1. Any
-    `aimbat.core.SchemaStaleWarning` raised during the call is always
-    promoted to an error first, so a stale database schema is reported
-    through the same red-panel path as any other failure, regardless of
-    `AIMBAT_STRICT_SCHEMA_CHECK`.
+    in a red panel, then the process exits with status 1.
 
-    In debugging mode (`AIMBAT_LOG_LEVEL=DEBUG` or `TRACE`), the schema
-    staleness promotion still applies, but exceptions are no longer caught
-    and rendered as a panel; they propagate as a normal Python traceback
-    instead.
+    In debugging mode (`AIMBAT_LOG_LEVEL=DEBUG` or `TRACE`), exceptions are
+    not caught and rendered as a panel; they propagate as a normal Python
+    traceback instead.
     """
     from functools import wraps
 

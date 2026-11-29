@@ -1,7 +1,7 @@
 """Tab completion for `aimbat shell`, including choices and record IDs."""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -14,15 +14,28 @@ from prompt_toolkit.completion import (
 )
 from prompt_toolkit.document import Document
 
-from .common import UuidConverter, describe_records
+from .common import ProjectValueConverter, UuidConverter, describe_records
 
 if TYPE_CHECKING:
+    from sqlmodel import Session
+
     from aimbat.models import AimbatTypes
 
 __all__ = ["ShellCompleter"]
 
-# What an argument's value is completed from: an ID lookup or fixed choices.
-type _Values = UuidConverter | tuple[str, ...]
+# What an argument's value is completed from: an ID lookup, values read from
+# the project, or fixed choices.
+type _Values = UuidConverter | ProjectValueConverter | tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Context:
+    """The values already typed on the line that narrow a project value."""
+
+    event: str | None = None
+    seismogram: str | None = None
+    phase: str | None = None
+    component: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,11 +68,14 @@ class ShellCompleter(Completer):
     """Completes commands and options, and the values of arguments.
 
     Values are completed for arguments with fixed choices (e.g. a parameter
-    name) and for arguments that take a record ID.
+    name), for arguments that take a record ID, and for arguments that take a
+    value from the project (a phase name or a component). Project values are
+    narrowed by the event and other values already on the line, or by the
+    shell's event context.
 
-    IDs are read from the project database and cached until `invalidate` is
-    called, which the shell does after every command. Records written
-    elsewhere (the TUI, another process) appear after the next command.
+    IDs and project values are read from the project database and cached until
+    `invalidate` is called, which the shell does after every command. Records
+    written elsewhere (the TUI, another process) appear after the next command.
     """
 
     def __init__(
@@ -80,10 +96,12 @@ class ShellCompleter(Completer):
         self._nested = nested
         self._shell_only = shell_only or {}
         self._cache: dict[type, list[_IdChoice]] = {}
+        self._value_cache: dict[tuple[str, _Context], list[str]] = {}
 
     def invalidate(self) -> None:
-        """Forget cached IDs, so the next completion reads them again."""
+        """Forget cached IDs and values, so the next completion reads them again."""
         self._cache.clear()
+        self._value_cache.clear()
 
     def get_completions(
         self, document: Document, complete_event: CompleteEvent
@@ -126,7 +144,9 @@ class ShellCompleter(Completer):
         active = slot.active
         if active is not None and not slot.option_name:
             if (values := _values(active)) is not None:
-                yield from self._value_completions(values, word)
+                yield from self._value_completions(
+                    values, word, _context(slot.arguments)
+                )
             if slot.prefix or (typed and typed[-1] in active.names):
                 return  # The word is an option's value, so no options follow.
         if after_dash or (slot.incomplete and not slot.incomplete.startswith("-")):
@@ -140,11 +160,19 @@ class ShellCompleter(Completer):
                     if name.startswith(slot.incomplete):
                         yield word.completion(name)
 
-    def _value_completions(self, values: _Values, word: _Word) -> Iterator[Completion]:
+    def _value_completions(
+        self, values: _Values, word: _Word, context: _Context = _Context()
+    ) -> Iterator[Completion]:
         if isinstance(values, tuple):
             for name in values:
                 if name.startswith(word.value):
                     yield word.completion(name)
+            return
+        if isinstance(values, ProjectValueConverter):
+            typed = word.value.upper() if values.upper else word.value
+            for value in self._project_values(values.source, context):
+                if value.startswith(typed):
+                    yield word.completion(value)
             return
         converter = values
         typed = word.value.replace("-", "").lower()
@@ -166,6 +194,19 @@ class ShellCompleter(Completer):
                 logger.debug(f"No {model_class.__name__} IDs to complete: {e}")
                 self._cache[model_class] = []
         return self._cache[model_class]
+
+    def _project_values(self, source: str, context: _Context) -> list[str]:
+        key = (source, context)
+        if key not in self._value_cache:
+            try:
+                self._value_cache[key] = _read_values(source, context)
+            except Exception as e:
+                # As for IDs: no values rather than a broken prompt.
+                from aimbat.logger import logger
+
+                logger.debug(f"No {source} to complete: {e}")
+                self._value_cache[key] = []
+        return self._value_cache[key]
 
 
 def _word_start(text: str) -> int:
@@ -189,7 +230,7 @@ def _word_start(text: str) -> int:
 def _values(arg: Argument) -> _Values | None:
     """Return what `arg`'s value is completed from, if anything."""
     converter = arg.parameter.converter
-    if isinstance(converter, UuidConverter):
+    if isinstance(converter, UuidConverter | ProjectValueConverter):
         return converter
     # `force`: choices hidden from help (`show_choices=False`) still complete.
     return arg.get_choices(force=True) or None
@@ -210,12 +251,104 @@ def _read_choices(model_class: "type[AimbatTypes]") -> list[_IdChoice]:
         ]
 
 
-def _shell_event_id() -> uuid.UUID | None:
-    """Return the shell's event context (see `event switch`), if one is set.
+def _context(arguments: Iterable[Argument]) -> _Context:
+    """Return the event, seismogram, phase and component typed on the line."""
+    from aimbat.models import AimbatEvent, AimbatSeismogram
 
-    An `--event` typed on the line is not considered: no command that takes a
-    seismogram or snapshot ID also takes one.
-    """
+    found: dict[str, str] = {}
+    for arg in arguments:
+        if not arg.tokens:
+            continue
+        value = arg.tokens[-1].value
+        converter = arg.parameter.converter
+        if isinstance(converter, UuidConverter):
+            if converter.model_class is AimbatEvent:
+                found["event"] = value
+            elif converter.model_class is AimbatSeismogram:
+                found["seismogram"] = value
+        elif isinstance(converter, ProjectValueConverter):
+            if converter.source in ("phase_names", "seismogram_phases"):
+                found["phase"] = value
+            elif converter.source == "phase_components":
+                found["component"] = value.upper()
+    return _Context(**found)
+
+
+def _read_values(source: str, context: _Context) -> list[str]:
+    """Read the project values of `source`, narrowed by `context`."""
+    from sqlmodel import Session, col, select
+
+    from aimbat.db import engine
+    from aimbat.models import (
+        AimbatEvent,
+        AimbatPhase,
+        AimbatPick,
+        AimbatSeismogram,
+        AimbatStation,
+    )
+
+    with Session(engine) as session:
+        event_id = _typed_id(session, context.event, AimbatEvent) or _shell_event_id()
+        component = context.component
+        if source == "seismogram_phases":
+            seismogram_id = _typed_id(session, context.seismogram, AimbatSeismogram)
+            if seismogram_id is not None:
+                seismogram = session.get_one(AimbatSeismogram, seismogram_id)
+                event_id = seismogram.event_id
+                component = seismogram.station.component
+
+        if source in ("phase_names", "seismogram_phases", "phase_components"):
+            statement = select(AimbatPhase)
+            if event_id is not None:
+                statement = statement.where(col(AimbatPhase.event_id) == event_id)
+            phases = session.exec(statement).all()
+            if source == "phase_components":
+                return sorted(
+                    {
+                        p.component
+                        for p in phases
+                        if context.phase is None or p.name == context.phase
+                    }
+                )
+            return sorted(
+                {
+                    p.name
+                    for p in phases
+                    if component is None or p.component == component
+                }
+            )
+
+        if source == "pick_names":
+            picks = select(AimbatPick.phase_name).join(AimbatSeismogram)
+            if event_id is not None:
+                picks = picks.where(col(AimbatSeismogram.event_id) == event_id)
+            return sorted(set(session.exec(picks).all()))
+
+        if source == "seismogram_components":
+            channels = select(AimbatStation.channel).join(AimbatSeismogram)
+            if event_id is not None:
+                channels = channels.where(col(AimbatSeismogram.event_id) == event_id)
+            return sorted({channel[-1] for channel in session.exec(channels).all()})
+
+    raise ValueError(f"Unknown source of values: {source}.")
+
+
+def _typed_id(
+    session: "Session", typed: str | None, model_class: "type[AimbatTypes]"
+) -> uuid.UUID | None:
+    """Resolve an ID or prefix typed on the line, or `None` if it resolves to none."""
+    if typed is None:
+        return None
+    from aimbat.utils import string_to_uuid
+
+    try:
+        return string_to_uuid(session, typed, model_class)
+    except ValueError:
+        return None
+
+
+def _shell_event_id() -> uuid.UUID | None:
+    """Return the shell's event context (see `event switch`), if one is set."""
     import os
 
     try:

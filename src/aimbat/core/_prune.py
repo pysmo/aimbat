@@ -2,13 +2,11 @@
 
 `prune_project` probes every data source in scope (see
 `aimbat.io.source_present`), deletes the `AimbatSeismogram` rows whose source
-can no longer be read, and repairs the fallout a plain delete leaves behind:
-emptied stations and events are optionally cleaned up, and each affected
-event is snapshotted first.
+can no longer be read, and optionally deletes the stations and events this
+leaves without seismograms.
 
-Frozen snapshot history survives a prune untouched: a pruned seismogram's
-`*Snapshot` rows keep their values and their own `seismogram_id`; only the
-back-links to the deleted live rows go `NULL`.
+Frozen snapshot history survives a prune untouched. The frozen copies of a
+pruned seismogram keep their values and their own `seismogram_id`.
 """
 
 from collections.abc import Callable
@@ -33,6 +31,7 @@ from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
     AimbatNote,
+    AimbatPhase,
     AimbatSeismogram,
     AimbatSnapshot,
     AimbatStation,
@@ -57,7 +56,7 @@ class PruneReport:
     emptied_stations: list[AimbatStation]
     """Stations left with no seismograms once the orphans are gone."""
     emptied_events: list[AimbatEvent]
-    """Events left with no seismograms; pruned only if `prune_empty_events`."""
+    """Events left with no seismograms, pruned only if `prune_empty_events`."""
     events_losing_seismograms: list[AimbatEvent]
     """Events that lose at least one seismogram and are not themselves pruned."""
     deleted_snapshots: dict[UUID, int]
@@ -99,7 +98,6 @@ def prune_project(
     dry_run: bool = False,
     prune_empty_stations: bool = False,
     prune_empty_events: bool = False,
-    auto_snapshot: bool = True,
     force: bool = False,
     confirm: Callable[[PruneReport], bool] | None = None,
 ) -> PruneReport:
@@ -109,21 +107,21 @@ def prune_project(
         session: Database session.
         event_id: A single event's ID, or the literal `"all"` for the whole
             project. Mirrors `aimbat data list`.
-        dry_run: Probe and report only; delete nothing.
+        dry_run: Probe and report only, deleting nothing.
         prune_empty_stations: Also delete stations left with no seismograms.
         prune_empty_events: Also delete events left with no seismograms.
-            Deleting an event irreversibly destroys its snapshot history.
-        auto_snapshot: Snapshot every affected event before deleting anything.
-            A snapshot failure aborts the prune with nothing deleted.
+            Deleting an event irreversibly destroys the snapshot history of its
+            phases.
         force: Treat a source whose presence cannot be determined (an
             unreadable file, a missing parent directory, an unreachable mount)
             as vanished instead of stopping. Without it, such a source is a
             hard error and nothing is pruned.
         confirm: Optional callback invoked once with the completed
             `PruneReport` after probing but before any deletion (skipped on a
-            `dry_run` or when nothing is orphaned). Return `False` to abort
-            with nothing deleted; the same probe results are then used for the
-            deletion, so the user acts on exactly what was reported.
+            `dry_run` or when nothing is orphaned). A return value of `False`
+            aborts with nothing deleted. Otherwise the same probe results are
+            used for the deletion, so the user acts on exactly what was
+            reported.
 
     Returns:
         A `PruneReport`.
@@ -131,10 +129,7 @@ def prune_project(
     Raises:
         NoResultFound: If `event_id` is not `"all"` and names no event.
         SourceUnavailableError: If a source's presence cannot be determined
-            and `force` is not set; nothing is pruned.
-        RuntimeError: If `auto_snapshot` is set and an affected event cannot
-            be snapshotted; nothing is pruned. Snapshots already taken for
-            other events remain in the session until the caller rolls back.
+            and `force` is not set. Nothing is pruned.
     """
     all_scope = isinstance(event_id, str) and event_id.lower() == "all"
     if not all_scope and session.get(AimbatEvent, event_id) is None:
@@ -233,9 +228,9 @@ def prune_project(
     if prune_empty_events:
         for e in emptied_events:
             count = session.exec(
-                select(func.count(col(AimbatSnapshot.id))).where(
-                    col(AimbatSnapshot.event_id) == e.id
-                )
+                select(func.count(col(AimbatSnapshot.id)))
+                .join(AimbatPhase)
+                .where(col(AimbatPhase.event_id) == e.id)
             ).one()
             if count:
                 deleted_snapshots[e.id] = count
@@ -257,7 +252,8 @@ def prune_project(
 
     for datatype, count in unprobeable.items():
         warnings.append(
-            f"Could not check {count} {datatype} source(s); reconcile incomplete."
+            f"Could not check {count} {datatype} source(s), so the reconcile is "
+            + "incomplete."
         )
 
     report = PruneReport(
@@ -281,43 +277,23 @@ def prune_project(
         return report
 
     from ._iccs import clear_iccs_cache
-    from ._snapshot import create_snapshot
 
-    snapshot_event_ids = [e.id for e in events_losing_seismograms]
     prune_station_ids = [s.id for s in emptied_stations] if prune_empty_stations else []
     prune_event_ids = [e.id for e in emptied_events] if prune_empty_events else []
 
     # Detach the eagerly loaded report graph now, while its relationships are
     # still populated. The caller's commit expires every attached instance,
     # and every deletion below reloads its target by ID, so nothing past this
-    # point needs these instances bound to the session - but callers still
-    # read `report.orphan_seismograms[*].station` and friends afterwards. The
+    # point needs these instances bound to the session. Callers still read
+    # `report.orphan_seismograms[*].station` and friends afterwards. The
     # flush keeps any change the caller has not flushed yet.
     session.flush()
     session.expunge_all()
 
-    if auto_snapshot:
-        for event_uuid in snapshot_event_ids:
-            snap_event = session.get(AimbatEvent, event_uuid)
-            if snap_event is None:
-                continue
-            try:
-                create_snapshot(
-                    session,
-                    snap_event,
-                    comment="Automatic snapshot before prune",
-                    automatic=True,
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Aborting prune: could not snapshot event {event_uuid} "
-                    + f"first ({exc}). Nothing was deleted."
-                ) from exc
-
     # Every deletion below reloads its target by ID with no relationships
-    # attached, so `session.delete()` leaves the 1:1 children (data source,
-    # parameters, quality) to the DB-level `ON DELETE CASCADE` instead of also
-    # issuing a redundant ORM DELETE for each - matching `core.delete_seismogram`.
+    # attached, so `session.delete()` leaves the children (data source, picks,
+    # seismogram parameters) to the DB-level `ON DELETE CASCADE` instead of also
+    # issuing a redundant ORM DELETE for each, as `core.delete_seismogram` does.
     for seismogram_uuid in orphan_ids:
         seismogram = session.get(AimbatSeismogram, seismogram_uuid)
         if seismogram is not None:
