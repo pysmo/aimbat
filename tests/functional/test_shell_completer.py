@@ -179,7 +179,7 @@ class TestIdCompletion:
         assert {"switch", "list", "delete"} <= {c.text for c in completions}
         assert not any(c.display_meta_text for c in completions), "no IDs"
 
-    def test_top_level_offers_exit_but_not_shell(
+    def test_top_level_offers_exit_but_not_shell_or_tui(
         self, completer: ShellCompleter
     ) -> None:
         """Verifies `exit` is offered and commands useless in the shell are not.
@@ -188,7 +188,9 @@ class TestIdCompletion:
             completer: The shell completer.
         """
         assert [c.text for c in _complete(completer, "ex")] == ["exit"]
-        assert "shell" not in [c.text for c in _complete(completer, "")]
+        top_level = [c.text for c in _complete(completer, "")]
+        assert "shell" not in top_level
+        assert "tui" not in top_level
         assert "completion" not in [c.text for c in _complete(completer, "utils ")]
 
     def test_shell_event_narrows_seismograms_and_snapshots(

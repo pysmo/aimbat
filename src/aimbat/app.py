@@ -21,10 +21,16 @@ from rich.console import Console
 
 import aimbat._cli as cli
 
-try:
-    __version__ = str(metadata.version("aimbat"))
-except Exception:
-    __version__ = "unknown"
+
+def _installed_version() -> str:
+    """Return the installed version of AIMBAT, or "unknown" if it cannot be read."""
+    try:
+        return str(metadata.version("aimbat"))
+    except Exception:
+        return "unknown"
+
+
+__version__ = _installed_version()
 
 console = Console()
 

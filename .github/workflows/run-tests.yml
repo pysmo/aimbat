@@ -7,6 +7,8 @@ permissions:
 jobs:
   test:
     uses: pysmo/.github/.github/workflows/unit-tests.yml@main
+    with:
+      pytest-args: ""
     secrets: inherit
 
   check-migrations:

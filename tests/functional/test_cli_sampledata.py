@@ -124,7 +124,7 @@ class TestSampledataDownload:
         _run_with_retries(cli, "utils sampledata download")
         assert sampledata_dir.exists(), "Directory should exist after first download"
 
-        with pytest.raises((SystemExit, FileExistsError)):
+        with pytest.raises(FileExistsError):
             cli("utils sampledata download")
 
     def test_download_force_overwrites(

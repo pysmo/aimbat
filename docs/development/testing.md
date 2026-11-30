@@ -46,8 +46,8 @@ and AIMBAT share. Tests work on temporary copies of the files, never on the
 originals.
 
 Some fixtures in `conftest.py` apply to every test automatically. Among them,
-UUIDs come from a fixed sequence, so IDs are the same on every run, the caches
-are cleared after each test, and no plot window opens.
+the caches are cleared after each test, and no plot window opens. IDs are
+random, so no test relies on the value of a generated ID.
 
 ## Settings
 

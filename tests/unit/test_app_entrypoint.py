@@ -1,6 +1,6 @@
 """Unit tests for the main CLI application entry point."""
 
-from importlib import metadata, reload
+from importlib import metadata
 from typing import Any
 
 import pytest
@@ -49,30 +49,34 @@ def test_cli_usage(capsys: pytest.CaptureFixture[str]) -> None:
     assert "Usage" in captured.out
 
 
-def test_cli_version(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+def test_installed_version_reads_package_metadata(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test aimbat cli version flag.
-
-    Args:
-        capsys (pytest.CaptureFixture[str]): Fixture to capture stdout/stderr.
-        monkeypatch (pytest.MonkeyPatch): Fixture to mock objects/attributes.
-    """
+    """Verifies that the version is read from the package metadata."""
     from aimbat import app
 
     monkeypatch.setattr(metadata, "version", mock_return_str)
-    reload(app)
-    with pytest.raises(SystemExit) as excinfo:
-        app.app(["--version"])
-    assert excinfo.value.code == 0
-    assert "1.2.3" in capsys.readouterr().out
+    assert app._installed_version() == "1.2.3"
+
+
+def test_installed_version_is_unknown_without_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies that an unreadable version gives "unknown"."""
+    from aimbat import app
 
     monkeypatch.setattr(metadata, "version", mock_raise)
-    reload(app)
+    assert app._installed_version() == "unknown"
+
+
+def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verifies that `--version` prints the installed version."""
+    from aimbat import app
+
     with pytest.raises(SystemExit) as excinfo:
         app.app(["--version"])
     assert excinfo.value.code == 0
-    assert "unknown" in capsys.readouterr().out
+    assert app.__version__ in capsys.readouterr().out
 
 
 def test_main_prints_traceback_and_exits_on_error(

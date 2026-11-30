@@ -1,11 +1,9 @@
 import json
 import os
-import random
 import shutil
 import sqlite3
 import subprocess
 import sys
-import uuid
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -104,21 +102,6 @@ def logged_warnings(patch_debug_setting: None) -> Generator[list[str]]:
     )
     yield messages
     logger.remove(sink)
-
-
-@pytest.fixture(autouse=True)
-def mock_uuid4(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mocks uuid.uuid4 to produce deterministic UUIDs.
-
-    Args:
-        monkeypatch: The pytest monkeypatch fixture.
-    """
-
-    def make_generator() -> Callable[[], uuid.UUID]:
-        rand = random.Random(42)
-        return lambda: uuid.UUID(int=rand.getrandbits(128), version=4)
-
-    monkeypatch.setattr(uuid, "uuid4", make_generator())
 
 
 @pytest.fixture(autouse=True)

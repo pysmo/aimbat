@@ -39,17 +39,24 @@ class TestDbCommands:
         assert result.returncode != 0
         assert "No AIMBAT project found" in result.stderr
 
-    def test_current_shows_no_history_before_stamping(
+    def test_current_reports_a_revision_for_a_new_project(
         self,
         aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+        db_path: Path,
     ) -> None:
-        """A freshly created project is stamped immediately, so `db current`
-        should already report a revision rather than "no history".
+        """A new project is stamped when it is created, so `db current` reports
+        the stamped revision.
         """
         aimbat_subprocess(["project", "create"])
+        with closing(sqlite3.connect(db_path)) as connection:
+            (stamped,) = connection.execute(
+                "SELECT version_num FROM alembic_version"
+            ).fetchone()
+
         result = aimbat_subprocess(["db", "current"])
+
         assert result.returncode == 0, result.stderr
-        assert "No schema version" not in result.stdout
+        assert result.stdout.strip() == stamped
 
     def test_upgrade_on_fresh_project_is_a_no_op(
         self,

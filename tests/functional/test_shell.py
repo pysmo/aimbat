@@ -152,16 +152,6 @@ class TestBuildCompletionDict:
         assert "--help" not in result
         assert "-h" not in result
 
-    def test_shell_and_tui_excluded(self) -> None:
-        # shell removes itself and tui from the REPL's completions
-        # (checked at runtime in cli_shell; here we just verify the dict
-        # is built correctly from the top-level app)
-        result = _build_completion_dict(aimbat_app)
-        # shell and tui may or may not appear depending on whether they are
-        # registered subcommands; the key assertion is that the call succeeds
-        # and returns a non-empty mapping
-        assert len(result) > 0
-
 
 # ===========================================================================
 # Shell subprocess (integration)

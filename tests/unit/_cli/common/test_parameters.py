@@ -75,9 +75,11 @@ class TestHandleIssues:
 
         assert add(3, b=4) == 7
 
-    def test_exits_on_exception_in_normal_mode(self) -> None:
+    def test_exits_on_exception_in_normal_mode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Verifies that an exception causes SystemExit when not in debug mode."""
-        settings.log_level = "INFO"
+        monkeypatch.setattr(settings, "log_level", "INFO")
 
         @handle_issues
         def boom() -> None:
@@ -87,9 +89,9 @@ class TestHandleIssues:
             boom()
         assert exc_info.value.code == 1
 
-    def test_reraises_in_debug_mode(self) -> None:
+    def test_reraises_in_debug_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verifies that exceptions propagate normally when in DEBUG mode."""
-        settings.log_level = "DEBUG"
+        monkeypatch.setattr(settings, "log_level", "DEBUG")
 
         @handle_issues
         def boom() -> None:
@@ -98,9 +100,9 @@ class TestHandleIssues:
         with pytest.raises(ValueError, match="debug error"):
             boom()
 
-    def test_reraises_in_trace_mode(self) -> None:
+    def test_reraises_in_trace_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verifies that exceptions propagate normally when in TRACE mode."""
-        settings.log_level = "TRACE"
+        monkeypatch.setattr(settings, "log_level", "TRACE")
 
         @handle_issues
         def boom() -> None:
@@ -127,9 +129,11 @@ class TestHandleIssues:
 
         assert documented.__doc__ == "My docstring."
 
-    def test_exit_prints_error_panel(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_exit_prints_error_panel(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Verifies that the exception message is printed before exiting."""
-        settings.log_level = "INFO"
+        monkeypatch.setattr(settings, "log_level", "INFO")
 
         @handle_issues
         def boom() -> None:
@@ -166,7 +170,7 @@ class TestUuidConverterErrorHandling:
         caught, by cyclopts itself - any other exception type crashed raw,
         regardless of `--debug`.
         """
-        settings.log_level = "INFO"
+        monkeypatch.setattr(settings, "log_level", "INFO")
 
         def _boom(*args: object, **kwargs: object) -> None:
             raise RuntimeError("db lookup exploded")
@@ -190,7 +194,7 @@ class TestUuidConverterErrorHandling:
         """The same failure propagates as a real traceback in debug mode,
         matching `handle_issues`'s own debug-mode passthrough.
         """
-        settings.log_level = "DEBUG"
+        monkeypatch.setattr(settings, "log_level", "DEBUG")
 
         def _boom(*args: object, **kwargs: object) -> None:
             raise RuntimeError("db lookup exploded")
@@ -212,7 +216,7 @@ class TestUuidConverterErrorHandling:
         constructed until every field, including this converter's, has
         already converted successfully - see `run_reporting_issues`.
         """
-        settings.log_level = "INFO"
+        monkeypatch.setattr(settings, "log_level", "INFO")
         monkeypatch.setattr("sys.argv", ["aimbat", "--debug"])
 
         def _boom(*args: object, **kwargs: object) -> None:
