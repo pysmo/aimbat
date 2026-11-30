@@ -16,16 +16,19 @@ whether to include a trace or flip its polarity.
 
 ## The processing pipeline
 
-The measurement runs as a three-stage pipeline:
+The measurement runs on one phase of one event at a time. A phase is one phase
+name, such as P or SKS, on one component, such as Z or T. The same seismograms
+can be processed for several phases, each with its own parameters and results.
+Each phase runs as a three-stage pipeline:
 
-1. **Initial picks.** Broad time windows are placed around approximate phase
-    arrivals, typically from a reference model.
+1. **Initial picks.** Approximate arrival times of the phase on each seismogram,
+    typically from a reference model, read from the data sources.
 2. **ICCS.** The Iterative Cross-Correlation and Stack algorithm repeats the
-    stack-and-cross-correlate step. Each pass re-stacks the newly aligned traces
-    and re-picks against the updated stack, until the stack stabilises. Window
-    and filter parameters are adjusted between runs.
-3. **MCCC.** Multi-Channel Cross-Correlation produces the final relative
-    arrival time measurements from the refined picks.
+    stack-and-cross-correlate step. Each pass re-stacks the newly aligned
+    traces and re-picks against the updated stack, until the stack stabilises.
+    Window and filter parameters are adjusted between runs.
+3. **MCCC.** Multi-Channel Cross-Correlation produces the final relative arrival
+    time measurements from the refined picks.
 
 These stages are not run once in sequence. ICCS is repeated as parameters
 change. MCCC can be run at any point, not only at the end.
@@ -34,18 +37,21 @@ change. MCCC can be run at any point, not only at the end.
 
 Because the pipeline is revisited rather than run straight through, AIMBAT
 records state in snapshots. A snapshot is a named save of the current parameter
-state.
+state of a phase.
 
 Snapshots work because the inputs are fixed. The raw seismograms on disk are
-never modified, so a given set of parameters always produces the same working
-seismograms. These are the prepared seismograms used for ICCS and MCCC.
+never modified, so a given set of parameters and picks always produces the same
+working seismograms. These are the prepared seismograms used for ICCS and MCCC.
+The initial picks are observations of the data rather than processing state, so
+a snapshot does not freeze them.
 
-A snapshot can be restored exactly, without discarding other snapshots. ICCS and
-MCCC can then be re-run with different parameters, or in a different order, and
-the results compared.
+A snapshot can be restored exactly, without discarding other snapshots, as long
+as the initial picks it started from are unchanged. ICCS and MCCC can then be
+re-run with different parameters, or in a different order, and the results
+compared.
 
 Results are always exported from a specific snapshot, not from "the data" as a
-whole. There is no single canonical result for an event: the exported picks
+whole. There is no single canonical result for a phase, since the exported picks
 depend on whichever parameters produced that snapshot. This matters most when
 parameters are set programmatically rather than adjusted by hand. The same raw
 seismograms can then yield different results, depending on the parameter choices
@@ -56,9 +62,9 @@ captured in each snapshot.
 Setting parameters programmatically is possible because the interfaces are thin.
 The CLI, interactive shell, and TUI all cover the workflow above: importing
 data, running ICCS and MCCC, and exporting results. All three are wrappers
-around the same Python API ([`aimbat.core`][], [`aimbat.models`][]). Anything
-they do can also be scripted directly.
+around the same Python API ([`aimbat.actions`][], [`aimbat.core`][],
+[`aimbat.models`][]). Anything they do can also be scripted directly.
 
-AIMBAT as an application is built around that one workflow, but the API itself is
-not limited to it. Each usage chapter shows the API calls for that step; see
+AIMBAT as an application is built around that one workflow, but the API itself
+is not limited to it. Each usage chapter shows the API calls for that step; see
 [Recipes](../usage/recipes.md) for API fundamentals and cross-cutting scripts.

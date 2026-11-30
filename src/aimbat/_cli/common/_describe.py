@@ -25,13 +25,15 @@ def describe_records(
     """Yield each record's ID, short ID and a one-line description.
 
     Events are described by their time, stations as `NET.STA`, seismograms by
-    station and event time, and snapshots by time and comment. Other records
-    get an empty description.
+    station and event time, initial picks by channel and phase name, phases by
+    name and component, and snapshots by time and comment. Other records get
+    an empty description.
 
     Args:
         session: Database session.
         model_class: The AIMBAT model whose records are described.
-        event_id: Limit seismograms and snapshots to this event.
+        event_id: Limit seismograms, initial picks, phases and snapshots to
+            this event.
         id_prefix: Limit records to those whose ID starts with this, ignoring
             dashes.
     """
@@ -39,9 +41,12 @@ def describe_records(
 
     from aimbat.models import (
         AimbatEvent,
+        AimbatPhase,
+        AimbatPick,
         AimbatSeismogram,
         AimbatSnapshot,
         AimbatStation,
+        phase_label,
     )
     from aimbat.utils import id_prefix_filter, uuid_shortener
 
@@ -77,10 +82,41 @@ def describe_records(
         for seismogram, station, event in session.exec(seismograms):
             meta = f"{station.network}.{station.name} {event.time:{_TIME_FORMAT}}"
             yield seismogram.id, short(seismogram), meta
+    elif model_class is AimbatPick:
+        picks = matching(
+            select(AimbatPick, AimbatStation)
+            .select_from(AimbatPick)
+            .join(AimbatSeismogram)
+            .join(AimbatStation)
+            .order_by(
+                col(AimbatStation.network),
+                col(AimbatStation.name),
+                col(AimbatPick.phase_name),
+            )
+        )
+        if event_id is not None:
+            picks = picks.where(AimbatSeismogram.event_id == event_id)
+        for pick, station in session.exec(picks):
+            meta = (
+                f"{station.network}.{station.name}.{station.channel} {pick.phase_name}"
+            )
+            yield pick.id, short(pick), meta
+    elif model_class is AimbatPhase:
+        phases = matching(
+            select(AimbatPhase).order_by(
+                col(AimbatPhase.name), col(AimbatPhase.component)
+            )
+        )
+        if event_id is not None:
+            phases = phases.where(AimbatPhase.event_id == event_id)
+        for phase in session.exec(phases):
+            yield phase.id, short(phase), phase_label(phase.name, phase.component)
     elif model_class is AimbatSnapshot:
         snapshots = matching(select(AimbatSnapshot).order_by(col(AimbatSnapshot.time)))
         if event_id is not None:
-            snapshots = snapshots.where(AimbatSnapshot.event_id == event_id)
+            snapshots = snapshots.join(AimbatPhase).where(
+                AimbatPhase.event_id == event_id
+            )
         for snapshot in session.exec(snapshots):
             meta = f"{snapshot.time:{_TIME_FORMAT}} {snapshot.comment or ''}"
             yield snapshot.id, short(snapshot), meta.strip()

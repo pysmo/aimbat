@@ -126,9 +126,10 @@ def _check_iccs(
 ) -> "BoundICCS | None":
     """Query ICCS status and print a line only when something changes.
 
-    On startup (`startup=True`) always prints.  On subsequent calls prints only
-    when status changes: stale cache rebuilt, event changed, ICCS became invalid,
-    or recovered.
+    On startup (`startup=True`) always prints. On subsequent calls prints only
+    when status changes: stale cache rebuilt, phase changed, ICCS became
+    invalid, or recovered. The phase is the event's phase selected by
+    `DEFAULT_PHASE` and `DEFAULT_COMPONENT`, or its only phase.
 
     Args:
         console: Rich console for output.
@@ -139,18 +140,23 @@ def _check_iccs(
     Returns:
         The current BoundICCS, or None if unavailable.
     """
+    import os
+
     from sqlalchemy.exc import NoResultFound
 
     from aimbat.actions import prepare_iccs
 
+    from .common import resolve_phase_option
+
     try:
         if event_id is None:
             raise NoResultFound("No event specified.")
-        bound = prepare_iccs(event_id)
-        changed = prev is None or prev.event_id != bound.event_id or bound is not prev
+        phase_id = resolve_phase_option(event_id, os.environ.get("DEFAULT_PHASE"))
+        bound = prepare_iccs(phase_id)
+        changed = prev is None or prev.phase_id != bound.phase_id or bound is not prev
         if startup or changed:
             console.print(
-                f"[green]ICCS ready[/green] (event {str(bound.event_id)[:8]})"
+                f"[green]ICCS ready[/green] (phase {str(bound.phase_id)[:8]})"
             )
         return bound
     except Exception as exc:

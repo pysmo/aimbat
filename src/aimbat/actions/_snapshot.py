@@ -14,36 +14,40 @@ __all__ = ["create_snapshot", "delete_snapshots", "rollback_to_snapshot"]
 
 
 def create_snapshot(
-    event_id: UUID,
+    phase_id: UUID,
     comment: str | None = None,
     *,
     engine: Engine | None = None,
-) -> None:
-    """Record the current parameters and quality values of an event.
+) -> UUID:
+    """Record the current processing state of a phase.
 
     Args:
-        event_id: ID of the event.
+        phase_id: ID of the phase.
         comment: Comment to store with the snapshot.
         engine: Engine to use. Defaults to the project engine.
 
+    Returns:
+        The ID of the new snapshot.
+
     Raises:
-        NoResultFound: If the event does not exist.
+        NoResultFound: If the phase does not exist.
     """
     with open_session(engine) as session:
-        event = core.resolve_event(session, event_id)
-        core.create_snapshot(session, event, comment)
+        phase = core.get_phase(session, phase_id)
+        snapshot = core.create_snapshot(session, phase, comment)
         session.commit()
+        return snapshot.id
 
 
 def rollback_to_snapshot(snapshot_id: UUID, *, engine: Engine | None = None) -> None:
-    """Restore the parameters recorded in a snapshot as the live parameters.
+    """Restore the processing state recorded in a snapshot.
 
     Args:
         snapshot_id: ID of the snapshot.
         engine: Engine to use. Defaults to the project engine.
 
     Raises:
-        ValueError: If the snapshot does not exist.
+        NoResultFound: If the snapshot does not exist.
     """
     with open_session(engine) as session:
         core.rollback_to_snapshot(session, snapshot_id)

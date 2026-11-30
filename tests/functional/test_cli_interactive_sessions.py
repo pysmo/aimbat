@@ -15,6 +15,7 @@ from sqlalchemy import Engine, QueuePool
 from sqlmodel import Session, select
 
 import aimbat.plot
+from aimbat import actions
 from aimbat.models import AimbatEvent, AimbatStation
 from aimbat.plot import _iccs as plot_iccs
 
@@ -82,6 +83,7 @@ class TestInteractiveCommandsHoldNoConnection:
             cli: The CLI runner fixture.
         """
         event_id = _first_id(loaded_engine_from_file, AimbatEvent)
+        actions.add_phase(event_id, "P", "Z", engine=loaded_engine_from_file)
         cli(command.format(event=event_id))
         assert checked_out == [0]
 

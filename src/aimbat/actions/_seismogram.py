@@ -1,12 +1,10 @@
-"""Actions that modify seismograms."""
+"""Actions that delete seismograms or set the processing state of phase members."""
 
 from collections.abc import Mapping, Sequence
 from uuid import UUID
 
 from pandas import Timestamp
 from sqlalchemy import Engine
-from sqlalchemy.exc import NoResultFound
-from sqlmodel import select
 
 from aimbat import core
 from aimbat.models import AimbatSeismogram
@@ -25,7 +23,7 @@ __all__ = [
 def delete_seismograms(
     seismogram_ids: Sequence[UUID], *, engine: Engine | None = None
 ) -> None:
-    """Delete seismograms, together with their parameters and quality values.
+    """Delete seismograms, together with their initial picks and phase parameters.
 
     Args:
         seismogram_ids: IDs of the seismograms to delete.
@@ -42,80 +40,69 @@ def delete_seismograms(
 
 
 def set_seismogram_parameters(
+    phase_id: UUID,
     seismogram_ids: Sequence[UUID],
     values: Mapping[SeismogramParameter, Timestamp | bool | str],
     *,
     engine: Engine | None = None,
 ) -> None:
-    """Set the same parameter values on several seismograms.
+    """Set the same parameter values on several members of a phase.
 
     Args:
-        seismogram_ids: IDs of the seismograms to update.
+        phase_id: ID of the phase.
+        seismogram_ids: Seismograms of the members to update.
         values: New value for each parameter, keyed by parameter name.
         engine: Engine to use. Defaults to the project engine.
 
     Raises:
-        NoResultFound: If any of the IDs is not a seismogram. Nothing is
-            changed.
+        NoResultFound: If the phase does not exist, or a seismogram is not
+            one of its members. Nothing is changed.
         ValidationError: If any value is invalid. Nothing is changed.
     """
     with open_session(engine) as session:
-        core.set_seismogram_parameters(session, seismogram_ids, values)
+        core.set_seismogram_parameters(session, phase_id, seismogram_ids, values)
         session.commit()
 
 
 def set_picks(
-    event_id: UUID,
+    phase_id: UUID,
     picks: Mapping[UUID, Timestamp],
     *,
     engine: Engine | None = None,
 ) -> None:
-    """Set the refined picks (`t1`) of seismograms of an event.
+    """Set the refined picks of members of a phase.
 
     Args:
-        event_id: ID of the event the seismograms belong to.
-        picks: New refined pick for each seismogram, keyed by seismogram ID.
+        phase_id: ID of the phase.
+        picks: New refined pick, keyed by seismogram ID.
         engine: Engine to use. Defaults to the project engine.
 
     Raises:
-        NoResultFound: If any of the IDs is not a seismogram of the event.
-            Nothing is changed.
+        NoResultFound: If the phase does not exist, or a seismogram is not
+            one of its members. Nothing is changed.
         ValidationError: If any pick is invalid. Nothing is changed.
     """
-    with discard_cached_iccs_on_failure(event_id), open_session(engine) as session:
-        in_event = set(
-            session.exec(
-                select(AimbatSeismogram.id).where(AimbatSeismogram.event_id == event_id)
-            ).all()
-        )
-        missing = [i for i in picks if i not in in_event]
-        if missing:
-            noun = "ID" if len(missing) == 1 else "IDs"
-            raise NoResultFound(
-                f"No seismogram of event {event_id} found with {noun} "
-                + ", ".join(map(str, missing))
-                + "."
-            )
-        core.set_seismogram_picks(session, picks)
+    with discard_cached_iccs_on_failure(phase_id), open_session(engine) as session:
+        core.set_seismogram_picks(session, phase_id, picks)
         session.commit()
 
 
 def reset_seismogram_parameters(
-    seismogram_ids: Sequence[UUID], *, engine: Engine | None = None
+    phase_id: UUID, seismogram_ids: Sequence[UUID], *, engine: Engine | None = None
 ) -> None:
-    """Reset the parameters of several seismograms to their default values.
+    """Reset the parameters of members of a phase to their default values.
 
-    This includes `t1`, so any refined pick is discarded.
+    This includes the refined pick, so it is discarded.
 
     Args:
-        seismogram_ids: IDs of the seismograms to reset.
+        phase_id: ID of the phase.
+        seismogram_ids: Seismograms of the members to reset.
         engine: Engine to use. Defaults to the project engine.
 
     Raises:
-        NoResultFound: If any of the IDs is not a seismogram. Nothing is
-            changed.
+        NoResultFound: If the phase does not exist, or a seismogram is not
+            one of its members. Nothing is changed.
     """
     with open_session(engine) as session:
-        for seismogram_id in require_ids(session, AimbatSeismogram, seismogram_ids):
-            core.reset_seismogram_parameters(session, seismogram_id)
+        core.reset_seismogram_parameters(session, phase_id, seismogram_ids)
         session.commit()

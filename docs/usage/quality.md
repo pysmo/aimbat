@@ -5,14 +5,32 @@ picks are, from two sources:
 
 - **ICCS CC.** Recorded whenever an ICCS instance is created, which happens the
     first time any ICCS-consuming command (`align`, `shell`, `tool`, `plot`, or
-    the TUI) touches the event. No explicit step.
+    the TUI) touches the phase. No explicit step.
 - **MCCC metrics.** Recorded only when MCCC is run.
 
-Both are captured in snapshots and shown in the event and station views.
+Both belong to a phase, and each member has its own values in each of its
+phases. Both are captured in snapshots and shown in the phase and member views:
+
+```bash
+aimbat phase quality list <ID>                # the phases of one event
+aimbat phase quality list all                 # every event
+aimbat seismogram parameter list --event <ID> # the members of one phase
+```
+
+`--phase` and `--component` select the phase, as described in
+[Selecting an Event and Phase](event-selection.md#cli-and-shell). The TUI shows
+the same values in its **Live data** tab.
+
+A stored value counts only while the parameters and picks it was computed from
+are unchanged. The pick of a member is its refined pick, or its initial pick
+while it has no refined pick, so a changed initial pick matters only for a
+member without a refined pick. After a change a value is shown as missing until
+it is computed again, by the next ICCS-consuming command for ICCS CC and the
+next MCCC run for the MCCC metrics.
 
 ## ICCS cross-correlation
 
-For every seismogram, AIMBAT records the Pearson cross-correlation coefficient
+For every member, AIMBAT records the Pearson cross-correlation coefficient
 between it and the current ICCS stack as `iccs_cc`.
 
 - **What it shows.** How closely the waveform matches the array stack under the
@@ -22,13 +40,13 @@ between it and the current ICCS stack as `iccs_cc`.
     negative suggests misalignment, poor signal-to-noise, or an unflipped
     polarity.
 
-Because it is computed automatically, `iccs_cc` is available for every event
-opened in the session and for any snapshot taken after the event was first
+Because it is computed automatically, `iccs_cc` is available for every phase
+opened in the session and for any snapshot taken after the phase was first
 opened. It does not need an MCCC run.
 
 ## MCCC metrics
 
-Computed for every participating seismogram when MCCC runs.
+Computed for every participating member when MCCC runs.
 
 ### CC mean
 
@@ -53,14 +71,14 @@ The standard deviation of those same pairwise coefficients.
 The formal standard error of the arrival-time estimate, from the covariance
 matrix of the least-squares inversion.
 
-- **What it shows.** How stable the station's timing is, given the array geometry
-    and the correlation quality.
+- **What it shows.** How stable the station's timing is, given the array
+    geometry and the correlation quality.
 - **How to read it.** The main quality-control metric. High values suggest
     inconsistent relative delays, often from cycle skipping or severe noise.
 
 ### Global RMSE
 
-A single root-mean-square residual for the whole event.
+A single root-mean-square residual for the whole phase.
 
 - **What it shows.** How tightly the inversion fits the array as a whole.
 - **How to read it.** A high value suggests the array is too large or too sparse
@@ -71,20 +89,19 @@ A single root-mean-square residual for the whole event.
 
 `iccs_cc`, CC mean, and timing error together support triage:
 
-| ICCS CC | CC mean | Timing error | Reading | Action |
-| :--- | :--- | :--- | :--- | :--- |
-| High | High | Low | Reliable pick | Keep |
-| High | High | High | Likely cycle skip | Re-pick by hand or discard |
-| High | Low | Low | Noisy site, stable timing | Keep with caution |
-| Low | — | — | Poor waveform similarity | Review window or filter, or discard |
-| — | Low | High | Poor data quality | Discard the seismogram |
+| ICCS CC | CC mean | Timing error | Reading                   | Action                              |
+| :------ | :------ | :----------- | :------------------------ | :---------------------------------- |
+| High    | High    | Low          | Reliable pick             | Keep                                |
+| High    | High    | High         | Likely cycle skip         | Re-pick by hand or discard          |
+| High    | Low     | Low          | Noisy site, stable timing | Keep with caution                   |
+| Low     | —       | —            | Poor waveform similarity  | Review window or filter, or discard |
+| —       | Low     | High         | Poor data quality         | Discard the seismogram              |
 
 ## Aggregated statistics
 
-The TUI's quality panel and the CLI's quality tables also show aggregates
-across the seismograms in the most recent MCCC run: `n = N` in the TUI
-subtitle, a `Count` column in the CLI, where N is the number of seismograms
-with quality records in the active snapshot. The aggregates include the
+The TUI's quality panel and the CLI's quality tables
+(`aimbat phase quality list <ID>`, `aimbat snapshot quality list --event <ID>`)
+also show aggregates across the members of a phase. The aggregates include the
 standard error of the mean.
 
 ## Which metrics a snapshot shows
@@ -92,29 +109,36 @@ standard error of the mean.
 - Rolling back to a snapshot restores its quality metrics along with its
     parameters, so the quality view matches that parameter state with no MCCC
     re-run. See [Rolling back](snapshots.md#rolling-back).
-- An MCCC run in the default mode stores metrics for `select = True` seismograms
-    only; `--all` stores them for every seismogram. The mode is inferred from the
-    snapshot, and the view always reports the most recent MCCC run, so a
-    deselected seismogram shows MCCC data only if the last run used `--all`.
+- An MCCC run in the default mode stores metrics for `select = True` members
+    only; `--all` stores them for every member. The view always reports the most
+    recent MCCC run, so a deselected member shows MCCC data only if the last run
+    used `--all`.
 
 ## Python API
 
-Per-seismogram metrics are stored in `AimbatSeismogramQuality` and accessed via
-`seismogram.quality`:
+Per-member metrics are stored in `AimbatSeismogramQuality`, one row for each
+member of a phase, and accessed via the member's parameters
+(`AimbatSeismogramParameters.quality`):
 
 | Attribute      | Description                                                        |
 | -------------- | ------------------------------------------------------------------ |
 | `iccs_cc`      | ICCS cross-correlation with the stack                              |
-| `mccc_cc_mean` | MCCC waveform quality (mean CC across seismogram pairs)            |
+| `mccc_cc_mean` | MCCC waveform quality (mean CC across member pairs)                |
 | `mccc_cc_std`  | MCCC waveform consistency (std of CC across pairs)                 |
 | `mccc_error`   | MCCC timing precision (`pd.Timedelta`, SEM from covariance matrix) |
+| `mccc_refused` | Whether MCCC left the pick unrefined                               |
 
-The per-event MCCC global array fit is stored in `AimbatEventQuality` and
-accessed via `event.quality`:
+The MCCC global array fit of a phase is stored in `AimbatPhaseQuality` and
+accessed via `phase.quality`:
 
 | Attribute   | Description                       |
-| ----------- | ---------------------------------- |
+| ----------- | --------------------------------- |
 | `mccc_rmse` | Global array fit (`pd.Timedelta`) |
+
+The stored columns hold the last value written, valid or not.
+[`get_phase_quality`][aimbat.core.get_phase_quality] returns the aggregates of
+the values that are valid for the current parameters, and
+[`Validity`][aimbat.core.Validity] judges single values.
 
 Once alignment has run across many events, quality metrics accumulate across
 stations and events. Aggregating them into DataFrames or per-station and

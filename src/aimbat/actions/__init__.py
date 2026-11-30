@@ -28,6 +28,8 @@ from ._data import *
 from ._event import *
 from ._iccs import *
 from ._note import *
+from ._phase import *
+from ._pick import *
 from ._seismogram import *
 from ._snapshot import *
 from ._station import *

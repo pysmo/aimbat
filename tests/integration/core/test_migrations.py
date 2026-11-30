@@ -434,44 +434,44 @@ class TestUpgradeAcrossRevisions:
 
         assert (tmp_path / "old.db.pre-aaa000000001.bak").exists()
 
-    def test_staleness_warning_suggests_upgrade(self, old_engine: Engine) -> None:
+    def test_staleness_error_suggests_upgrade(self, old_engine: Engine) -> None:
         from aimbat.core import _migrations
 
-        warning = _migrations._build_staleness_warning(get_current_revision(old_engine))
+        error = _migrations._build_staleness_error(get_current_revision(old_engine))
 
-        assert warning is not None
-        assert warning.upgradeable
-        assert "run `aimbat db upgrade`" in str(warning)
+        assert error is not None
+        assert error.upgradeable
+        assert "run `aimbat db upgrade`" in str(error)
 
 
-class TestBuildStalenessWarning:
-    """`_build_staleness_warning` for databases that cannot be upgraded.
+class TestBuildStalenessError:
+    """`_build_staleness_error` for databases that cannot be upgraded.
 
     The upgradeable case is in `TestUpgradeAcrossRevisions`.
     """
 
-    def test_up_to_date_gives_no_warning(self) -> None:
+    def test_up_to_date_gives_no_error(self) -> None:
         from aimbat.core import _migrations
 
-        assert _migrations._build_staleness_warning(get_head_revision()) is None
+        assert _migrations._build_staleness_error(get_head_revision()) is None
 
     def test_unrecognised_revision_does_not_suggest_upgrade(self) -> None:
         from aimbat.core import _migrations
 
-        warning = _migrations._build_staleness_warning("not_a_real_revision")
+        error = _migrations._build_staleness_error("not_a_real_revision")
 
-        assert warning is not None
-        assert not warning.upgradeable
-        assert "different version of AIMBAT" in str(warning)
-        assert "aimbat project create" in str(warning)
-        assert "run `aimbat db upgrade`" not in str(warning)
+        assert error is not None
+        assert not error.upgradeable
+        assert "different version of AIMBAT" in str(error)
+        assert "aimbat project create" in str(error)
+        assert "run `aimbat db upgrade`" not in str(error)
 
     def test_no_version_history_does_not_suggest_upgrade(self) -> None:
         from aimbat.core import _migrations
 
-        warning = _migrations._build_staleness_warning(None)
+        error = _migrations._build_staleness_error(None)
 
-        assert warning is not None
-        assert not warning.upgradeable
-        assert "earlier development version of AIMBAT" in str(warning)
-        assert "run `aimbat db upgrade`" not in str(warning)
+        assert error is not None
+        assert not error.upgradeable
+        assert "earlier development version of AIMBAT" in str(error)
+        assert "run `aimbat db upgrade`" not in str(error)

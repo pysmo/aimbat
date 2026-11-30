@@ -25,8 +25,27 @@ Provides station and event creation from JSON files:
         "time": "2020-01-01T00:00:00Z",
         "latitude": 35.0,
         "longitude": -120.0,
-        "depth": 10.0
+        "depth": 10000.0
     }
+    ```
+
+- `JSON_PICKS` (`DataType.JSON_PICKS`): a JSON file containing a list of
+  initial picks. Each names its seismogram by the codes of its station and
+  the origin time of its event. The codes match only codes stored exactly as
+  written:
+
+    ```json
+    [
+        {
+            "network": "IU",
+            "station": "ANMO",
+            "location": "00",
+            "channel": "BHZ",
+            "event_time": "2020-01-01T00:00:00Z",
+            "phase": "P",
+            "time": "2020-01-01T00:06:40.5Z"
+        }
+    ]
     ```
 """
 
@@ -36,12 +55,18 @@ import json
 from os import PathLike
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+
 from aimbat.logger import logger
+from aimbat.types import PydanticChannelCode, PydanticPhaseName, PydanticTimestamp
 
 from ._base import (
+    PickRecord,
     SeismogramReadContext,
+    SourcePick,
     event_creator,
     file_source_present,
+    pick_records_reader,
     source_probe,
     station_creator,
 )
@@ -54,6 +79,7 @@ __all__ = [
     "create_event_from_json",
     "create_station_from_json",
     "json_source_present",
+    "read_picks_from_json",
 ]
 
 
@@ -109,10 +135,53 @@ def create_event_from_json(path: str | PathLike[str]) -> AimbatEvent:
     Returns:
         A new `AimbatEvent` instance.
     """
-    from aimbat.models import AimbatEvent, AimbatEventParameters
+    from aimbat.models import AimbatEvent
 
     logger.debug(f"Reading event data from {path}.")
 
-    event = AimbatEvent.model_validate(_load_json(path))
-    event.parameters = AimbatEventParameters()
-    return event
+    return AimbatEvent.model_validate(_load_json(path))
+
+
+class _PickEntry(BaseModel):
+    """One entry of a `JSON_PICKS` file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    network: str
+    station: str
+    location: str
+    channel: PydanticChannelCode
+    event_time: PydanticTimestamp
+    phase: PydanticPhaseName
+    time: PydanticTimestamp
+
+
+_pick_entries = TypeAdapter(list[_PickEntry])
+
+
+@pick_records_reader(DataType.JSON_PICKS)
+def read_picks_from_json(sourcename: str) -> tuple[PickRecord, ...]:
+    """Read the initial picks of a `JSON_PICKS` file.
+
+    Args:
+        sourcename: Path to the JSON file.
+
+    Raises:
+        ValueError: If the file is not valid JSON.
+        ValidationError: If the file is not a list of pick entries.
+    """
+    logger.debug(f"Reading picks from {sourcename}.")
+
+    return tuple(
+        PickRecord(
+            network=entry.network,
+            station=entry.station,
+            location=entry.location,
+            channel=entry.channel,
+            event_time=entry.event_time,
+            pick=SourcePick(entry.phase, entry.time, f"entry {index}"),
+        )
+        for index, entry in enumerate(
+            _pick_entries.validate_python(_load_json(sourcename))
+        )
+    )

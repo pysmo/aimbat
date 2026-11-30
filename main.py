@@ -23,4 +23,7 @@ def define_env(env: MacroEnv) -> None:
     env.variables["event_duplicate_raise_tolerance"] = _format_seconds(
         settings.event_duplicate_raise_tolerance.total_seconds()
     )
+    env.variables["station_coordinate_tolerance"] = (
+        f"{settings.station_coordinate_tolerance:g} m"
+    )
     env.variables["settings_table"] = generate_settings_table_markdown()

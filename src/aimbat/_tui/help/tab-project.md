@@ -1,99 +1,95 @@
 # Project tab
 
-The Project tab lists everything in the database: seismic events and
-recording stations. **Most processing in AIMBAT is per-event** — select an
-event here before the Live data and Snapshots tabs show anything.
+The Project tab lists the events and stations in the project. Processing acts
+on one phase of one event at a time: one phase name, such as P or SKS, on one
+component, such as Z or T. The Live data and Snapshots tabs show nothing until
+an event is selected here and it has a phase.
 
-**Changes are written to the database immediately** — there is no save step
-and no undo. On the Live data tab, press `n` to create a snapshot of the
-current parameter state to roll back to later. Data imported via the CLI
-(`aimbat data add`) already takes an automatic snapshot of each newly
-imported event, so a manual snapshot right after import is not necessary.
+Phases are added from the CLI or the shell (`aimbat phase add P Z --event <ID>`).
+Adding a phase takes its first snapshot. `aimbat data add` creates no phase and
+takes no snapshot.
 
----
-
-## Row action hotkeys vs. the Enter menu
-
-Every row action below is reachable two ways:
-
-- **Hotkey** — focus the table (`Tab` switches focus between Events and
-  Stations) and press the action's key. The key is shown in the footer
-  while that table has focus.
-- **Menu** — press `Enter` on a row to open the same actions as a list.
-
-The hotkey path is faster. The menu path can expose options a single
-keypress cannot: on the Snapshots tab, the hotkeys for **Preview stack**
-and **Preview matrix image** always use the menu's default toggle values
-(context waveforms on, all seismograms off). Previewing with different
-toggle values requires the `Enter` menu, since those toggles only exist
-there.
+**Changes are written to the database immediately.** There is no save step and
+no undo. A snapshot (`n` on the Live data tab) records a state to roll back to.
 
 ---
 
-## What you see
+## Row action keys and the Enter menu
+
+Every row action below is reachable in two ways:
+
+- **Key.** With a table focused (`Tab` moves the focus between Events and
+  Stations), the key of the action runs it. The footer shows the keys of the
+  focused table.
+- **Menu.** `Enter` on a row opens the same actions as a list.
+
+---
+
+## Contents
 
 ### Event bar (top of screen)
 
-The bar above the tabs shows the currently selected event and its ICCS
-status:
+The bar above the tabs shows the selected event, its current phase and the ICCS
+status of that phase:
 
-- **● ICCS ready** — the event's seismograms are loaded in memory and
-  alignment can run.
-- **○ no ICCS** — ICCS is built automatically in the background when you
-  select an event. If this status persists, the ICCS instance could not be
-  built — usually because a parameter combination is invalid or a waveform
-  file is missing. Press `p` to check the event parameters; the most common
-  cause is a time window longer than the available waveform data. The
-  status updates automatically once the problem is fixed.
+- **● ICCS ready**: the members of the phase are loaded in memory and alignment
+  can run.
+- **○ no ICCS**: no ICCS instance is built. An instance is built in the
+  background when an event or phase is selected. A status that persists means
+  the instance could not be built, most often because of an invalid parameter
+  combination (such as a time window longer than the waveform data), a missing
+  data source, or a phase with no member that has an initial pick. `P` opens
+  the parameters of the phase. The status updates once the problem is fixed.
+- **select a phase (p)**: the event has several phases and none is selected.
 
 ### Events table (top)
 
-Lists every seismic event in the project. Each row shows the event's
-origin time, location, depth, and completion status. The highlighted row
-drives the quality panel and note on the right.
+Lists every event in the project with its origin time, location, depth, and its
+numbers of seismograms, stations, phases and snapshots. The selected event is
+marked `▶`. The highlighted row drives the quality panel and note on the right.
 
-With the events table focused, press `s` (or `Enter` → **Select event**) to
-select a row. This loads the event's seismograms into memory and makes it
-the target for processing: `p` Parameters is available here; `a` Align,
-`t` Tools, and `n` New Snapshot become available on the Live data tab.
+`s` (or `Enter`, then **Select event**) selects the highlighted event. The
+current phase is kept if the event has a phase with the same name and component,
+or else its only phase with that name. An event with several phases and no such
+phase opens the phase picker.
 
 ### Stations table (bottom)
 
-Lists every recording station. Highlighting a station row switches the
-quality panel and note to show that station's data. Once an event is
-selected, stations that did not record it are dimmed; the dimming updates
-when the selected event changes.
+Lists every station. A station holds one channel. Once an event is selected,
+stations that did not record it are dimmed.
 
 ### Quality panel (right)
 
-Shows a summary of ICCS and MCCC quality metrics for the highlighted event
-or station. The panel updates as you move through the tables.
+Shows the ICCS and MCCC quality metrics of the current phase of the highlighted
+event, or of its only phase. For another event with several phases it names the
+phases instead. Stations have no statistics. Only values that are valid for the
+current parameters are counted.
 
-### Note (below quality panel)
+### Note (below the quality panel)
 
-A free-text Markdown note for the highlighted event or station. Switch to
-**Edit** to type, then back to **View** to render the Markdown. Notes are
-saved automatically whenever the editor loses focus — no explicit save
-action is needed. Each event and station has its own note, which persists
-in the database.
+A Markdown note for the highlighted event or station. **Edit** shows the text
+and **View** renders it. A note is saved whenever the editor loses focus or the
+View tab is selected.
 
 ---
 
-## Row actions — Events
+## Row actions: Events
 
 | Key | Action | Description |
 |-----|--------|-------------|
-| `s` | Select event | Load this event for processing (populates Live data and Snapshots tabs) |
-| `m` | Toggle completed | Mark or unmark the event as done |
-| `v` | View seismograms | Switch to the Live data tab showing only this event's seismograms |
-| `d` | Delete event | Remove the event and all its seismograms from the project |
+| `s` | Select event | Make this the event to process. Populates the Live data and Snapshots tabs |
+| `m` | Toggle completed | Mark or unmark a phase of the event as completed. Uses the current phase for the selected event, and the only phase for any other event. Another event with several phases opens the phase picker first |
+| `v` | View seismograms | Plot every seismogram of the event, unfiltered, with its initial picks marked |
+| `d` | Delete event | Delete the event with its phases, snapshots and seismograms |
 
-## Row actions — Stations
+## Row actions: Stations
 
 | Key | Action | Description |
 |-----|--------|-------------|
-| `v` | View seismograms | Switch to the Live data tab filtered to this station |
-| `d` | Delete station | Remove the station from the project |
+| `v` | View seismograms | Plot every seismogram of the station across events, with its initial picks marked |
+| `d` | Delete station | Delete the station and its seismograms |
+
+The plots open in a separate window, and the TUI is suspended until it closes.
 
 ---
 
@@ -105,22 +101,20 @@ in the database.
 | `k` / `↑` | Move up |
 | `h` / `l` | Scroll left / right (wide tables) |
 | `g` / `G` | Jump to top / bottom |
-| `Enter` | Open row action menu |
-| `Tab` | Switch focus between Events and Stations tables |
+| `Enter` | Open the row action menu |
+| `Tab` | Move the focus between the Events and Stations tables |
 
 ---
 
 ## Global key bindings
 
-These work from this tab. `p` additionally requires the Events table
-(not Stations) to be focused:
-
 | Key | Action |
 |-----|--------|
-| `i` | Add data files to the project |
-| `p` | Edit processing parameters for the selected event (Events table must be focused) |
+| `i` | Add a data source to the project (Project tab only) |
+| `p` | Select the phase of the selected event |
+| `P` | Edit the parameters of the current phase (Events table focused) |
 | `r` | Refresh all panels |
-| `c` | Toggle light/dark colour theme |
-| `H` / `L` | Switch tabs (vim-style left/right) |
+| `c` | Toggle the light and dark colour themes |
+| `H` / `L` | Switch tabs |
 | `?` | Show this help |
 | `q` | Quit |

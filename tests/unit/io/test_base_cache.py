@@ -107,7 +107,7 @@ def test_stage_without_writer_raises() -> None:
         )
 
 
-def test_stage_without_session_writes_eagerly(
+def test_stage_without_session_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     written: list[tuple[object, object]] = []
@@ -116,8 +116,9 @@ def test_stage_without_session_writes_eagerly(
         DataType.SAC,
         lambda src, data: written.append((src, data)),
     )
-    _base.stage_seismogram_data(None, "x", DataType.SAC, np.array([7.0]))
-    assert written and written[0][0] == "x"
+    with pytest.raises(RuntimeError, match="x refused"):
+        _base.stage_seismogram_data(None, "x", DataType.SAC, np.array([7.0]))
+    assert not written
 
 
 def test_reader_receives_read_context(monkeypatch: pytest.MonkeyPatch) -> None:

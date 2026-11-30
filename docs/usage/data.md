@@ -2,50 +2,55 @@
 
 ## How AIMBAT stores data
 
-AIMBAT never modifies input files. When a data source is added, AIMBAT reads the
-metadata it needs (event location, station coordinates, initial pick time) and
-stores copies in the project database. After import, the original files are only
-accessed to read waveform samples.
+AIMBAT never modifies input files. When a data source is added, AIMBAT reads
+what it supplies (station, event, seismogram and initial picks) and stores
+copies in the project database. After import, a data source is read for its
+waveform samples, read again in full when it is given to `data add` again, and
+checked for presence by `data prune`.
 
-Each file is validated before any record is written: required fields present,
-values in range, types correct. A file that fails validation is skipped and the
-database is left unchanged for it. Other files in the same batch still import.
+`data add` is strict. A data source the project cannot represent is refused with
+a message naming it, and nothing from the whole command is stored. The reasons
+are listed under [Refused data sources](#refused-data-sources).
 
 !!! warning "Moved or deleted sources"
 
     AIMBAT stores the path to each data source at import time. A source that is
     later moved, renamed, or deleted can no longer be read. The seismogram stays
     broken until the original path is restored, or until
-    [`aimbat data prune`](#removing-data) drops it. Data sources are best kept in
-    a stable location while a project is in progress.
+    [`aimbat data prune`](#pruning-vanished-data-sources) drops it. Data sources are
+    best kept in a stable location while a project is in progress.
 
 ## Data types
 
-AIMBAT reads three data types, selected with `--type`:
+The data type is selected with `--type`:
 
-| Type         | Flag                     | What it provides                              |
-| ------------ | ------------------------ | --------------------------------------------- |
-| SAC          | `--type sac` *(default)* | Station + event + seismogram waveform         |
-| JSON event   | `--type json_event`      | Event metadata only, no seismogram created    |
-| JSON station | `--type json_station`    | Station metadata only, no seismogram created  |
+| Type         | Flag                     | What it provides                                     |
+| ------------ | ------------------------ | ---------------------------------------------------- |
+| SAC          | `--type sac` *(default)* | Station, event, seismogram and initial picks         |
+| miniSEED     | `--type mseed`           | Seismogram only                                      |
+| JSON event   | `--type json-event`      | Event only                                           |
+| JSON station | `--type json-station`    | Station only                                         |
+| JSON picks   | `--type json-picks`      | Initial picks for seismograms already in the project |
 
-`--type` defaults to `sac`, so it only needs to be given for JSON. Both JSON
-variants use the `.json` extension, so `--type` is what tells them apart. The TUI
-file picker filters by extension (`.sac`, `.bhz`, `.bhn`, `.bhe` for SAC); the
-CLI reads whatever paths it is given as the requested type.
+The three JSON types use the `.json` extension, so `--type` is what tells them
+apart. A miniSEED file carries no station or event, so it is added with
+`--use-station` and `--use-event` (see
+[Missing event or station metadata](#missing-event-or-station-metadata)). The
+TUI file picker filters by extension, and the CLI reads whatever paths it is
+given as the requested type.
 
-See [`aimbat data add`][aimbat._cli.data.cli_data_add] for the full set of flags,
-including `--use-event`, `--use-station`, `--dry-run`, and `--no-snapshot`.
+See [`aimbat data add`][aimbat._cli.data.cli_data_add] for the full set of
+options.
 
 ## Adding SAC files
 
 The common case is SAC files in one or more directories, each carrying station
-and event headers and an initial pick:
+and event headers and initial picks:
 
 === "CLI"
 
     ```bash
-    aimbat data add *.sac
+    aimbat data add *.BHZ
     ```
 
 === "Shell"
@@ -54,46 +59,35 @@ and event headers and an initial pick:
     data add file1.sac file2.sac
     ```
 
-    Glob patterns like `*.sac` don't expand here: `aimbat shell` has no shell
-    of its own to do that. List files explicitly, or use the CLI at a normal
-    prompt for glob-based imports.
+    Glob patterns like `*.sac` are not expanded here: `aimbat shell` has no shell of
+    its own to do that. Files are listed explicitly, or added with the CLI at a
+    normal prompt.
 
 === "TUI"
 
-    Press `d`, choose **SAC**, then pick a file. The picker adds one file at a
-    time and can't select multiple files or a directory; repeat for each one.
+    `i` opens the data type menu, and **SAC** then opens a file picker. The picker
+    adds one file at a time and cannot select several files or a directory.
 
 === "API"
 
     ```python
     from pathlib import Path
 
-    from sqlmodel import Session
-    from aimbat.core import add_data_to_project
-    from aimbat.db import engine
+    from aimbat import actions
     from aimbat.io import DataType
 
-    with Session(engine) as session:
-        add_data_to_project(session, sorted(Path().glob("*.sac")), DataType.SAC)
-        session.commit()
+    actions.add_data(sorted(Path().glob("*.BHZ")), DataType.SAC)
     ```
 
-Import deduplicates, so the same command is safe to re-run:
+Every data source given to `data add` is read, those already in the project
+included. Records already in the project are reused, and initial picks are
+written by seismogram and phase name, so the same command is safe to re-run. A
+pick time changed in a data source replaces the stored one. Nothing is deleted.
 
-```bash
-aimbat data add *.sac          # first run: imports everything
-aimbat data add *.sac          # second run: no-op, all files already known
-```
-
-### Initial picks
-
-SAC files carry named time markers (`T0`–`T9`). AIMBAT reads one of them as the
-initial phase pick (`t0` in AIMBAT's terms). The default is `T0`; change it with
-`AIMBAT_SAC_PICK_HEADER`, per command or in `.env`:
-
-```bash title=".env"
-AIMBAT_SAC_PICK_HEADER=t1
-```
+`data add` creates no phase and takes no snapshot. A seismogram added to an
+event with phases gets default processing parameters in each phase it is a
+member of. Phases are added with `aimbat phase add`. See
+[Phases and Picks](phases.md).
 
 ### Selecting subsets
 
@@ -104,23 +98,138 @@ Standard shell glob patterns apply, at a normal command-line prompt:
     ```bash
     aimbat data add event1/*.sac           # one subdirectory
     aimbat data add data/**/*.sac          # recursive (bash 4+ with globstar; zsh)
-    aimbat data add data/*/BHZ.sac         # vertical component only
-    aimbat data add data/II.*.BHZ.sac      # network filter
+    aimbat data add data/*/*.BHZ           # vertical component only
+    aimbat data add data/II.*.BHZ          # network filter
     ```
 
 === "Shell"
 
-    Not supported: these all rely on shell glob expansion, which `aimbat
-    shell` has no shell of its own to perform. Use the CLI, or list the
-    matching files explicitly.
+    Not supported: these all rely on shell glob expansion, which `aimbat shell` has
+    no shell of its own to perform. The CLI is used instead, or the matching files
+    are listed explicitly.
+
+## Initial picks
+
+An initial pick is the arrival time of one phase on one seismogram, stored with
+its phase name. A seismogram has at most one initial pick per phase name. See
+[Initial picks](phases.md#initial-picks) for how they are used.
+
+### Picks from SAC files
+
+The picks of a SAC file are its `a` and `t0` to `t9` headers. A pick is named by
+the label in its `k` header (`ka`, `kt0`, ...). An unlabelled `a` is P, and an
+unlabelled `t` header has no name.
+
+Without `--phases`, every named pick is stored, and a data source with a pick
+that has no name is refused, naming the header. `--phases` lists the phase names
+to store, and every other pick is ignored, unnamed ones included. `--phases`
+takes every name that follows it, so it comes after the data sources:
+
+```bash
+aimbat data add *.BHZ --phases P PP
+```
+
+No option gives a name to a pick that has none. A pick without a name is
+labelled in the data source, or left out with `--phases`.
+
+### Picks from a picks file
+
+A JSON picks file adds initial picks to seismograms already in the project. Each
+entry names its seismogram by the codes of its station and the origin time of
+its event. The network, station, location and channel codes match only codes
+stored exactly as written, in the same case, so an empty location is written as
+`""`. The origin time matches as described in
+[How events are matched and de-duplicated](#how-events-are-matched-and-de-duplicated).
+
+```json
+[
+    {
+        "network": "IU",
+        "station": "ANMO",
+        "location": "00",
+        "channel": "BHZ",
+        "event_time": "2020-01-01T00:00:00Z",
+        "phase": "P",
+        "time": "2020-01-01T00:06:40.5Z"
+    }
+]
+```
+
+=== "CLI"
+
+    ```bash
+    aimbat data add --type json-picks picks.json
+    ```
+
+=== "Shell"
+
+    ```bash
+    data add --type json-picks picks.json
+    ```
+
+=== "TUI"
+
+    `i` opens the data type menu, and **JSON PICKS** then opens a file picker.
+
+=== "API"
+
+    ```python
+    from aimbat import actions
+    from aimbat.io import DataType
+
+    actions.add_data(["picks.json"], DataType.JSON_PICKS)
+    ```
+
+The event of an entry is matched within `event_duplicate_tolerance` (exactly
+under `event_duplicate_strict`), as described under
+[How events are matched](#how-events-are-matched-and-de-duplicated). A file with
+an entry that matches no seismogram, or several, is refused, naming the entry.
+`--phases` filters the entries before they are matched. A picks file is not
+recorded as a data source, so adding it again writes its picks again.
+`--use-station` and `--use-event` do not apply to a picks file.
+
+### Conflicting picks
+
+Of two commands, the later one wins. A pick written by one `data add` replaces
+the time stored by an earlier one, whichever data type supplied it. Within one
+`data add`, conflicting times are refused:
+
+- two data sources that give different times for the same seismogram and phase
+    name, naming both;
+- one data source that gives two times for one phase name, such as a header
+    labelled P and an unlabelled `a`.
+
+Times are compared at the microsecond precision the project stores.
+
+A phase name not in the IASPEI standard phase list is accepted with a warning.
+
+## Refused data sources
+
+Beyond invalid files and the pick rules above, a data source is refused if:
+
+- its channel code is not three letters or digits, so it has no component;
+- the project already holds a seismogram of the same event, network, station
+    name and component from another data source;
+- it is already in the project, linked to another event or station (the
+    seismogram is deleted and added again instead);
+- it has a pick after the end of its seismogram;
+- its station is placed further from the stored station than
+    `station_coordinate_tolerance` (default {{ station_coordinate_tolerance }}),
+    horizontally or in elevation. Both data sources are named;
+- its event differs in coordinates from the stored event, beyond
+    single-precision floating point. Both data sources are named.
+
+A station placed within `station_coordinate_tolerance` keeps the coordinates of
+the first data source that supplied it, and the log records the difference. ICCS
+and MCCC do not use station coordinates.
 
 ## How events are matched and de-duplicated
 
-Event matching applies to SAC and `--type json_event` imports alike.
+Event matching applies to SAC and `--type json-event` imports alike.
 
-AIMBAT links a newly imported event to an existing one only if its origin time is
-**exactly** equal to that event's stored time, to the microsecond (the precision
-AIMBAT stores timestamps at). Otherwise it does not reuse that event.
+AIMBAT links a newly imported event to an existing one only if its origin time
+is **exactly** equal to that event's stored time, to the microsecond (the
+precision AIMBAT stores timestamps at), or close to it as described here.
 
 A new origin time that nearly, but not exactly, matches an existing event's time
 is not silently turned into a second event. How close counts as "near" is
@@ -128,41 +237,41 @@ controlled by `event_duplicate_tolerance` and `event_duplicate_raise_tolerance`
 (see [Aimbat Defaults](defaults.md)):
 
 - Within `event_duplicate_tolerance` (default {{ event_duplicate_tolerance }}),
-  the existing event is reused, exactly as an exact time match is, with a
-  warning naming both origin times and the gap (a `--dry-run` reports the same
-  in its preview). A gap this small is usually timestamp precision loss
-  upstream, such as the classic v6 SAC header's 32-bit float `o` field not
-  round-tripping identically across files, rather than a genuinely distinct
-  event.
+    the existing event is reused, exactly as an exact time match is, and the log
+    records both origin times and the gap. A gap this small is usually timestamp
+    precision loss upstream, such as the classic v6 SAC header's 32-bit float
+    `o` field not round-tripping identically across files, rather than a
+    genuinely distinct event.
 - Beyond that but within `event_duplicate_raise_tolerance` (default
-  {{ event_duplicate_raise_tolerance }}), import always raises, even during
-  `--dry-run`. A gap this size usually signals a real timing problem in the
-  source data, worth investigating before import.
+    {{ event_duplicate_raise_tolerance }}), import is refused, even during
+    `--dry-run`. A gap this size usually signals a real timing problem in the
+    source data, worth investigating before import.
 - Beyond `event_duplicate_raise_tolerance`, the new origin time is treated as a
-  genuinely independent event, with no warning.
+    genuinely independent event, with no warning.
 
 The check runs against every event AIMBAT already knows about when a file is
-processed, including events created earlier in the same `data add` call.
-Reuse is always first-wins: the new import links to the existing event's stored
-time and location exactly as they are. It never merges, averages, or recomputes
-from the new data. In the ambiguous-gap band, re-run with `--use-event <ID>` to
-link explicitly to the existing event and get past the error.
+processed, including events created earlier in the same `data add` call. Reuse
+is always first-wins. The new import links to the existing event's stored time
+and location exactly as they are. It never merges, averages, or recomputes from
+the new data. In the ambiguous-gap band, `--use-event <ID>` links explicitly to
+the existing event and gets past the refusal.
 
-!!! warning "Use SAC header version 7, or provide the event explicitly"
+!!! warning "SAC header version 7, or the event provided explicitly"
 
-    Write files with `NVHDR=7`; its double-precision footer avoids the classic
-    header's rounding issue. Otherwise, supply the event once from a JSON file
-    and link every SAC file to it with `--use-event <ID>`, bypassing SAC-derived
-    time matching entirely. See [Supplying a missing event](#supplying-a-missing-event).
+    Files written with `NVHDR=7` carry a double-precision footer that avoids the
+    classic header's rounding issue. Otherwise, the event is supplied once from a
+    JSON file and every SAC file linked to it with `--use-event <ID>`, bypassing
+    SAC-derived time matching entirely. See
+    [Supplying a missing event](#supplying-a-missing-event).
 
 !!! note "Turning near-duplicate detection off"
 
     `event_duplicate_strict` (see [Aimbat Defaults](defaults.md)) skips both
-    tolerance checks, leaving only the exact-time match: any gap of a microsecond
-    or more then creates a fully independent event with no warning. Use it only
-    when the source data are trusted to be free of timing problems at that
-    precision, for example a catalogue known to contain legitimately close but
-    genuinely distinct events such as an aftershock swarm.
+    tolerance checks, leaving only the exact-time match: any gap of a microsecond or
+    more then creates a fully independent event with no warning. It suits only
+    source data trusted to be free of timing problems at that precision, such as a
+    catalogue known to contain legitimately close but genuinely distinct events in
+    an aftershock swarm.
 
 ## Previewing before import
 
@@ -172,7 +281,7 @@ link explicitly to the existing event and get past the error.
 === "CLI"
 
     ```bash
-    aimbat data add --dry-run *.sac
+    aimbat data add --dry-run *.BHZ
     ```
 
 === "Shell"
@@ -184,106 +293,61 @@ link explicitly to the existing event and get past the error.
 === "API"
 
     ```python
-    (
-        added_datasources,
-        existing_station_ids,
-        existing_event_ids,
-        existing_seismogram_ids,
-        duplicate_warnings,
-    ) = add_data_to_project(session, paths, DataType.SAC, dry_run=True)
+    from aimbat import actions
+    from aimbat.io import DataType
+
+    result = actions.add_data(paths, DataType.SAC, dry_run=True)
+    result.sources       # data sources, with flags for new records
+    result.pick_changes  # initial picks that would be new or change time
     ```
 
-The TUI has no equivalent; its file picker imports as soon as a file is chosen.
+The TUI has no equivalent, since its file picker imports as soon as a file is
+chosen.
 
-The CLI and shell print which stations, events, and seismograms would be newly
-created versus already known (a near-duplicate within `event_duplicate_tolerance`
-shows as a reused event); the API returns the same information. Either way, a
-dry run surfaces any ambiguous-gap conflict a real run would raise.
-That makes it worth running as routine practice before a new batch: catching an
-ambiguous-gap conflict here means resolving it up front with `--use-event <ID>`
-rather than hitting it partway through a real import, which aborts the whole
-batch and rolls back everything already added in that call.
-
-A gap in the ambiguous band raises during `--dry-run` just as it does on a real
-import.
-
-## Automatic snapshots
-
-An import snapshots every event that receives at least one newly imported
-seismogram, at the end of the call. This happens regardless of `--type`, and
-gives a baseline to roll back to before any processing begins. Re-importing
-files already in the project creates no new snapshot, since nothing changed.
-
-=== "CLI"
-
-    ```bash
-    aimbat data add --no-snapshot *.sac  # skip it for this invocation
-    ```
-
-=== "Shell"
-
-    ```bash
-    data add --no-snapshot file1.sac file2.sac
-    ```
-
-=== "TUI"
-
-    Always snapshots; there's no toggle to skip it.
-
-=== "API"
-
-    [`add_data_to_project`][aimbat.core.add_data_to_project] never snapshots on
-    its own, unlike the CLI, shell, TUI and
-    [`actions.add_data`][aimbat.actions.add_data]. Call
-    [`create_snapshot`][aimbat.core.create_snapshot] explicitly for one:
-
-    ```python
-    from aimbat.core import create_snapshot
-
-    create_snapshot(session, event, comment="import")
-    session.commit()
-    ```
-
-See [Snapshots](snapshots.md) for working with snapshots generally.
+The CLI and shell print the stations, events and seismograms that would be
+created, and the initial picks that would be new or change time, each with the
+channel of its seismogram. A dry run raises the same refusals as a real run. A
+refusal caught by a dry run before a new batch is resolved up front rather than
+met by a real import, which stores nothing from the whole command.
 
 ## Missing event or station metadata
 
-SAC files from some sources omit event or station headers. Add the metadata from
-a JSON file first, then link the SAC files to the resulting record.
+Some data sources omit event or station metadata, and a miniSEED file carries
+neither. The metadata are added from a JSON file first, and the data sources
+linked to the resulting record.
 
-The TUI has no equivalent for either: its file picker can't link an import to a
-pre-existing event or station. Use the CLI, shell, or API instead.
+The TUI has no equivalent for either, since its file picker cannot link an
+import to a pre-existing event or station.
 
 ### Supplying a missing event
 
 === "CLI"
 
     ```bash
-    aimbat data add --type json_event event.json
-    aimbat data add --use-event <EVENT_ID> --type sac *.sac
+    aimbat data add --type json-event event.json
+    aimbat data add --use-event <EVENT_ID> *.sac
     ```
 
 === "Shell"
 
     ```bash
-    data add --type json_event event.json
-    data add --use-event <EVENT_ID> --type sac file1.sac file2.sac
+    data add --type json-event event.json
+    data add --use-event <EVENT_ID> file1.sac file2.sac
     ```
 
 === "API"
 
     ```python
     from sqlmodel import Session, select
-    from aimbat.core import add_data_to_project
+    from aimbat import actions
     from aimbat.db import engine
     from aimbat.io import DataType
     from aimbat.models import AimbatEvent
 
+    actions.add_data([event_json], DataType.JSON_EVENT)
     with Session(engine) as session:
-        add_data_to_project(session, [event_json], DataType.JSON_EVENT)
-        event = session.exec(select(AimbatEvent)).one()
-        add_data_to_project(session, sac_files, DataType.SAC, event_id=event.id)
-        session.commit()
+        event_id = session.exec(select(AimbatEvent.id)).one()
+    actions.add_data(sac_files, DataType.SAC, event_id=event_id)
     ```
 
 `--use-event` accepts a full UUID or any unique prefix from `aimbat event list`.
@@ -293,41 +357,38 @@ pre-existing event or station. Use the CLI, shell, or API instead.
 === "CLI"
 
     ```bash
-    aimbat data add --type json_station station.json
-    aimbat data add --use-station <STATION_ID> --type sac waveform.sac
+    aimbat data add --type json-station station.json
+    aimbat data add --use-station <STATION_ID> waveform.sac
     ```
 
 === "Shell"
 
     ```bash
-    data add --type json_station station.json
-    data add --use-station <STATION_ID> --type sac waveform.sac
+    data add --type json-station station.json
+    data add --use-station <STATION_ID> waveform.sac
     ```
 
 === "API"
 
     ```python
     from sqlmodel import Session, select
-    from aimbat.core import add_data_to_project
+    from aimbat import actions
     from aimbat.db import engine
     from aimbat.io import DataType
     from aimbat.models import AimbatStation
 
+    actions.add_data([station_json], DataType.JSON_STATION)
     with Session(engine) as session:
-        add_data_to_project(session, [station_json], DataType.JSON_STATION)
-        station = session.exec(select(AimbatStation)).one()
-        add_data_to_project(
-            session, [waveform_sac], DataType.SAC, station_id=station.id
-        )
-        session.commit()
+        station_id = session.exec(select(AimbatStation.id)).one()
+    actions.add_data([waveform_sac], DataType.SAC, station_id=station_id)
     ```
 
 ### JSON format
 
-JSON event and station files must match the structure of
+JSON event and station files match the structure of
 [`AimbatEvent`][aimbat.models.AimbatEvent] and
-[`AimbatStation`][aimbat.models.AimbatStation]. Use `aimbat event dump` or
-`aimbat station dump` to export existing records as templates.
+[`AimbatStation`][aimbat.models.AimbatStation]. `aimbat event dump` and
+`aimbat station dump` export existing records as templates.
 
 **Event:**
 
@@ -336,9 +397,11 @@ JSON event and station files must match the structure of
     "time": "2024-03-15T14:22:11Z",
     "latitude": 37.5,
     "longitude": 143.0,
-    "depth": 35.0
+    "depth": 35000.0
 }
 ```
+
+The depth is in metres.
 
 **Station:**
 
@@ -357,104 +420,74 @@ JSON event and station files must match the structure of
 Records are identified by random UUIDs, so JSON exported from one AIMBAT project
 imports into another with no risk of ID collisions.
 
-## Ingesting seismograms directly
-
-`add_data_to_project` reads from a file AIMBAT already understands (`SAC`,
-`JSON_STATION`, `JSON_EVENT`). `add_seismograms_to_project` is the
-counterpart for a caller that already has pysmo objects in memory, fetched
-from a web service, built in a notebook, or produced by a library such as
-[`pysmo.tools.project.PysmoProject`][], with no file round-trip required.
-It takes a list of `(seismogram, station, event)` triples, built from
-anything shaped like pysmo's
-[`IccsSeismogram`][pysmo.tools.iccs.IccsSeismogram],
-[`Station`][pysmo.Station], and [`Event`][pysmo.Event] protocols:
-
-```python
---8<-- "docs/snippets/api_ingest_seismograms.py"
-```
-
-!!! tip "Where the data end up"
-
-    Each seismogram's waveform is written as a miniSEED file under `data_dir`
-    (created automatically if it doesn't exist), so it can be read back later
-    like any other data source. Station and event metadata come directly from
-    the objects given, not from that file.
-
-    If the seismogram was fetched remotely, as above, this write is its only
-    copy on disk. If it instead came from a local file already on disk,
-    `data_dir` becomes a second, redundant copy.
-
-`PysmoProject` is just one possible producer; any object with the right shape
-works identically, including one built by hand.
-
-Every triple must carry a real `Event`: as with `add_data_to_project`, a
-seismogram cannot exist in AIMBAT without one. Reuse the same `Event` object
-across several triples, as above, to link them to a single `AimbatEvent`. The
-same near-duplicate detection described in
-[How events are matched and de-duplicated](#how-events-are-matched-and-de-duplicated)
-applies.
-
 ## Checking the import
 
 === "CLI"
 
     ```bash
-    aimbat data list              # data sources for the default event
     aimbat data list all          # all data sources in the project
     aimbat event list             # events extracted from imported files
-    aimbat station list           # stations extracted from imported files
-    aimbat seismogram list        # seismograms for the default event
+    aimbat station list all       # stations extracted from imported files
+    aimbat seismogram list <ID>   # the seismograms of one event
+    aimbat pick list <ID>         # the initial picks of one event
     ```
 
 === "Shell"
 
     ```bash
-    data list
     data list all
     event list
-    station list
+    station list all
     seismogram list
+    pick list
     ```
 
 === "TUI"
 
-    The **Project** tab lists events and stations; the **Live data** tab lists
-    seismograms for the selected event.
+    The **Project** tab lists events and stations, and the **Live data** tab lists
+    the members of the current phase.
 
 === "API"
 
     ```python
     from sqlmodel import Session, select
     from aimbat.db import engine
-    from aimbat.models import AimbatDataSource, AimbatEvent, AimbatSeismogram, AimbatStation
+    from aimbat.models import (
+        AimbatDataSource,
+        AimbatEvent,
+        AimbatPick,
+        AimbatSeismogram,
+        AimbatStation,
+    )
 
     with Session(engine) as session:
         data_sources = session.exec(select(AimbatDataSource)).all()
         events = session.exec(select(AimbatEvent)).all()
         stations = session.exec(select(AimbatStation)).all()
         seismograms = session.exec(select(AimbatSeismogram)).all()
+        picks = session.exec(select(AimbatPick)).all()
     ```
 
-For the typical case of one waveform per station, the station and seismogram
-counts for an event should match. A mismatch usually means the source data are
-inconsistent: duplicate station entries with slightly different coordinates,
-missing headers, or files that failed to parse. Worth investigating before
-processing, since gaps or duplicates affect alignment quality.
+A station record holds one channel, so the seismograms of an event outnumber its
+stations only when several channels of one station were added. A seismogram list
+names the initial picks of each seismogram.
 
 ## Removing data
 
-The unit of deletion is the **seismogram**: the record that ties a data source to
-a station and an event. Removing a seismogram severs that link and drops the data
-source entry. Events and stations are shared metadata containers, left in place
-even when no seismogram references them any more, since they may still be needed
-or were added deliberately via JSON.
+The unit of deletion is the **seismogram**, which ties a data source to a
+station and an event. Deleting a seismogram deletes its data source entry, its
+initial picks, and its processing state and quality in every phase. Events and
+stations are shared records, left in place even when no seismogram references
+them any more, since they may still be needed or were added deliberately via
+JSON. Snapshots keep their frozen copies of a deleted seismogram's processing
+state.
 
 === "CLI"
 
     ```bash
     aimbat seismogram delete <SEISMOGRAM_ID>   # one seismogram
-    aimbat event delete <EVENT_ID>             # an event and all its seismograms
-    aimbat station delete <STATION_ID>         # a station and all its seismograms, across events
+    aimbat event delete <EVENT_ID>             # an event, its phases and seismograms
+    aimbat station delete <STATION_ID>         # a station and its seismograms, across events
     ```
 
 === "Shell"
@@ -467,38 +500,36 @@ or were added deliberately via JSON.
 
 === "TUI"
 
-    Press `Enter` on a row in the **Live data** tab for the action menu, then
-    **Delete seismogram** (`d`); events and stations delete the same way from
-    the **Project** tab.
+    **Delete seismogram** (`d`) is in the action menu that `Enter` opens on a row of
+    the **Live data** tab. Events and stations are deleted the same way from the
+    **Project** tab.
 
 === "API"
 
     ```python
-    from sqlmodel import Session
-    from aimbat.core import delete_event, delete_seismogram, delete_station
-    from aimbat.db import engine
+    from aimbat import actions
 
-    with Session(engine) as session:
-        delete_seismogram(session, seismogram_id)
-        delete_event(session, event_id)
-        delete_station(session, station_id)
-        session.commit()
+    actions.delete_seismograms([seismogram_id])
+    actions.delete_events([event_id])
+    actions.delete_stations([station_id])
     ```
 
 !!! note "The file on disk is never touched"
 
-    Deleting a seismogram removes the database record and its link to the
-    waveform source only. The underlying file is never modified.
+    Deleting a seismogram removes the database record and its link to the waveform
+    source only. The underlying file is never modified, and the next `data add` of
+    it adds the seismogram again.
 
 ### Pruning vanished data sources
 
 `aimbat data prune` reconciles a project after a data source disappears, such as
 a deleted SAC file or a moved directory. It probes every data source in scope.
-Any seismogram whose source can no longer be read is deleted. This is the batch,
-source-driven counterpart to the single-item `delete` commands.
+Each seismogram whose source can no longer be read is deleted as by
+`seismogram delete`. This is the batch, source-driven counterpart to the
+single-item `delete` commands.
 
 ```bash
-aimbat data prune all --dry-run          # preview; delete nothing
+aimbat data prune all --dry-run          # preview, deletes nothing
 aimbat data prune all                    # prune every event, with a prompt
 aimbat data prune <EVENT_ID>             # prune one event only
 ```
@@ -509,8 +540,8 @@ the leftover record.
 
 `prune` only ever touches sources that have vanished. A source that is still
 readable is left alone, and a later `data add` would re-add anything it still
-provides. A seismogram that should stay in the project but sit out the analysis
-can be deselected with `select = False` instead.
+provides. A seismogram that stays in the project but sits out the analysis of a
+phase is deselected with `select = False` instead.
 
 !!! warning "Moved is not deleted"
 
@@ -518,36 +549,30 @@ can be deselected with `select = False` instead.
     shows what would be removed. If the data still exist elsewhere, restoring the
     path is safer than pruning.
 
-    Sometimes a source's absence cannot be confirmed, for example when its
-    parent directory is gone or a mount is unreachable. `prune` then stops
-    rather than guessing. `--force` overrides this and treats the source as
-    gone.
+    Sometimes a source's absence cannot be confirmed, for example when its parent
+    directory is gone or a mount is unreachable. `prune` then stops rather than
+    guessing. `--force` overrides this and treats the source as gone.
 
-!!! tip "What prune repairs"
+!!! tip "What prune leaves behind"
 
-    Removing a seismogram that was in the stack or in the MCCC run leaves that
-    event's ICCS or MCCC quality out of date, so `align` and `mccc` may need
-    re-running afterwards. Each affected event is snapshotted first, unless
-    `--no-snapshot` is given.
+    Removing a member that was in the stack or in the MCCC run leaves the phase's
+    ICCS or MCCC quality out of date, so `align` may need re-running afterwards.
+    `prune` takes no snapshot.
 
     Frozen snapshot history is preserved. A snapshot-derived operation such as
-    `build_iccs_from_snapshot` or a snapshot plot silently omits a pruned
-    seismogram.
+    `build_iccs_from_snapshot` or a snapshot plot omits a pruned seismogram.
 
     By default only seismograms are deleted. `--prune-empty-stations` and
     `--prune-empty-events` also remove stations or events left with nothing.
-    `--prune-empty-events` permanently destroys those events' snapshots. The dry
-    run and the prompt both report the count.
+    `--prune-empty-events` permanently destroys those events' phases and snapshots.
+    The dry run and the prompt both report the count.
 
-From the API, [`prune_project`][aimbat.core.prune_project] returns a
-`PruneReport` that describes what was removed, or what a dry run would remove:
+From the API, [`prune_data`][aimbat.actions.prune_data] returns a `PruneResult`
+that describes what was removed, or what a dry run would remove:
 
 ```python
-from sqlmodel import Session
-from aimbat.core import prune_project
-from aimbat.db import engine
+from aimbat import actions
 
-with Session(engine) as session:
-    report = prune_project(session, "all", dry_run=True)
-    print(report.orphan_seismograms)
+result = actions.prune_data("all", dry_run=True)
+print(result.orphans)
 ```

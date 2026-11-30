@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import pytest
+from loguru import logger
 from pandas import Timedelta
 from sqlalchemy import Connection, Engine, event, text
 from sqlmodel import Session, create_engine
@@ -92,6 +93,17 @@ def patch_debug_setting(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     configure_logging()
 
     yield
+
+
+@pytest.fixture
+def logged_warnings(patch_debug_setting: None) -> Generator[list[str]]:
+    """The messages logged at WARNING level or above during the test."""
+    messages: list[str] = []
+    sink = logger.add(
+        lambda message: messages.append(message.record["message"]), level="WARNING"
+    )
+    yield messages
+    logger.remove(sink)
 
 
 @pytest.fixture(autouse=True)
@@ -176,9 +188,8 @@ def sac_file_good(
 ) -> Path:
     """Provides a path to a temporary copy of a known good SAC file.
 
-    testkit's reference event file has no pick headers set, but aimbat tests
-    rely on t0/t1 being populated (e.g. to test pick-header selection), so
-    they are written onto the copy rather than onto the shared testkit asset.
+    testkit's reference event file has no picks, so a P pick in `t0` is
+    written onto the copy rather than onto the shared testkit asset.
 
     Args:
         reference_event_assets: testkit fixture with paths to the reference event's files.
@@ -194,7 +205,7 @@ def sac_file_good(
 
     sac = SAC.from_file(testfile)
     sac.timestamps.t0 = sac.seismogram.begin_time + Timedelta(seconds=30)
-    sac.timestamps.t1 = sac.seismogram.begin_time + Timedelta(seconds=30.2)
+    sac.native.kt0 = "P"
     sac.write(testfile)
 
     return testfile
@@ -481,6 +492,28 @@ def loaded_session(loaded_engine: Engine) -> Generator[Session]:
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def phased_engine(loaded_engine: Engine) -> Engine:
+    """The loaded project with the phase P on Z added to every event.
+
+    Args:
+        loaded_engine: The monkeypatched SQLAlchemy Engine with data loaded.
+
+    Returns:
+        The same engine.
+    """
+    from sqlmodel import select
+
+    from aimbat import actions
+    from aimbat.models import AimbatEvent
+
+    with Session(loaded_engine) as session:
+        event_ids = session.exec(select(AimbatEvent.id)).all()
+    for event_id in event_ids:
+        actions.add_phase(event_id, "P", "Z", engine=loaded_engine)
+    return loaded_engine
 
 
 @pytest.fixture()

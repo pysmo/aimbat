@@ -17,13 +17,9 @@ from .common import (
     event_parameter_with_all,
     event_table_title,
     handle_issues,
-    id_label,
     id_parameter,
     make_note_app,
     print_json_dump,
-    print_quality_table,
-    station_parameter_is_all,
-    station_parameter_with_all,
 )
 
 app = App(name="station", help=__doc__, help_format="markdown")
@@ -32,11 +28,7 @@ _note = make_note_app(
     AimbatStation,
     id_parameter(AimbatStation, help="UUID (or unique prefix) of station."),
 )
-_quality = App(
-    name="quality", help="View station quality metrics.", help_format="markdown"
-)
 app.command(_note)
-app.command(_quality)
 
 
 @app.command(name="delete")
@@ -55,8 +47,8 @@ def cli_station_delete(
     """Delete an existing station.
 
     Cascades to every seismogram recorded at this station across all events,
-    including their data sources, parameters, quality records, and snapshot
-    history.
+    including their data sources, initial picks, and processing state and
+    quality in every phase. Snapshots keep their frozen copies.
     """
     from aimbat.actions import delete_stations
 
@@ -148,57 +140,6 @@ def cli_station_list(
             title = event_table_title(session, event, subject="stations", raw=raw)
 
         json_to_table(data, model=AimbatStationRead, title=title, raw=raw)
-
-
-@_quality.command(name="dump")
-@handle_issues
-def cli_station_quality_dump(
-    *, dump_parameters: JsonDumpParameters = JsonDumpParameters()
-) -> None:
-    """Dump station quality statistics to JSON.
-
-    Output can be piped or redirected for use in external tools or scripts.
-    """
-    from aimbat.core import dump_station_quality_table
-
-    print_json_dump(dump_station_quality_table, by_alias=dump_parameters.by_alias)
-
-
-@_quality.command(name="list")
-@handle_issues
-def cli_station_quality_list(
-    station_id: Annotated[UUID | Literal["all"], station_parameter_with_all()],
-    *,
-    table_parameters: TableParameters = TableParameters(),
-) -> None:
-    """Show aggregated quality statistics for a station or all stations.
-
-    Displays ICCS and MCCC quality metrics (means, SEMs) aggregated across
-    all seismograms of each station.
-    """
-    from sqlmodel import Session
-
-    from aimbat.core import dump_station_quality_table
-    from aimbat.db import engine
-
-    raw = table_parameters.raw
-
-    with Session(engine) as session:
-        if station_parameter_is_all(station_id):
-            title, filter_id = "Quality statistics for all stations", None
-        else:
-            label = id_label(session, AimbatStation, station_id, raw=raw)
-            title, filter_id = f"Quality statistics for station: {label}", station_id
-
-        print_quality_table(
-            session,
-            dump_station_quality_table,
-            title=title,
-            filter_id=filter_id,
-            id_field="station_id",
-            id_columns={"station_id": AimbatStation},
-            raw=raw,
-        )
 
 
 if __name__ == "__main__":

@@ -30,13 +30,17 @@ class DataType(StrEnum):
     MSEED = auto()
     """miniSEED waveform file. Waveform data only - no station or event data."""
 
+    JSON_PICKS = auto()
+    """JSON file containing initial picks for seismograms already in a project."""
+
 
 DATATYPE_SUFFIXES: dict[DataType, list[str]] = {
     DataType.SAC: [".sac", ".bhz", ".bhn", ".bhe"],
     DataType.JSON_EVENT: [".json"],
     DataType.JSON_STATION: [".json"],
     DataType.MSEED: [".mseed", ".miniseed", ".ms"],
+    DataType.JSON_PICKS: [".json"],
 }
-"""`.json` maps to both `JSON_EVENT` and `JSON_STATION`, so a suffix alone
+"""`.json` maps to `JSON_EVENT`, `JSON_STATION` and `JSON_PICKS`, so a suffix alone
 never resolves to one `DataType` - callers must pass an explicit `DataType`
 for JSON sources rather than inferring it from this mapping."""

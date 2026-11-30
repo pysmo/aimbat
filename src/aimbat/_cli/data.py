@@ -14,6 +14,9 @@ the project database, provided the data type supports it.
   created.
 - `json_event`: JSON file containing event metadata only. No seismogram is
   created.
+- `json_picks`: JSON file containing initial picks for seismograms already in
+  the project. Each pick names its seismogram by station codes and event
+  origin time. The file is not recorded as a data source.
 
 **Typical workflow:**
 
@@ -23,32 +26,35 @@ aimbat data add *.sac
 aimbat event list          # list events created from SAC headers
 ```
 
-Re-adding a data source that is already in the project is safe: existing
-records are reused rather than duplicated.
+Re-adding a data source that is already in the project reuses its records
+and writes its initial picks again.
 
-Near-duplicate events (two files whose origin times differ by only a
-sliver, most often from precision loss upstream such as SAC's `o`-header
-32-bit float, rather than genuinely distinct events) are merged onto the
-pre-existing event rather than turned into a second one. Merging is always
-first-wins: the new data links to the pre-existing event's stored time and
-location exactly as they already are, never merging, averaging, or
-recomputing from the new file. Detection is controlled by
-`event_duplicate_tolerance` (below this, a gap is assumed to be ordinary
-precision noise and the existing event is reused with a warning),
-`event_duplicate_raise_tolerance` (above `event_duplicate_tolerance` but
-below this, a gap is treated as a likely data problem and always raises,
-even during `--dry-run`; resolve it with `--use-event <uuid>` to link to
-the pre-existing event explicitly), and `event_duplicate_strict` (skips
-both checks entirely; with it set, events are only ever merged on an exact
-origin-time match, which is itself only accurate to the microsecond AIMBAT
-stores timestamps at, so any gap of a microsecond or more silently creates
-a second event).
+**Initial picks** are read from the SAC `a` and `t0` to `t9` headers. A pick
+is named by the label in its `k` header, and an unlabelled `a` is P. A data
+source with an unnamed pick is refused unless `--phases` lists the phases to
+store. A `json_picks` file names the phase of each pick.
 
-`data add` automatically creates a snapshot for each event that received new
-seismogram data, so there is no need to run `snapshot create` right after
-ingestion (pass `--no-snapshot` to opt out for a given invocation). Use
-`snapshot create` later for deliberate checkpoints, e.g. before trying an
-experimental parameter change.
+**Refused**, with nothing from the command stored:
+
+- a station placed further from the stored one than
+  `station_coordinate_tolerance`, or an event whose coordinates differ from
+  the stored one;
+- a data source already in the project, with another station or event;
+- a second seismogram for one event, station and component;
+- two times for one seismogram and phase, from one data source or from two;
+- a pick that matches no seismogram in the project, or several;
+- a pick after the end of its seismogram.
+
+**Near-duplicate events**: two origin times that differ by less than
+`event_duplicate_tolerance` (precision loss upstream, such as the 32-bit
+float of SAC's `o` header) are one event, and the stored event is used. A
+gap between `event_duplicate_tolerance` and `event_duplicate_raise_tolerance`
+is refused as a likely timing problem in the data. `event_duplicate_strict`
+turns both checks off, and only an exact origin time is then the same event.
+
+Importing data creates no phases. A phase is added with `aimbat phase add`,
+which takes a snapshot of its starting state. A new seismogram gets
+seismogram parameters in each phase it is a member of.
 """
 
 from __future__ import annotations
@@ -98,7 +104,41 @@ def _format_added_skipped(
 
 
 def _print_dry_run_results(result: AddDataResult) -> None:
-    """Print a summary table showing which entities were added vs skipped."""
+    """Print what a dry run would add: records, totals and initial picks."""
+    from pydantic import BaseModel, Field
+
+    from aimbat.types import PydanticTimestamp
+
+    from .common import json_to_table
+
+    if result.sources:
+        _print_dry_run_sources(result)
+
+    class _DryRunPick(BaseModel):
+        source: str = Field(title="Source")
+        channel: str = Field(title="Channel")
+        phase: str = Field(title="Phase")
+        time: PydanticTimestamp = Field(title="Time")
+        previous: PydanticTimestamp | None = Field(title="Stored time")
+
+    json_to_table(
+        [
+            {
+                "source": change.sourcename,
+                "channel": change.channel,
+                "phase": change.phase_name,
+                "time": change.time,
+                "previous": change.previous,
+            }
+            for change in result.pick_changes
+        ],
+        model=_DryRunPick,
+        title="Dry Run: Initial picks that are new or change time",
+    )
+
+
+def _print_dry_run_sources(result: AddDataResult) -> None:
+    """Print the records the data sources would add, and the totals."""
     from pydantic import BaseModel, Field
     from rich.console import Console
 
@@ -154,9 +194,6 @@ def _print_dry_run_results(result: AddDataResult) -> None:
         + "."
     )
 
-    for message in result.duplicate_warnings:
-        print_warning(message)
-
 
 @app.command(name="add")
 @handle_issues
@@ -184,11 +221,28 @@ def cli_data_add(
     ] = DataType.SAC,
     station_id: Annotated[uuid.UUID | None, use_station_parameter()] = None,
     event_id: Annotated[uuid.UUID | None, use_event_parameter()] = None,
+    phases: Annotated[
+        list[str] | None,
+        Parameter(
+            name="phases",
+            help=(
+                "Names of the phases whose picks are stored. Every other pick,"
+                + " unnamed ones included, is ignored. By default every pick is"
+                + " stored, and a data source with an unnamed pick is refused."
+            ),
+            consume_multiple=True,
+            negative_iterable=(),
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         Parameter(
             name="dry-run",
-            help="Preview which records would be added without modifying the database.",
+            help=(
+                "Preview the records that would be added and the initial picks"
+                + " that would be new or change time, without modifying the"
+                + " database."
+            ),
         ),
     ] = False,
     show_progress_bar: Annotated[
@@ -197,37 +251,23 @@ def cli_data_add(
             name="progress", help="Display a progress bar while ingesting sources."
         ),
     ] = True,
-    auto_snapshot: Annotated[
-        bool,
-        Parameter(
-            name="snapshot",
-            help=(
-                "Automatically create a snapshot for each event that received new "
-                + "seismogram data."
-            ),
-        ),
-    ] = True,
     _: DebugParameter = DebugParameter(),
 ) -> None:
-    """Add or update data sources in the AIMBAT project.
+    """Add data sources and their initial picks to the AIMBAT project.
 
     Each data source is processed according to `--type`. For `sac` (the
-    default), AIMBAT extracts station, event, and seismogram metadata directly
-    from the file. For types that cannot extract a station or event (e.g. a
-    format that only carries waveform data), supply `--use-station` and/or
-    `--use-event` to link to records that already exist in the project.
+    default), AIMBAT reads the station, event, seismogram and initial picks
+    from the file. For types that cannot supply a station or event,
+    `--use-station` and `--use-event` link to records already in the
+    project.
 
-    Station and event deduplication is automatic: if a matching record already
-    exists it is reused. Re-running `data add` on the same files is safe.
+    Every data source is read, including those already in the project.
+    Records already in the project are reused, and initial picks are
+    written by seismogram and phase name, so a time changed in a data
+    source replaces the stored one. Nothing is deleted.
 
-    Use `--dry-run` to preview what would be added without touching the
-    database. Use `--no-snapshot` to skip the automatic post-ingestion
-    snapshot for this invocation.
-
-    Note `--dry-run` can still raise rather than produce a clean preview: an
-    "ambiguous gap" near-duplicate event (see the module help above) is
-    flagged as an error unconditionally, since it usually signals a data
-    problem worth stopping for even during a preview.
+    A data source the project cannot represent is refused, and nothing from
+    the command is stored. `--dry-run` raises the same refusals.
     """
     from rich.progress import Progress
 
@@ -244,17 +284,15 @@ def cli_data_add(
             data_type,
             station_id=station_id,
             event_id=event_id,
+            phases=phases,
             dry_run=dry_run,
-            auto_snapshot=auto_snapshot,
             on_progress=on_progress,
         )
 
     if dry_run:
         _print_dry_run_results(result)
-    for failed_id, error in result.snapshot_failures:
-        print_warning(
-            f"Could not create an automatic snapshot for event {failed_id}: {error}"
-        )
+    for warning in result.warnings:
+        print_warning(warning)
 
 
 @app.command(name="dump")
@@ -432,21 +470,15 @@ def cli_data_prune(
             ),
         ),
     ] = False,
-    auto_snapshot: Annotated[
-        bool,
-        Parameter(
-            name="snapshot",
-            help="Snapshot every affected event before pruning.",
-        ),
-    ] = True,
     confirm: ConfirmParameters = ConfirmParameters(),
 ) -> None:
     """Delete seismograms whose data source has vanished.
 
     Reconciles the project with reality after a waveform source is removed (a
     SAC file deleted, a directory moved). Each seismogram whose source can no
-    longer be read is deleted, along with its data source, parameters, and
-    quality records. Frozen snapshot history is preserved.
+    longer be read is deleted, along with its data source, initial picks, and
+    processing state and quality in every phase. Frozen snapshot history is
+    preserved.
 
     `prune` never deletes anything the source still provides. To remove a
     seismogram whose data still exist, remove it from the source directory
@@ -480,7 +512,6 @@ def cli_data_prune(
         dry_run=dry_run,
         prune_empty_stations=prune_empty_stations,
         prune_empty_events=prune_empty_events,
-        auto_snapshot=auto_snapshot,
         force=force,
         confirm=None if dry_run else confirm_prune,
     )

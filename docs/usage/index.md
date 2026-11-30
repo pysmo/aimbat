@@ -22,14 +22,18 @@ A full CLI session:
 
 ```bash
 aimbat project create
-aimbat data add *.sac
-aimbat event list                # note the event ID
+aimbat data add *.BHZ
+aimbat event list                # the event ID
 export DEFAULT_EVENT_ID=6a4a
+aimbat phase add P Z
 aimbat align iccs --autoflip --autoselect
 aimbat snapshot create "post-ICCS"
 aimbat align mccc
 aimbat snapshot create "post-MCCC"
 ```
+
+With one phase, the commands need no `--phase`. See
+[Selecting an Event and Phase](event-selection.md).
 
 Chaining calls like this in a shell script works for a simple, fixed sequence.
 For anything with branching, loops, or error handling, use the
@@ -50,16 +54,18 @@ aimbat> event switch 6a4a
 aimbat [6a4a]> align iccs
 ```
 
-**Tab** also completes fixed values such as parameter names, and the IDs of
-events, stations, seismograms and snapshots from the project. Each ID is
-listed with a short description, such as an event's time or a seismogram's
-station. With an event selected, only that event's seismograms and snapshots
-are offered. ID completion is available only in the shell, not on the
-command line.
+**Tab** also completes fixed values such as parameter names, the IDs of events,
+stations, seismograms, initial picks and snapshots from the project, and the
+phase names and components of `--phase`, `--component` and `phase add`. Each ID
+is listed with a short description, such as an event's time or a seismogram's
+station. With an event selected, only that event's seismograms, initial picks
+and snapshots are offered. Phase names and components follow the event given on
+the line, or else the selected one. Completion from the project is available
+only in the shell, not on the command line.
 
-After each command the shell reports whether the current event's ICCS instance
-is still valid, and rejects a parameter change that would invalidate it before
-it reaches the database. Exit with `exit`, `quit`, `q`, or **Ctrl+D**.
+After each command the shell reports whether the ICCS instance of the current
+phase is still valid, and rejects a parameter change that would invalidate it
+before it reaches the database. Exit with `exit`, `quit`, `q`, or **Ctrl+D**.
 
 ### Terminal UI
 
@@ -71,8 +77,8 @@ Where most processing happens once data have been added. A full-screen,
 keyboard-driven interface over three tabs:
 
 - **Project.** Events and stations; select the event to work on here.
-- **Live data.** The seismogram table for the selected event.
-- **Snapshots.** Saved parameter snapshots for the selected event.
+- **Live data.** The members of the current phase of the selected event.
+- **Snapshots.** Saved snapshots of the current phase.
 
 Each row has its own actions, shown as footer shortcuts when the row has focus,
 or via `Enter`. Press `?` for the full, context-aware key bindings.
@@ -91,68 +97,59 @@ A full API session, mirroring the CLI one above:
 from pathlib import Path
 
 from sqlmodel import Session, select
-from aimbat.core import (
-    add_data_to_project,
-    create_iccs_instance,
-    create_project,
-    create_snapshot,
-    run_iccs,
-    run_mccc,
-)
+from aimbat import actions
+from aimbat.core import create_project
 from aimbat.db import engine
 from aimbat.io import DataType
 from aimbat.models import AimbatEvent
 
 create_project(engine)
+actions.add_data(sorted(Path().glob("*.BHZ")), DataType.SAC)
 
 with Session(engine) as session:
-    add_data_to_project(session, sorted(Path().glob("*.sac")), DataType.SAC)
-    event = session.exec(select(AimbatEvent)).first()
-    create_snapshot(session, event, comment="import")  # add_data_to_project doesn't auto-snapshot like data add
+    event_id = session.exec(select(AimbatEvent.id)).first()
 
-    bound = create_iccs_instance(session, event)  # an ICCS instance bound to this event
-    run_iccs(session, event, bound.iccs, autoflip=True, autoselect=True)
-    create_snapshot(session, event, comment="post-ICCS")
-
-    run_mccc(session, event, bound.iccs, all_seismograms=False)
-    create_snapshot(session, event, comment="post-MCCC")
-
-    session.commit()
+phase_id = actions.add_phase(event_id, "P", "Z")
+actions.run_iccs(phase_id, autoflip=True, autoselect=True)
+actions.create_snapshot(phase_id, comment="post-ICCS")
+actions.run_mccc(phase_id)
+actions.create_snapshot(phase_id, comment="post-MCCC")
 ```
 
-!!! tip "Working with a session"
+!!! tip "Actions and sessions"
 
-    Every database operation needs a `Session`: a SQLAlchemy object that tracks
-    changes against the project database until they're committed, opened as a
-    context manager so it always closes cleanly. Core functions like the ones
-    above never commit: nothing is saved until `session.commit()`. For one
-    complete action per call, committed on return, use
-    [`aimbat.actions`][aimbat.actions] instead.
+    Each function in [`aimbat.actions`][aimbat.actions] is one complete user action,
+    saved to the project when it returns, as a CLI command is. Reading from the
+    database needs a `Session`: a SQLAlchemy object that tracks changes against the
+    project database until they are committed, opened as a context manager so it
+    always closes cleanly. The building blocks in [`aimbat.core`][aimbat.core] take
+    a session and never commit: nothing they change is saved until
+    `session.commit()`.
 
 See each chapter's API tab or "Python API" section for the calls behind that
 chapter's workflow, and [Recipes](recipes.md) for API fundamentals and
 cross-cutting scripts.
 
-## Choosing an event
+## Choosing an event and phase
 
-A project can hold many events, but processing acts on one at a time, so it
-needs to be selected before running ICCS, MCCC, or taking a snapshot. The CLI
-and shell track this selection separately from the TUI; the Python API has no
-such state; every call takes the event explicitly. See
-[Selecting an Event](event-selection.md).
+A project can hold many events, each with several phases, but processing acts on
+one phase at a time, so it needs to be selected before running ICCS, MCCC, or
+taking a snapshot. The CLI and shell track this selection separately from the
+TUI. The Python API has no such state, and every call takes the phase
+explicitly. See [Selecting an Event and Phase](event-selection.md).
 
 ## Live data and saving
 
-The picks and parameters for the selected event are the **live data**: the
-working set every interface reads and writes. Changes are written to the
-database immediately. There is no save step and no undo. See
+The parameters of the selected phase and the processing state of its members are
+the **live data**, which every interface reads and writes. Changes are written
+to the database immediately. There is no save step and no undo. See
 [Snapshots](snapshots.md) to capture a state to roll back to, and
 [The ICCS Stack](iccs-stack.md#live-data) for what the live data includes.
 
 ## Record IDs
 
-Events, stations, seismograms and snapshots are identified by ID. Tables show
-a shortened form, and commands accept either the full ID or any prefix that is
+Events, stations, seismograms and snapshots are identified by ID. Tables show a
+shortened form, and commands accept either the full ID or any prefix that is
 unique among records of the required type. `aimbat utils lookup` lists the
 records an ID belongs to:
 
@@ -219,11 +216,9 @@ note, for recording observations or decisions.
     configuration, such as a time window extending past a seismogram's data, is
     rejected, and the live data are left unchanged.
 - **Schema currency.** A project whose schema predates the installed AIMBAT
-    version is refused until it is upgraded, for the CLI, shell, and TUI. A
-    project from before the current project format cannot be upgraded at all. Code
-    that imports `aimbat.db.engine` directly gets a warning instead of a hard
-    failure, unless `AIMBAT_STRICT_SCHEMA_CHECK=true`. See
-    [Project](project.md).
+    version is refused until it is upgraded, for the CLI, shell, TUI and code
+    that imports `aimbat.db.engine` directly. A project from before the current
+    project format cannot be upgraded at all. See [Project](project.md).
 - **External changes.** The TUI polls the database every five seconds and picks
     up changes made from the CLI or shell.
 

@@ -1,214 +1,70 @@
-"""Integration tests for count properties and cascade deletes in AIMBAT models."""
+"""The count properties of events, phases and snapshots."""
 
 import pytest
 from sqlmodel import Session, select
 
+from aimbat.core import add_phase
 from aimbat.core._snapshot import create_snapshot
-from aimbat.models import (
-    AimbatDataSource,
-    AimbatEvent,
-    AimbatEventParametersSnapshot,
-    AimbatSeismogram,
-    AimbatSeismogramParameters,
-    AimbatSeismogramParametersSnapshot,
-    AimbatSnapshot,
-)
+from aimbat.models import AimbatEvent, AimbatPhase, AimbatPick
 
 
 @pytest.fixture
-def session(loaded_session: Session) -> Session:
-    """Provides a session with multi-event data pre-loaded.
-
-    Args:
-        loaded_session: A SQLModel Session with data populated.
-
-    Returns:
-        The database session.
-    """
-    return loaded_session
+def event(loaded_session: Session) -> AimbatEvent:
+    ev = loaded_session.exec(select(AimbatEvent)).first()
+    assert ev is not None
+    return ev
 
 
 @pytest.fixture
-def event(session: Session) -> AimbatEvent:
-    """Provides the first event from the database.
-
-    Args:
-        session: The database session.
-
-    Returns:
-        An AimbatEvent.
-    """
-    return session.exec(select(AimbatEvent)).first()  # type: ignore[return-value]
+def phase(loaded_session: Session, event: AimbatEvent) -> AimbatPhase:
+    return add_phase(loaded_session, event.id, "P", "Z")
 
 
-@pytest.fixture
-def seismogram(session: Session) -> AimbatSeismogram:
-    """Provides the first seismogram from the database.
-
-    Args:
-        session: The database session.
-
-    Returns:
-        An AimbatSeismogram.
-    """
-    return session.exec(select(AimbatSeismogram)).first()  # type: ignore[return-value]
-
-
-# ---------------------------------------------------------------------------
-# Count properties
-# ---------------------------------------------------------------------------
+def _refreshed[T](session: Session, record: T) -> T:
+    session.commit()
+    session.refresh(record)
+    return record
 
 
 class TestEventCounts:
-    """Tests for the count properties on AimbatEvent."""
-
-    def test_event_seismogram_count(self, event: AimbatEvent) -> None:
-        """Verifies that seismogram_count matches the number of related seismograms.
-
-        Args:
-            event: An AimbatEvent instance.
-        """
+    def test_seismograms_stations_and_phases(
+        self, loaded_session: Session, event: AimbatEvent, phase: AimbatPhase
+    ) -> None:
+        event = _refreshed(loaded_session, event)
         assert event.seismogram_count == len(event.seismograms)
+        assert event.station_count == len({s.station_id for s in event.seismograms})
+        assert event.phase_count == 1
+        assert event.snapshot_count == 1
 
-    def test_event_station_count(self, event: AimbatEvent) -> None:
-        """Verifies that station_count reflects the number of unique stations.
 
-        Args:
-            event: An AimbatEvent instance.
-        """
-        unique_stations = {s.station_id for s in event.seismograms}
-        assert event.station_count == len(unique_stations)
+class TestPhaseCounts:
+    def test_members_with_and_without_a_pick(
+        self, loaded_session: Session, phase: AimbatPhase
+    ) -> None:
+        unpicked = phase.seismogram_parameters[0].seismogram_id
+        loaded_session.delete(
+            loaded_session.exec(
+                select(AimbatPick)
+                .where(AimbatPick.seismogram_id == unpicked)
+                .where(AimbatPick.phase_name == phase.name)
+            ).one()
+        )
+        create_snapshot(loaded_session, phase)
+        phase = _refreshed(loaded_session, phase)
+        assert phase.member_count == len(phase.seismogram_parameters)
+        assert phase.picked_member_count == phase.member_count - 1
+        assert phase.snapshot_count == 2
 
 
 class TestSnapshotCounts:
-    """Tests for the count properties on AimbatSnapshot."""
-
-    def test_snapshot_seismogram_count(
-        self, session: Session, event: AimbatEvent
+    def test_reflect_flip_and_select(
+        self, loaded_session: Session, phase: AimbatPhase
     ) -> None:
-        """Verifies that seismogram_count matches the number of seismogram parameter snapshots.
-
-        Args:
-            session: The database session.
-            event: An AimbatEvent instance.
-        """
-        create_snapshot(session, event)
-        snapshot = session.exec(select(AimbatSnapshot)).one()
-        session.refresh(snapshot)
-        assert snapshot.seismogram_count == len(
-            snapshot.seismogram_parameters_snapshots
-        )
-
-    def test_snapshot_counts_reflect_toggled_flip_and_select(
-        self, session: Session, event: AimbatEvent
-    ) -> None:
-        """Verifies snapshot counts reflect toggled flip and select on seismograms.
-
-        Flips one seismogram and deselects another, then takes a snapshot and
-        checks that flipped_seismogram_count and selected_seismogram_count
-        capture the changes.
-
-        Args:
-            session: The database session.
-            event: An AimbatEvent instance.
-        """
-        seismograms = event.seismograms
-        assert len(seismograms) >= 2
-
-        to_flip = seismograms[0]
-        to_deselect = seismograms[1]
-
-        to_flip.parameters.flip = True
-        to_deselect.parameters.select = False
-        session.add(to_flip.parameters)
-        session.add(to_deselect.parameters)
-        session.commit()
-
-        create_snapshot(session, event)
-        snapshot = session.exec(select(AimbatSnapshot)).one()
-        session.refresh(snapshot)
-
+        to_flip, to_deselect = phase.seismogram_parameters[:2]
+        to_flip.flip = True
+        to_deselect.select = False
+        snapshot = _refreshed(loaded_session, create_snapshot(loaded_session, phase))
         total = len(snapshot.seismogram_parameters_snapshots)
+        assert snapshot.seismogram_count == total == len(phase.seismogram_parameters)
         assert snapshot.flipped_seismogram_count == 1
         assert snapshot.selected_seismogram_count == total - 1
-
-
-# ---------------------------------------------------------------------------
-# Cascade delete
-# ---------------------------------------------------------------------------
-
-
-class TestCascadeDeleteEvent:
-    """Tests that deleting an event cascades to all its dependants."""
-
-    def test_snapshots_deleted(self, session: Session, event: AimbatEvent) -> None:
-        """Verifies that deleting an event removes all its snapshots.
-
-        Args:
-            session: The database session.
-            event: An AimbatEvent to delete.
-        """
-        create_snapshot(session, event)
-        session.refresh(event)
-        assert len(event.snapshots) > 0
-        snapshot_ids = [s.id for s in event.snapshots]
-
-        session.delete(event)
-        session.commit()
-
-        for sid in snapshot_ids:
-            assert session.get(AimbatSnapshot, sid) is None
-
-    def test_snapshot_parameter_snapshots_deleted(
-        self, session: Session, event: AimbatEvent
-    ) -> None:
-        """Verifies that deleting an event removes all descendant parameter snapshots.
-
-        Args:
-            session: The database session.
-            event: An AimbatEvent to delete.
-        """
-        create_snapshot(session, event)
-        session.refresh(event)
-
-        session.delete(event)
-        session.commit()
-
-        assert len(session.exec(select(AimbatEventParametersSnapshot)).all()) == 0
-        assert len(session.exec(select(AimbatSeismogramParametersSnapshot)).all()) == 0
-
-
-class TestCascadeDeleteSeismogram:
-    """Tests that deleting a seismogram cascades to all its dependants."""
-
-    def test_datasource_deleted(
-        self, session: Session, seismogram: AimbatSeismogram
-    ) -> None:
-        """Verifies that deleting a seismogram removes its datasource.
-
-        Args:
-            session: The database session.
-            seismogram: An AimbatSeismogram to delete.
-        """
-        datasource_id = seismogram.datasource.id
-
-        session.delete(seismogram)
-        session.commit()
-
-        assert session.get(AimbatDataSource, datasource_id) is None
-
-    def test_parameters_deleted(
-        self, session: Session, seismogram: AimbatSeismogram
-    ) -> None:
-        """Verifies that deleting a seismogram removes its parameters.
-
-        Args:
-            session: The database session.
-            seismogram: An AimbatSeismogram to delete.
-        """
-        parameters_id = seismogram.parameters.id
-
-        session.delete(seismogram)
-        session.commit()
-
-        assert session.get(AimbatSeismogramParameters, parameters_id) is None

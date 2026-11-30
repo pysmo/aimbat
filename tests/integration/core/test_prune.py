@@ -7,18 +7,20 @@ from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
 from aimbat.core import (
+    add_phase,
     create_iccs_instance,
-    create_snapshot,
     prune_project,
     run_mccc,
 )
 from aimbat.core._iccs import current_instance_digest
+from aimbat.core._snapshot import create_snapshot
 from aimbat.core._validity import Validity
 from aimbat.io import DataType, SourceUnavailableError
 from aimbat.io._base import _source_probes
 from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
+    AimbatPhase,
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramParametersSnapshot,
@@ -31,6 +33,11 @@ def _first_event(session: Session) -> AimbatEvent:
     event = session.exec(select(AimbatEvent)).first()
     assert event is not None
     return event
+
+
+def _phase(session: Session) -> AimbatPhase:
+    """The phase P on Z of the first event."""
+    return add_phase(session, _first_event(session).id, "P", "Z")
 
 
 def _unlink_seismogram_source(session: Session, seismogram: AimbatSeismogram) -> Path:
@@ -57,132 +64,75 @@ class TestPruneProject:
     def test_prune_deletes_seismogram_and_cascades(
         self, loaded_session: Session
     ) -> None:
-        event = _first_event(loaded_session)
-        seismogram = event.seismograms[0]
+        phase = _phase(loaded_session)
+        member = phase.seismogram_parameters[0]
+        seismogram = member.seismogram
         seismogram_id = seismogram.id
         datasource_id = seismogram.datasource.id
-        parameters_id = seismogram.parameters.id
+        parameters_id = member.id
         _unlink_seismogram_source(loaded_session, seismogram)
 
-        report = prune_project(loaded_session, "all", auto_snapshot=False)
+        report = prune_project(loaded_session, "all")
 
         assert report.pruned
         assert loaded_session.get(AimbatSeismogram, seismogram_id) is None
         assert loaded_session.get(AimbatDataSource, datasource_id) is None
         assert loaded_session.get(AimbatSeismogramParameters, parameters_id) is None
+        assert len(phase.seismogram_parameters) > 0
 
-    def test_report_graph_is_usable_after_auto_snapshot(
-        self, loaded_session: Session
-    ) -> None:
-        """The returned report's relationships must not be detached.
-
-        Regression: `create_snapshot`'s commit expired the report instances
-        and the later `expunge_all()` detached them, so
-        `orphan_seismograms[0].station` raised `DetachedInstanceError`.
-        """
+    def test_report_graph_is_usable_after_prune(self, loaded_session: Session) -> None:
+        """The returned report's relationships are not detached."""
         event = _first_event(loaded_session)
         seismogram = event.seismograms[0]
         station_name = seismogram.station.name
         _unlink_seismogram_source(loaded_session, seismogram)
 
-        report = prune_project(loaded_session, "all", auto_snapshot=True)
+        report = prune_project(loaded_session, "all")
 
         assert report.pruned
         assert report.orphan_seismograms[0].station.name == station_name
         assert report.orphan_seismograms[0].event.id == event.id
 
     def test_frozen_snapshot_rows_survive_prune(self, loaded_session: Session) -> None:
-        event = _first_event(loaded_session)
-        seismogram = event.seismograms[0]
+        phase = _phase(loaded_session)
+        seismogram = phase.seismogram_parameters[0].seismogram
         seismogram_id = seismogram.id
-        create_snapshot(loaded_session, event, comment="baseline")
-        snapshot = loaded_session.exec(select(AimbatSnapshot)).one()
+        snapshot = create_snapshot(loaded_session, phase, comment="baseline")
         snapshot_id = snapshot.id
         count_before = snapshot.seismogram_count
 
         _unlink_seismogram_source(loaded_session, seismogram)
-        prune_project(loaded_session, "all", auto_snapshot=False)
+        prune_project(loaded_session, "all")
 
-        frozen = loaded_session.exec(
-            select(AimbatSeismogramParametersSnapshot).where(
-                AimbatSeismogramParametersSnapshot.seismogram_id == seismogram_id
-            )
+        assert loaded_session.exec(
+            select(AimbatSeismogramParametersSnapshot)
+            .where(AimbatSeismogramParametersSnapshot.snapshot_id == snapshot_id)
+            .where(AimbatSeismogramParametersSnapshot.seismogram_id == seismogram_id)
         ).one()
-        assert frozen.seismogram_parameters_id is None
         refreshed = loaded_session.get(AimbatSnapshot, snapshot_id)
         assert refreshed is not None
         assert refreshed.seismogram_count == count_before
 
-    def test_live_quality_is_out_of_date_for_affected_event(
+    def test_live_quality_is_out_of_date_for_affected_phase(
         self, loaded_session: Session
     ) -> None:
-        event = _first_event(loaded_session)
-        event_id = event.id
-        iccs_bound = create_iccs_instance(loaded_session, event)
-        run_mccc(loaded_session, event, iccs_bound.iccs, all_seismograms=False)
-        loaded_session.refresh(event)
-        assert event.quality is not None and event.quality.mccc_rmse is not None
-        instance_before = current_instance_digest(loaded_session, event_id)
+        phase = _phase(loaded_session)
+        phase_id = phase.id
+        bound = create_iccs_instance(loaded_session, phase)
+        run_mccc(loaded_session, phase, bound.iccs, all_seismograms=False)
+        assert Validity.read(loaded_session, phase_id).mccc(phase_id)
+        instance_before = current_instance_digest(loaded_session, phase_id)
 
-        surviving_id = event.seismograms[1].id
-        pruned = event.seismograms[0]
+        pruned, surviving = (m.seismogram for m in phase.seismogram_parameters[:2])
+        surviving_id = surviving.id
         _unlink_seismogram_source(loaded_session, pruned)
 
-        prune_project(loaded_session, "all", auto_snapshot=False)
+        prune_project(loaded_session, "all")
 
-        validity = Validity.read(loaded_session, event_id)
-        assert not validity.mccc(event_id)
-        assert not validity.iccs_cc(surviving_id)
-        assert current_instance_digest(loaded_session, event_id) != instance_before
-
-    def test_auto_snapshot_runs_before_delete(self, loaded_session: Session) -> None:
-        event = _first_event(loaded_session)
-        seismogram = event.seismograms[0]
-        _unlink_seismogram_source(loaded_session, seismogram)
-
-        seismograms_before = len(event.seismograms)
-        prune_project(loaded_session, "all", auto_snapshot=True)
-
-        snapshots = loaded_session.exec(
-            select(AimbatSnapshot).where(AimbatSnapshot.event_id == event.id)
-        ).all()
-        auto = [s for s in snapshots if s.comment == "Automatic snapshot before prune"]
-        assert len(auto) == 1
-        # The snapshot froze the pre-prune seismogram set.
-        assert auto[0].seismogram_count == seismograms_before
-
-    def test_snapshot_failure_aborts_without_deleting(
-        self, loaded_session: Session, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        event = _first_event(loaded_session)
-        seismogram = event.seismograms[0]
-        seismogram_id = seismogram.id
-        _unlink_seismogram_source(loaded_session, seismogram)
-
-        def boom(*args: object, **kwargs: object) -> None:
-            raise RuntimeError("snapshot exploded")
-
-        monkeypatch.setattr("aimbat.core._snapshot.create_snapshot", boom)
-
-        with pytest.raises(RuntimeError, match="Aborting prune"):
-            prune_project(loaded_session, "all", auto_snapshot=True)
-
-        loaded_session.rollback()
-        assert loaded_session.get(AimbatSeismogram, seismogram_id) is not None
-
-    def test_no_snapshot_flag_suppresses_it(self, loaded_session: Session) -> None:
-        event = _first_event(loaded_session)
-        seismogram = event.seismograms[0]
-        _unlink_seismogram_source(loaded_session, seismogram)
-
-        prune_project(loaded_session, "all", auto_snapshot=False)
-
-        assert (
-            loaded_session.exec(
-                select(AimbatSnapshot).where(AimbatSnapshot.event_id == event.id)
-            ).first()
-            is None
-        )
+        validity = Validity.read(loaded_session, phase_id)
+        assert not validity.mccc(phase_id)
+        assert not validity.iccs_cc(phase_id, surviving_id)
+        assert current_instance_digest(loaded_session, phase_id) != instance_before
 
     def test_emptied_station_is_removed(self, loaded_session: Session) -> None:
         station = loaded_session.exec(select(AimbatStation)).first()
@@ -193,9 +143,7 @@ class TestPruneProject:
             if path.exists():
                 path.unlink()
 
-        report = prune_project(
-            loaded_session, "all", prune_empty_stations=True, auto_snapshot=False
-        )
+        report = prune_project(loaded_session, "all", prune_empty_stations=True)
 
         assert station_id in {s.id for s in report.emptied_stations}
         assert loaded_session.get(AimbatStation, station_id) is None
@@ -206,7 +154,7 @@ class TestPruneProject:
         for seismogram in list(event.seismograms):
             _unlink_seismogram_source(loaded_session, seismogram)
 
-        report = prune_project(loaded_session, event_id, auto_snapshot=False)
+        report = prune_project(loaded_session, event_id)
 
         assert event_id in {e.id for e in report.emptied_events}
         kept = loaded_session.get(AimbatEvent, event_id)
@@ -216,24 +164,18 @@ class TestPruneProject:
     def test_emptied_event_pruned_with_flag_reports_snapshot_loss(
         self, loaded_session: Session
     ) -> None:
-        event = _first_event(loaded_session)
+        phase = _phase(loaded_session)
+        event = phase.event
         event_id = event.id
-        create_snapshot(loaded_session, event, comment="baseline")
+        create_snapshot(loaded_session, phase, comment="baseline")
         for seismogram in list(event.seismograms):
             _unlink_seismogram_source(loaded_session, seismogram)
 
-        report = prune_project(
-            loaded_session, event_id, prune_empty_events=True, auto_snapshot=False
-        )
+        report = prune_project(loaded_session, event_id, prune_empty_events=True)
 
         assert loaded_session.get(AimbatEvent, event_id) is None
         assert report.deleted_snapshots.get(event_id, 0) >= 1
-        assert (
-            loaded_session.exec(
-                select(AimbatSnapshot).where(AimbatSnapshot.event_id == event_id)
-            ).first()
-            is None
-        )
+        assert loaded_session.exec(select(AimbatSnapshot)).first() is None
 
     def test_unprobeable_datatype_warns_and_keeps_rows(
         self, loaded_session: Session, monkeypatch: pytest.MonkeyPatch
@@ -241,7 +183,7 @@ class TestPruneProject:
         monkeypatch.delitem(_source_probes, DataType.SAC)
         total = len(loaded_session.exec(select(AimbatSeismogram)).all())
 
-        report = prune_project(loaded_session, "all", auto_snapshot=False)
+        report = prune_project(loaded_session, "all")
 
         assert report.unprobeable.get(DataType.SAC) == total
         assert not report.orphan_seismograms
@@ -258,7 +200,7 @@ class TestPruneProject:
         count_before = len(event.seismograms)
 
         with pytest.raises(SourceUnavailableError):
-            prune_project(loaded_session, "all", auto_snapshot=False)
+            prune_project(loaded_session, "all")
 
         loaded_session.refresh(event)
         assert len(event.seismograms) == count_before
@@ -274,13 +216,13 @@ class TestPruneProject:
         loaded_session.commit()
 
         with pytest.raises(SourceUnavailableError, match="parent directory"):
-            prune_project(loaded_session, "all", auto_snapshot=False)
+            prune_project(loaded_session, "all")
 
-        report = prune_project(loaded_session, "all", auto_snapshot=False, force=True)
+        report = prune_project(loaded_session, "all", force=True)
         assert report.pruned
 
     def test_unknown_event_id_raises(self, loaded_session: Session) -> None:
         from uuid import uuid4
 
         with pytest.raises(NoResultFound):
-            prune_project(loaded_session, uuid4(), auto_snapshot=False)
+            prune_project(loaded_session, uuid4())

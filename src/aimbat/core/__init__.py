@@ -13,11 +13,13 @@ The functions cover the following areas:
 
 - **Data**: adding data to the project (`add_data_to_project`), with each
   data source linked to its station, event and seismogram records.
-- **Events, seismograms and stations**: retrieving, modifying and deleting
-  records, and reading or setting their parameters.
-- **Alignment**: ICCS (`run_iccs`) and MCCC (`run_mccc`) runs, and the
-  setting of picks, time windows and the CC threshold.
-- **Snapshots**: creating, restoring and deleting parameter snapshots
+- **Events, seismograms and stations**: retrieving and deleting records.
+- **Phases**: adding and deleting phases (`add_phase`, `delete_phase`),
+  selecting them (`resolve_phase`), and reading or setting the parameters of
+  a phase and of its members.
+- **Alignment**: ICCS (`run_iccs`) and MCCC (`run_mccc`) runs on a phase,
+  and the setting of picks, time windows and the CC threshold.
+- **Snapshots**: creating, restoring and deleting snapshots of a phase
   (`create_snapshot`, `rollback_to_snapshot`).
 - **Quality values**: checking whether stored quality values still match the
   current parameters (`Validity`).
@@ -35,6 +37,8 @@ from ._event import *
 from ._iccs import *
 from ._migrations import *
 from ._note import *
+from ._phase import *
+from ._pick import *
 from ._project import *
 from ._prune import *
 from ._seismogram import *

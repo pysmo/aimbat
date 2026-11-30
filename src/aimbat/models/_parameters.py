@@ -19,7 +19,7 @@ from aimbat.types import (
 )
 
 __all__ = [
-    "AimbatEventParametersBase",
+    "AimbatPhaseParametersBase",
     "AimbatSeismogramParametersBase",
 ]
 
@@ -34,11 +34,11 @@ class Reach(StrEnum):
     NONE = auto()
     """Not an input. The result stays valid when the parameter changes."""
 
-    EVENT = auto()
-    """An input to the result for the whole event."""
+    PHASE = auto()
+    """An input to the result for the whole phase."""
 
     CONDITIONAL = auto()
-    """As `EVENT` if the seismogram takes part in the result, otherwise an
+    """As `PHASE` if the seismogram takes part in the result, otherwise an
     input to that seismogram's own values only. Taking part means being
     selected for the stack, and having been in the last run for MCCC."""
 
@@ -76,29 +76,27 @@ class ParameterSpec:
 
 
 def _shapes_signal(iccs_attribute: str) -> ParameterSpec:
-    """Spec of an event parameter that changes the signal ICCS and MCCC work on."""
+    """Spec of a phase parameter that changes the signal ICCS and MCCC work on."""
     return ParameterSpec(
-        stack=Reach.EVENT, mccc=Reach.EVENT, iccs_attribute=iccs_attribute
+        stack=Reach.PHASE, mccc=Reach.PHASE, iccs_attribute=iccs_attribute
     )
 
 
-_MCCC_ONLY = ParameterSpec(mccc=Reach.EVENT)
+_MCCC_ONLY = ParameterSpec(mccc=Reach.PHASE)
 
 
-class AimbatEventParametersBase(SQLModel):
-    """Base class defining event-level processing parameters for AIMBAT.
+class AimbatPhaseParametersBase(SQLModel):
+    """Processing parameters of a phase, shared by all its members.
 
-    This class serves as a base that is inherited by the actual classes that
-    create the database tables. It covers the settings applied uniformly to
-    all seismograms of an event: window bounds, taper ramp width, bandpass
-    filter settings, the CC threshold for automatic de-selection, and MCCC
-    settings.
+    Inherited by the live and the snapshot table. Covers the window bounds,
+    taper ramp width, bandpass filter, the CC threshold for automatic
+    de-selection, and the MCCC settings.
     """
 
     completed: Annotated[bool, ParameterSpec(bookkeeping=True)] = Field(
         default=False,
         title="Completed",
-        description="Mark an event as completed.",
+        description="Mark a phase as completed.",
     )
 
     ramp_width: Annotated[PydanticNonNegativeFloat, _shapes_signal("ramp_width")] = (
@@ -108,7 +106,8 @@ class AimbatEventParametersBase(SQLModel):
             title="Ramp width",
             description=(
                 "Width of taper ramp as a multiple of the window length. Values "
-                + "greater than 1 are valid; the ramp extends outside the window."
+                + "greater than 1 are valid, and the ramp then extends outside "
+                + "the window."
             ),
         )
     )
@@ -211,11 +210,10 @@ class AimbatEventParametersBase(SQLModel):
 
 
 class AimbatSeismogramParametersBase(SQLModel):
-    """Base class defining seismogram-level processing parameters for AIMBAT.
+    """Processing state of one seismogram in one phase.
 
-    This class serves as a base that is inherited by the actual classes that
-    create the database tables. It covers the per-seismogram `flip` and
-    `select` flags and the working arrival-time pick `t1`.
+    Inherited by the live and the snapshot table. Covers the `flip` and
+    `select` flags and the refined pick.
     """
 
     flip: Annotated[
@@ -230,14 +228,14 @@ class AimbatSeismogramParametersBase(SQLModel):
     )
 
     select: Annotated[
-        bool, ParameterSpec(stack=Reach.EVENT, iccs_attribute="select")
+        bool, ParameterSpec(stack=Reach.PHASE, iccs_attribute="select")
     ] = Field(
         default=True,
         title="Select",
         description="Whether or not this seismogram should be used for processing.",
     )
 
-    t1: Annotated[
+    refined_pick: Annotated[
         PydanticTimestamp | None,
         ParameterSpec(
             stack=Reach.CONDITIONAL,
@@ -247,11 +245,10 @@ class AimbatSeismogramParametersBase(SQLModel):
     ] = Field(
         default=None,
         sa_type=SAPandasTimestamp,
-        title="T1",
+        title="Refined pick",
         description=(
-            "Working pick. This pick serves as working as well as output pick. It"
-            + " is changed by: 1. Picking the phase arrival in the stack, 2. "
-            + "Running ICCS, 3. Running MCCC."
+            "Working and output pick, set by picking in the stack, by ICCS and "
+            + "by MCCC. `None` until one of them sets it."
         ),
     )
 
@@ -274,8 +271,8 @@ def _parameter_specs(model: type[SQLModel]) -> dict[str, ParameterSpec]:
     return specs
 
 
-EVENT_PARAMETER_SPECS = _parameter_specs(AimbatEventParametersBase)
-"""What each event parameter affects, keyed by field name."""
+PHASE_PARAMETER_SPECS = _parameter_specs(AimbatPhaseParametersBase)
+"""What each phase parameter affects, keyed by field name."""
 
 SEISMOGRAM_PARAMETER_SPECS = _parameter_specs(AimbatSeismogramParametersBase)
 """What each seismogram parameter affects, keyed by field name."""

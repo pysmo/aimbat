@@ -61,13 +61,14 @@ class TestDeleteStation:
     ) -> None:
         """Deleting works with the event's seismograms already loaded, and
         leaves the survivors' `iccs_cc` out of date."""
-        from aimbat.core import create_iccs_instance
+        from aimbat.core import add_phase, create_iccs_instance
         from aimbat.core._validity import Validity
         from aimbat.models import AimbatSeismogram
 
         event = loaded_session.exec(select(AimbatEvent)).first()
         assert event is not None
-        create_iccs_instance(loaded_session, event)  # writes live iccs_cc
+        phase = add_phase(loaded_session, event.id, "P", "Z")
+        create_iccs_instance(loaded_session, phase)  # writes live iccs_cc
 
         seismograms = list(event.seismograms)  # preload the collection
         doomed = seismograms[0]
@@ -80,7 +81,9 @@ class TestDeleteStation:
         delete_station(loaded_session, station_id)
 
         assert loaded_session.get(AimbatSeismogram, doomed.id) is None
-        assert not Validity.read(loaded_session, event.id).iccs_cc(survivor_id)
+        assert not Validity.read(loaded_session, phase.id).iccs_cc(
+            phase.id, survivor_id
+        )
 
 
 class TestGetStationsInEvent:

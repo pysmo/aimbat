@@ -16,10 +16,10 @@
     uv tool install git+https://github.com/pysmo/aimbat
     ```
 
-AIMBAT runs in the terminal and is published on [PyPI][pypi]. A tool like
-[`uv`][uv] or [`pipx`][pipx] is the easiest way to install it: it creates an
-isolated virtual environment and puts the `aimbat` command on `PATH`. The
-examples below use `uv`[^1].
+AIMBAT runs in the terminal and is published on [PyPI]. A tool like [`uv`][uv]
+or [`pipx`][pipx] is the easiest way to install it. Both create an isolated
+virtual environment and put the `aimbat` command on `PATH`. The examples below
+use `uv`[^1].
 
 !!! note "Coming from version 1"
 
@@ -35,8 +35,8 @@ $ uvx aimbat --version
 2.0.0
 ```
 
-The first run downloads AIMBAT and its dependencies. Later runs use the cache and
-start immediately.
+The first run downloads AIMBAT and its dependencies. Later runs use the cache
+and start immediately.
 
 ## Running the development version
 
@@ -71,8 +71,8 @@ Usage: aimbat COMMAND
 
 !!! tip "`aimbat` command not found"
 
-    If the shell cannot find the `aimbat` command, add `~/.local/bin` to `PATH`
-    by running `#!bash uv tool update-shell`.
+    If the shell cannot find the `aimbat` command, add `~/.local/bin` to `PATH` by
+    running `#!bash uv tool update-shell`.
 
 Upgrade or uninstall with:
 
@@ -92,11 +92,11 @@ aimbat utils completion install
 ```
 
 The script is written to the standard location for the detected shell. Use
-`--shell` to select a different one. The target path is shown for
-confirmation first (`--yes` skips the prompt). The command also prints any
-line that must be added to the shell's startup file (e.g. `~/.zshrc`). The
-`--add-to-startup` option adds that line automatically. Completion takes
-effect in a new shell session.
+`--shell` to select a different one. The target path is shown for confirmation
+first (`--yes` skips the prompt). The command also prints any line that must be
+added to the shell's startup file (e.g. `~/.zshrc`). The `--add-to-startup`
+option adds that line automatically. Completion takes effect in a new shell
+session.
 
 Where startup files are managed by other means (e.g. a dotfiles repository),
 `#!bash aimbat utils completion show` prints the script instead. For zsh, the
@@ -105,15 +105,14 @@ underscore (e.g. `_aimbat`).
 
 !!! tip "After upgrading"
 
-    The script reflects the commands and options of the installed version.
-    Re-run `#!bash aimbat utils completion install` after
-    `#!bash uv tool upgrade aimbat`.
+    The script reflects the commands and options of the installed version. Re-run
+    `#!bash aimbat utils completion install` after `#!bash uv tool upgrade aimbat`.
 
 ## Using AIMBAT as a library
 
 To call the Python API from other code (see [Recipes](../usage/recipes.md) for
-the fundamentals), add AIMBAT as a
-project dependency rather than installing the command:
+the fundamentals), add AIMBAT as a project dependency rather than installing the
+command:
 
 ```bash
 uv add aimbat
@@ -123,8 +122,8 @@ uv add aimbat
 import aimbat
 ```
 
-pysmo's [installation guide][pysmo-install] covers the project setup this assumes
-(`uv init`, `uv run`, optional direnv); the same steps apply here.
+pysmo's [installation guide][pysmo-install] covers the project setup this
+assumes (`uv init`, `uv run`, optional direnv); the same steps apply here.
 
 [^1]: `uv` can do more than install command-line tools. See the
     [documentation][uv] for more information.

@@ -24,6 +24,7 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 import numpy.typing as npt
+from pandas import Timestamp
 
 from aimbat.logger import logger
 
@@ -40,7 +41,9 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "PickRecord",
     "SeismogramReadContext",
+    "SourcePick",
     "SourceRecords",
     "SourceRecordsRequest",
     "SourceUnavailableError",
@@ -50,9 +53,12 @@ __all__ = [
     "create_station",
     "event_creator",
     "file_source_present",
+    "pick_records_reader",
+    "read_pick_records",
     "read_seismogram_data",
     "read_source_records",
     "register_event_creator",
+    "register_pick_records_reader",
     "register_seismogram_creator",
     "register_seismogram_data_reader",
     "register_seismogram_data_writer",
@@ -68,6 +74,7 @@ __all__ = [
     "stage_seismogram_data",
     "station_creator",
     "supports_event_creation",
+    "supports_pick_records_reading",
     "supports_seismogram_creation",
     "supports_seismogram_data_reading",
     "supports_seismogram_data_writing",
@@ -105,19 +112,53 @@ class SourceRecordsRequest:
     station: bool
     event: bool
     seismogram: bool
+    picks: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SourcePick:
+    """A pick read from a data source, with the phase name its reader gives it."""
+
+    phase_name: str | None
+    """Name of the phase, or `None` if the source does not name it."""
+    time: Timestamp
+    """Time of the pick."""
+    field: str
+    """Where in the source the pick is stored, such as a SAC header."""
 
 
 @dataclass(frozen=True, slots=True)
 class SourceRecords:
     """The records built from a single read of one data source.
 
-    A field is `None` when it was not asked for, or when the source has
-    nothing to build it from.
+    A field is `None`, or `picks` is empty, when it was not asked for, or
+    when the source has nothing to build it from.
     """
 
     station: AimbatStation | None = None
     event: AimbatEvent | None = None
     seismogram: AimbatSeismogram | None = None
+    picks: tuple[SourcePick, ...] = ()
+    end_time: Timestamp | None = None
+    """End time of the seismogram, given with its picks."""
+
+
+@dataclass(frozen=True, slots=True)
+class PickRecord:
+    """A pick that names its seismogram by station codes and event time."""
+
+    network: str
+    """Network code of the station."""
+    station: str
+    """Name of the station."""
+    location: str
+    """Location code of the station."""
+    channel: str
+    """Channel code of the station."""
+    event_time: Timestamp
+    """Origin time of the event."""
+    pick: SourcePick
+    """The pick, named by its phase."""
 
 
 type SeismogramDataReader = Callable[[SeismogramReadContext], npt.NDArray[np.floating]]
@@ -125,6 +166,9 @@ type SeismogramDataReader = Callable[[SeismogramReadContext], npt.NDArray[np.flo
 
 type SourceRecordsReader = Callable[[SourceRecordsRequest], SourceRecords]
 """A registered source-records reader: given a request, build every record it asks for from one read of the source."""
+
+type PickRecordsReader = Callable[[str], tuple[PickRecord, ...]]
+"""A registered pick-records reader: given a source name, return the picks it holds."""
 
 type SourcePresenceProbe = Callable[[SeismogramReadContext], bool]
 """A registered source-presence probe: given a read context, return whether the source still provides this seismogram.
@@ -171,6 +215,7 @@ _seismogram_creators: dict[
     DataType, Callable[[str | PathLike[str]], AimbatSeismogram]
 ] = {}
 _source_records_readers: dict[DataType, SourceRecordsReader] = {}
+_pick_records_readers: dict[DataType, PickRecordsReader] = {}
 _seismogram_data_readers: dict[DataType, SeismogramDataReader] = {}
 _seismogram_data_writers: dict[
     DataType, Callable[[str | PathLike[str], npt.NDArray[np.floating]], None]
@@ -249,6 +294,22 @@ def register_source_records_reader(
         logger.warning(f"Overwriting existing source records reader for {datatype}.")
     logger.debug(f"Registering source records reader for {datatype}.")
     _source_records_readers[datatype] = fn
+
+
+def register_pick_records_reader(datatype: DataType, fn: PickRecordsReader) -> None:
+    """Register a function that reads picks naming their own seismograms.
+
+    A data type with such a reader holds picks only, for seismograms already
+    in a project.
+
+    Args:
+        datatype: The data type this reader handles.
+        fn: Callable that accepts a source name and returns its picks.
+    """
+    if datatype in _pick_records_readers:
+        logger.warning(f"Overwriting existing pick records reader for {datatype}.")
+    logger.debug(f"Registering pick records reader for {datatype}.")
+    _pick_records_readers[datatype] = fn
 
 
 def register_seismogram_data_reader(
@@ -412,6 +473,28 @@ def source_records_reader(
     return decorator
 
 
+def pick_records_reader(
+    datatype: DataType,
+) -> Callable[[PickRecordsReader], PickRecordsReader]:
+    """Decorator that registers a function as a pick-records reader for `datatype`.
+
+    Args:
+        datatype: The data type the decorated function reads picks from.
+
+    Example:
+        ```python
+        @pick_records_reader(DataType.JSON_PICKS)
+        def read_picks_from_json(sourcename: str) -> tuple[PickRecord, ...]: ...
+        ```
+    """
+
+    def decorator(fn: PickRecordsReader) -> PickRecordsReader:
+        register_pick_records_reader(datatype, fn)
+        return fn
+
+    return decorator
+
+
 def seismogram_data_reader(
     datatype: DataType,
 ) -> Callable[[SeismogramDataReader], SeismogramDataReader]:
@@ -505,6 +588,11 @@ def supports_seismogram_creation(datatype: DataType) -> bool:
 def supports_source_records_reading(datatype: DataType) -> bool:
     """Return whether `datatype` has a registered source-records reader."""
     return datatype in _source_records_readers
+
+
+def supports_pick_records_reading(datatype: DataType) -> bool:
+    """Return whether `datatype` has a registered pick-records reader."""
+    return datatype in _pick_records_readers
 
 
 def supports_seismogram_data_reading(datatype: DataType) -> bool:
@@ -659,12 +747,13 @@ def read_source_records(
     station: bool = True,
     event: bool = True,
     seismogram: bool = True,
+    picks: bool = True,
 ) -> SourceRecords:
     """Build the requested records from a data source, reading it once where possible.
 
     Data types with a registered source-records reader (SAC) read the source
     a single time and build everything asked for from it. The rest fall back
-    to their individual creators, one read each.
+    to their individual creators, one read each, and supply no picks.
 
     Args:
         datasource: Logical source identifier for the data source.
@@ -672,6 +761,7 @@ def read_source_records(
         station: Whether an `AimbatStation` is wanted.
         event: Whether an `AimbatEvent` is wanted.
         seismogram: Whether an `AimbatSeismogram` is wanted.
+        picks: Whether the picks of the source are wanted.
 
     Returns:
         The requested records; the fields that were not asked for are `None`.
@@ -680,7 +770,7 @@ def read_source_records(
         NotImplementedError: If a record is asked for that `datatype` has no
             registered creator for.
     """
-    if not (station or event or seismogram):
+    if not (station or event or seismogram or picks):
         return SourceRecords()
 
     reader = _source_records_readers.get(datatype)
@@ -692,6 +782,7 @@ def read_source_records(
                 station=station,
                 event=event,
                 seismogram=seismogram,
+                picks=picks,
             )
         )
 
@@ -700,6 +791,25 @@ def read_source_records(
         event=create_event(datasource, datatype) if event else None,
         seismogram=create_seismogram(datasource, datatype) if seismogram else None,
     )
+
+
+def read_pick_records(
+    datasource: str | PathLike[str], datatype: DataType
+) -> tuple[PickRecord, ...]:
+    """Read the picks of a data source whose picks name their own seismograms.
+
+    Args:
+        datasource: Logical source identifier for the data source.
+        datatype: Data type of the source.
+
+    Raises:
+        NotImplementedError: If `datatype` has no registered pick-records
+            reader.
+    """
+    reader = _pick_records_readers.get(datatype)
+    if reader is None:
+        raise NotImplementedError(f"{datatype} does not support reading picks.")
+    return reader(os.fspath(datasource))
 
 
 def _source_stamp(sourcename: str) -> tuple[int, int] | None:
@@ -835,9 +945,8 @@ def stage_seismogram_data(
     a second write for the same data source in one session before committing
     replaces the first, and only the last survives the flush.
 
-    If `session` is `None` (a detached instance, attached to no session)
-    there is no transaction to bind to, so the write falls back to an eager
-    `write_seismogram_data` call.
+    A write with no session (a seismogram attached to no session) is
+    refused, since there is no commit to write it on.
 
     Args:
         session: The session that owns the seismogram, or `None`.
@@ -847,16 +956,17 @@ def stage_seismogram_data(
 
     Raises:
         NotImplementedError: If `datatype` has no registered data writer.
+        RuntimeError: If `session` is `None`.
     """
     if datatype not in _seismogram_data_writers:
         raise NotImplementedError(
             f"{datatype} does not support writing seismogram data."
         )
     if session is None:
-        msg = f"Waveform write for detached seismogram {datasource}: "
-        logger.warning(msg + "no session to bind to, writing eagerly.")
-        write_seismogram_data(datasource, datatype, data)
-        return
+        raise RuntimeError(
+            f"Waveform write to {datasource} refused: the seismogram is "
+            + "attached to no session, so there is no commit to write it on."
+        )
     logger.debug(f"Staging seismogram data write to {datasource}.")
     staged = np.array(data, copy=True)
     staged.flags.writeable = False

@@ -1,19 +1,22 @@
 """Functional tests for `aimbat shell` tab completion of argument values."""
 
 import shlex
+from collections.abc import Iterator
+from typing import get_args, get_origin
 from uuid import UUID
 
 import pytest
+from cyclopts import App, Argument
 from prompt_toolkit.completion import CompleteEvent, Completion
 from prompt_toolkit.document import Document
 from sqlalchemy import Engine
 from sqlmodel import Session, select
 
-from aimbat._cli._shell_completer import ShellCompleter
+from aimbat._cli._shell_completer import ShellCompleter, _values
 from aimbat._cli.shell import _shell_completer
 from aimbat.app import app as aimbat_app
-from aimbat.core import create_snapshot
-from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatSnapshot
+from aimbat.core import add_phase, create_snapshot
+from aimbat.models import AimbatEvent, AimbatPick, AimbatSeismogram, AimbatSnapshot
 from aimbat.utils import string_to_uuid
 
 
@@ -136,16 +139,17 @@ class TestIdCompletion:
         """
         with Session(loaded_engine) as session:
             for event in session.exec(select(AimbatEvent)).all():
-                create_snapshot(session, event, comment="before ICCS")
+                phase = add_phase(session, event.id, "P", "Z")
+                create_snapshot(session, phase, comment="before ICCS")
             session.commit()
         completions = [
             c for c in _complete(completer, "snapshot delete ") if c.text[0] != "-"
         ]
-        assert len(completions) == len(_all_ids(loaded_engine, AimbatEvent))
         assert _resolve(
             loaded_engine, AimbatSnapshot, [c.text for c in completions]
         ) == _all_ids(loaded_engine, AimbatSnapshot)
-        assert all(c.display_meta_text.endswith("before ICCS") for c in completions)
+        commented = [c for c in completions if c.display_meta_text.endswith("ICCS")]
+        assert len(commented) == len(_all_ids(loaded_engine, AimbatEvent))
 
     @pytest.mark.parametrize(
         "text",
@@ -172,7 +176,7 @@ class TestIdCompletion:
             completer: The shell completer.
         """
         completions = _complete(completer, "event ")
-        assert {"switch", "list", "parameter"} <= {c.text for c in completions}
+        assert {"switch", "list", "delete"} <= {c.text for c in completions}
         assert not any(c.display_meta_text for c in completions), "no IDs"
 
     def test_top_level_offers_exit_but_not_shell(
@@ -248,7 +252,7 @@ class TestChoiceCompletion:
         Args:
             completer: The shell completer.
         """
-        assert _ids(completer, "event parameter set window") == [
+        assert _ids(completer, "phase parameter set window") == [
             "window-pre",
             "window-post",
         ]
@@ -261,7 +265,11 @@ class TestChoiceCompletion:
         """
         text = "data add --type=json"
         completions = _complete(completer, text)
-        assert [c.display_text for c in completions] == ["json-event", "json-station"]
+        assert [c.display_text for c in completions] == [
+            "json-event",
+            "json-station",
+            "json-picks",
+        ]
         assert _accept(text, completions[0])[-1] == "--type=json-event"
 
     def test_free_text_value_offers_nothing(self, completer: ShellCompleter) -> None:
@@ -317,7 +325,7 @@ class TestOptionCompletion:
         Args:
             completer: The shell completer.
         """
-        texts = [c.text for c in _complete(completer, "event parameter set min-cc ")]
+        texts = [c.text for c in _complete(completer, "phase parameter set min-cc ")]
         assert texts
         assert all(t.startswith("-") for t in texts)
         assert "--value" in texts
@@ -347,13 +355,13 @@ class TestArgumentBoundaries:
         assert texts
         assert all(t.startswith("-") for t in texts)
 
-    def test_all_offered_for_station_filter(self, completer: ShellCompleter) -> None:
-        """Verifies "all" is offered where a station argument accepts it.
+    def test_all_offered_for_event_filter(self, completer: ShellCompleter) -> None:
+        """Verifies "all" is offered where an event argument accepts it.
 
         Args:
             completer: The shell completer.
         """
-        assert "all" in _ids(completer, "station quality list --station ")
+        assert "all" in _ids(completer, "station list --event ")
 
     def test_no_options_after_end_of_options(self, completer: ShellCompleter) -> None:
         """Verifies `--` ends option completion.
@@ -517,3 +525,147 @@ class TestCaching:
         completions = [c.text for c in _complete(completer, "seismogram delete ")]
         assert completions
         assert all(c.startswith("-") for c in completions)
+
+
+@pytest.fixture()
+def two_events(loaded_engine: Engine) -> tuple[UUID, UUID]:
+    """Two events: P and pP on Z in the first, P on Z in the second.
+
+    The first event also has an initial pick named PP on one seismogram.
+
+    Args:
+        loaded_engine: The patched engine with multi-event data loaded.
+
+    Returns:
+        The IDs of the two events.
+    """
+    with Session(loaded_engine) as session:
+        first, second = session.exec(select(AimbatEvent.id).limit(2)).all()
+        for name in ("P", "pP"):
+            add_phase(session, first, name, "Z")
+        add_phase(session, second, "P", "Z")
+        seismogram = session.exec(
+            select(AimbatSeismogram).where(AimbatSeismogram.event_id == first)
+        ).first()
+        assert seismogram is not None
+        (pick,) = [p for p in seismogram.picks if p.phase_name == "P"]
+        session.add(
+            AimbatPick.model_validate(
+                {"seismogram_id": seismogram.id, "phase_name": "PP", "time": pick.time}
+            )
+        )
+        session.commit()
+    return first, second
+
+
+class TestProjectValueCompletion:
+    """Tests for phase names and components, read from the project."""
+
+    def test_phase_names_of_the_event_on_the_line(
+        self, completer: ShellCompleter, two_events: tuple[UUID, UUID]
+    ) -> None:
+        first, second = two_events
+        assert _ids(completer, f"align iccs {first} --phase ") == ["P", "pP"]
+        assert _ids(completer, f"align iccs {second} --phase ") == ["P"]
+        assert _ids(completer, f"align iccs {first} --phase p") == ["pP"]
+
+    def test_phase_names_of_the_shell_event(
+        self,
+        completer: ShellCompleter,
+        two_events: tuple[UUID, UUID],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("DEFAULT_EVENT_ID", str(two_events[0]))
+        assert _ids(completer, "snapshot list --phase ") == ["P", "pP"]
+
+    def test_components_narrowed_by_the_phase(
+        self, completer: ShellCompleter, two_events: tuple[UUID, UUID]
+    ) -> None:
+        first, _ = two_events
+        assert _ids(completer, f"align iccs {first} --phase pP --component ") == ["Z"]
+        assert _ids(completer, f"align iccs {first} --component z") == ["Z"]
+        assert _ids(completer, f"align iccs {first} --phase S --component ") == []
+
+    def test_phase_add_offers_pick_names_and_components(
+        self, completer: ShellCompleter, two_events: tuple[UUID, UUID]
+    ) -> None:
+        first, second = two_events
+        assert _ids(completer, f"phase add --event {first} ") == ["P", "PP"]
+        assert _ids(completer, f"phase add --event {second} ") == ["P"]
+        assert _ids(completer, f"phase add --event {first} P ") == ["Z"]
+
+    def test_seismogram_phase_from_its_event(
+        self,
+        completer: ShellCompleter,
+        loaded_engine: Engine,
+        two_events: tuple[UUID, UUID],
+    ) -> None:
+        first, second = two_events
+        with Session(loaded_engine) as session:
+            seismogram_ids = {
+                event_id: session.exec(
+                    select(AimbatSeismogram.id).where(
+                        AimbatSeismogram.event_id == event_id
+                    )
+                ).first()
+                for event_id in (first, second)
+            }
+        for event_id, phases in ((first, ["P", "pP"]), (second, ["P"])):
+            line = f"seismogram parameter get select --id {seismogram_ids[event_id]} "
+            assert _ids(completer, line + "--phase ") == phases
+
+    def test_pick_ids_described_and_narrowed_to_the_shell_event(
+        self,
+        completer: ShellCompleter,
+        loaded_engine: Engine,
+        two_events: tuple[UUID, UUID],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with Session(loaded_engine) as session:
+            expected = set(
+                session.exec(
+                    select(AimbatPick.id)
+                    .join(AimbatSeismogram)
+                    .where(AimbatSeismogram.event_id == two_events[0])
+                ).all()
+            )
+        monkeypatch.setenv("DEFAULT_EVENT_ID", str(two_events[0]))
+        completions = [
+            c for c in _complete(completer, "pick delete ") if c.text[0] != "-"
+        ]
+        assert _resolve(loaded_engine, AimbatPick, [c.text for c in completions]) == (
+            expected
+        )
+        assert any(c.display_meta_text.endswith(" PP") for c in completions)
+
+
+class TestCompletionCoverage:
+    """Every argument that takes a record ID or a project value completes it."""
+
+    def test_every_command(self) -> None:
+        missing = [
+            (path, arg.names)
+            for path, command in _commands(aimbat_app)
+            for arg in command.assemble_argument_collection()
+            if _takes_project_value(arg) and _values(arg) is None
+        ]
+        assert not missing
+
+
+def _commands(
+    app: App, path: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], App]]:
+    for name in app:
+        if name.startswith("-"):
+            continue
+        command = app[name]
+        if command.default_command is not None:
+            yield (*path, name), command
+        yield from _commands(command, (*path, name))
+
+
+def _takes_project_value(arg: Argument) -> bool:
+    """Whether `arg` names a record or a phase of the project."""
+    hint = arg.hint
+    takes_id = hint is UUID or (get_origin(hint) is not None and UUID in get_args(hint))
+    return takes_id or bool({"--phase", "--component"} & set(arg.names))

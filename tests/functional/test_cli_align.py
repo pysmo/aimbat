@@ -72,7 +72,7 @@ class TestAlign:
 
     def test_iccs_success_goes_to_stdout(
         self,
-        loaded_engine: Engine,
+        phased_engine: Engine,
         cli: Callable[[str], None],
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
@@ -80,19 +80,19 @@ class TestAlign:
         """Verifies a converged run is reported on stdout.
 
         Args:
-            loaded_engine: The patched engine with multi-event data loaded.
+            phased_engine: The patched engine with multi-event data and phases.
             cli: The in-process CLI callable.
             capsys: The pytest capsys fixture.
             monkeypatch: The pytest monkeypatch fixture.
         """
         monkeypatch.setattr(ICCS, "__call__", _fake_iccs_call(IccsStatus.converged))
-        _run(cli, f"align iccs {_event_id(loaded_engine)}")
+        _run(cli, f"align iccs {_event_id(phased_engine)}")
         captured = capsys.readouterr()
         assert "ICCS converged after 2 iterations." in captured.out
 
     def test_iccs_nothing_applied_is_a_warning(
         self,
-        loaded_engine: Engine,
+        phased_engine: Engine,
         cli: Callable[[str], None],
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
@@ -100,7 +100,7 @@ class TestAlign:
         """Verifies a run that moved no picks is reported on stderr.
 
         Args:
-            loaded_engine: The patched engine with multi-event data loaded.
+            phased_engine: The patched engine with multi-event data and phases.
             cli: The in-process CLI callable.
             capsys: The pytest capsys fixture.
             monkeypatch: The pytest monkeypatch fixture.
@@ -108,7 +108,7 @@ class TestAlign:
         monkeypatch.setattr(
             ICCS, "__call__", _fake_iccs_call(IccsStatus.nothing_applied)
         )
-        _run(cli, f"align iccs {_event_id(loaded_engine)}")
+        _run(cli, f"align iccs {_event_id(phased_engine)}")
         captured = capsys.readouterr()
         assert "ICCS moved no picks" in captured.err
         assert "ICCS" not in captured.out
@@ -122,7 +122,7 @@ class TestAlign:
     )
     def test_mccc_summary(
         self,
-        loaded_engine: Engine,
+        phased_engine: Engine,
         cli: Callable[[str], None],
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
@@ -133,7 +133,7 @@ class TestAlign:
         """Verifies the MCCC summary, and that refusals go to stderr.
 
         Args:
-            loaded_engine: The patched engine with multi-event data loaded.
+            phased_engine: The patched engine with multi-event data and phases.
             cli: The in-process CLI callable.
             capsys: The pytest capsys fixture.
             monkeypatch: The pytest monkeypatch fixture.
@@ -142,6 +142,6 @@ class TestAlign:
             message: Text the summary is expected to contain.
         """
         monkeypatch.setattr(ICCS, "run_mccc", _fake_run_mccc(refused))
-        _run(cli, f"align mccc {_event_id(loaded_engine)}")
+        _run(cli, f"align mccc {_event_id(phased_engine)}")
         captured = capsys.readouterr()
         assert message in getattr(captured, stream)

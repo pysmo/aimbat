@@ -5,7 +5,6 @@ from typing import Any, Literal, overload
 from uuid import UUID
 
 from sqlalchemy.exc import NoResultFound
-from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
 from aimbat.logger import logger
@@ -14,25 +13,21 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatStation,
     AimbatStationRead,
-    SeismogramQualityStats,
     undefer_counts,
 )
-from aimbat.utils import check_field_name_flags, dump_models, rel
+from aimbat.utils import check_field_name_flags, dump_models
 
 from ._session import flush_deletes
-from ._validity import Validity
 
 __all__ = [
     "delete_station",
-    "dump_station_quality_table",
     "dump_station_table",
-    "get_station_quality",
     "get_stations_in_event",
 ]
 
 
 def delete_station(session: Session, station_id: UUID) -> None:
-    """Delete an AimbatStation from the database.
+    """Delete an AimbatStation, with its seismograms, from the database.
 
     Args:
         session: Database session.
@@ -67,7 +62,7 @@ def get_stations_in_event(
 def get_stations_in_event(
     session: Session, event_id: UUID, as_json: bool = False
 ) -> Sequence[AimbatStation] | list[dict[str, Any]]:
-    """Get the stations for a particular event.
+    """Get the stations with a seismogram of a particular event.
 
     Args:
         session: Database session.
@@ -75,7 +70,7 @@ def get_stations_in_event(
         as_json: Whether to return the result as JSON.
 
     Returns:
-        Stations in the event, as ORM model instances or as a JSON-serialisable
+        Stations of the event, as ORM model instances or as a JSON-serialisable
         list of dicts depending on `as_json`.
 
     Raises:
@@ -83,28 +78,16 @@ def get_stations_in_event(
     """
     logger.debug(f"Getting stations for event: {event_id}.")
 
-    event = session.get(AimbatEvent, event_id)
-    if event is None:
+    if session.get(AimbatEvent, event_id) is None:
         raise NoResultFound(f"Unable to find event with {event_id=}")
 
     statement = (
         select(AimbatStation)
         .distinct()
         .join(AimbatSeismogram)
-        .where(AimbatSeismogram.event_id == event.id)
-        .options(
-            selectinload(rel(AimbatStation.seismograms)).selectinload(
-                rel(AimbatSeismogram.parameters)
-            ),
-            selectinload(rel(AimbatStation.seismograms)).selectinload(
-                rel(AimbatSeismogram.quality)
-            ),
-            selectinload(rel(AimbatStation.seismograms)).selectinload(
-                rel(AimbatSeismogram.event)
-            ),
-            # Only the read model reads the counts.
-            *(undefer_counts(AimbatStation) if as_json else ()),
-        )
+        .where(AimbatSeismogram.event_id == event_id)
+        # Only the read model reads the counts.
+        .options(*(undefer_counts(AimbatStation) if as_json else ()))
     )
 
     logger.debug(f"Executing query: {statement}")
@@ -113,44 +96,10 @@ def get_stations_in_event(
     if not as_json:
         return results
 
-    validity = Validity.read(session)
     read_stations = [
-        AimbatStationRead.from_station(station=s, validity=validity, session=session)
-        for s in results
+        AimbatStationRead.from_station(station=s, session=session) for s in results
     ]
-
     return dump_models(read_stations, AimbatStationRead)
-
-
-def get_station_quality(session: Session, station_id: UUID) -> SeismogramQualityStats:
-    """Get aggregated quality statistics for a station.
-
-    Args:
-        session: Database session.
-        station_id: UUID of the station.
-
-    Returns:
-        Aggregated seismogram quality statistics.
-
-    Raises:
-        NoResultFound: If no station with the given ID is found.
-    """
-    logger.debug(f"Getting quality stats for station {station_id}.")
-
-    station = session.exec(
-        select(AimbatStation)
-        .where(AimbatStation.id == station_id)
-        .options(
-            selectinload(rel(AimbatStation.seismograms)).selectinload(
-                rel(AimbatSeismogram.quality)
-            ),
-        )
-    ).one_or_none()
-
-    if station is None:
-        raise NoResultFound(f"No AimbatStation found with id: {station_id}.")
-
-    return SeismogramQualityStats.from_station(station, Validity.read(session))
 
 
 def dump_station_table(
@@ -170,8 +119,7 @@ def dump_station_table(
         by_title: Whether to use titles for the field names in the output (only
             applicable when from_read_model is True). Mutually exclusive with by_alias.
         exclude: Set of field names to exclude from the output.
-        event_id: Event ID to filter seismograms by (if none is provided,
-            seismograms for all events are dumped).
+        event_id: Event whose stations to dump. All stations if `None`.
 
     Returns:
         List of dicts representing the stations, built from the read model
@@ -186,41 +134,23 @@ def dump_station_table(
 
     logger.debug("Dumping AIMBAT station table to json.")
 
+    statement = select(AimbatStation)
     if event_id is not None:
         statement = (
-            select(AimbatStation)
-            .join(AimbatSeismogram)
+            statement.join(AimbatSeismogram)
             .where(AimbatSeismogram.event_id == event_id)
             .distinct()
         )
-    else:
-        statement = select(AimbatStation)
-
+    # Only the read model reads the counts.
     statement = statement.options(
-        selectinload(rel(AimbatStation.seismograms)).selectinload(
-            rel(AimbatSeismogram.quality)
-        ),
-        selectinload(rel(AimbatStation.seismograms)).selectinload(
-            rel(AimbatSeismogram.parameters)
-        ),
-        selectinload(rel(AimbatStation.seismograms)).selectinload(
-            rel(AimbatSeismogram.event)
-        ),
-        # Only the read model reads the counts.
-        *(undefer_counts(AimbatStation) if from_read_model else ()),
+        *(undefer_counts(AimbatStation) if from_read_model else ())
     )
 
     stations = session.exec(statement).all()
 
     if from_read_model:
-        validity = Validity.read(session)
         read_stations = [
-            AimbatStationRead.from_station(
-                station=s,
-                validity=validity,
-                session=session,
-            )
-            for s in stations
+            AimbatStationRead.from_station(station=s, session=session) for s in stations
         ]
         return dump_models(
             read_stations,
@@ -231,50 +161,3 @@ def dump_station_table(
         )
 
     return dump_models(stations, AimbatStation, by_alias=by_alias, exclude=exclude)
-
-
-def dump_station_quality_table(
-    session: Session,
-    by_alias: bool = False,
-    by_title: bool = False,
-    exclude: set[str] | None = None,
-    station_id: UUID | None = None,
-) -> list[dict[str, Any]]:
-    """Dump station quality statistics to json.
-
-    Args:
-        session: Database session.
-        by_alias: Whether to use serialisation aliases for the field names.
-        by_title: Whether to use the field title metadata for the field names.
-            Mutually exclusive with by_alias.
-        exclude: Set of field names to exclude from the output.
-        station_id: Station ID to filter by (if none is provided, quality for
-            all stations is dumped).
-
-    Raises:
-        ValueError: If both `by_alias` and `by_title` are True.
-    """
-
-    logger.debug("Dumping AIMBAT station quality table to json.")
-
-    check_field_name_flags(by_alias, by_title)
-
-    statement = select(AimbatStation).options(
-        selectinload(rel(AimbatStation.seismograms)).selectinload(
-            rel(AimbatSeismogram.quality)
-        ),
-    )
-    if station_id is not None:
-        statement = statement.where(AimbatStation.id == station_id)
-
-    stations = session.exec(statement).all()
-    validity = Validity.read(session)
-    stats = [SeismogramQualityStats.from_station(s, validity) for s in stations]
-
-    return dump_models(
-        stats,
-        SeismogramQualityStats,
-        by_alias=by_alias,
-        by_title=by_title,
-        exclude=(exclude or set()) | {"event_id", "snapshot_id"},
-    )

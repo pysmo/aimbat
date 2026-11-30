@@ -1,6 +1,6 @@
 """Which derived values stay valid after a parameter change.
 
-Each case seeds live quality for one event, changes one parameter, and checks
+Each case seeds live quality for one phase, changes one parameter, and checks
 what is still valid afterwards. The tables below are the rules. Seeding and
 observing each go through a single helper (`_seed`, `_observe`), so a change
 of mechanism means porting those two functions and leaving the tables alone.
@@ -13,15 +13,18 @@ the run. Selection, `min_cc` and `completed` are not among them.
 Every change is made in three situations, which must agree:
 
 - `orm`: the attribute is assigned and the session committed, as the ICCS and
-  MCCC write-back and `toggle_event_completed` do.
-- `api`: through `set_event_parameter` or `set_seismogram_parameter`, with no
-  snapshot holding the seeded results.
+  MCCC write-back and `toggle_phase_completed` do.
+- `api`: through `set_phase_parameters` or `set_seismogram_parameters`, with
+  no snapshot holding the seeded results.
 - `api_with_snapshot`: the same, with a snapshot of the seeded state to
   restore from.
 
-Each rule also says which of the event's digests change: `tracked` (every
-parameter that is not bookkeeping) and `instance` (what a built ICCS
-instance reflects).
+Each rule also says which of the phase's digests change: `tracked` (every
+parameter that is not bookkeeping, and each member's initial pick) and
+`instance` (what a built ICCS instance reflects).
+
+The seeded members have no refined pick, so their initial pick is the pick
+the results were computed from, and changing it follows the pick rules.
 """
 
 import uuid
@@ -35,19 +38,23 @@ from sqlalchemy import Engine
 from sqlmodel import Session, col, select
 
 from aimbat.core import (
-    create_snapshot,
-    set_event_parameter,
-    set_seismogram_parameter,
+    add_phase,
+    set_phase_parameters,
+    set_seismogram_parameters,
 )
+from aimbat.core._snapshot import create_snapshot
 from aimbat.core._validity import Validity, compute_digests, encode_members
 from aimbat.models import (
     AimbatEvent,
-    AimbatEventQuality,
+    AimbatPhase,
+    AimbatPhaseQuality,
+    AimbatPick,
     AimbatSeismogram,
+    AimbatSeismogramParameters,
     AimbatSeismogramQuality,
     AimbatStation,
 )
-from aimbat.types import EventParameter, SeismogramParameter
+from aimbat.types import PhaseParameter, SeismogramParameter
 
 type Situation = Literal["orm", "api", "api_with_snapshot"]
 _SITUATIONS: tuple[Situation, ...] = get_args(Situation.__value__)
@@ -76,24 +83,24 @@ class Rule:
 _CHANGES_THE_STACK = Rule(_NOTHING, _INSTANCE)
 _CHANGES_MCCC_ONLY = Rule(_ICCS, _TRACKED)
 
-EVENT_RULES: dict[EventParameter, Rule] = {
-    EventParameter.WINDOW_PRE: _CHANGES_THE_STACK,
-    EventParameter.WINDOW_POST: _CHANGES_THE_STACK,
-    EventParameter.RAMP_WIDTH: _CHANGES_THE_STACK,
-    EventParameter.BANDPASS_APPLY: _CHANGES_THE_STACK,
-    EventParameter.BANDPASS_FMIN: _CHANGES_THE_STACK,
-    EventParameter.BANDPASS_FMAX: _CHANGES_THE_STACK,
-    EventParameter.CORNERS: _CHANGES_THE_STACK,
-    EventParameter.MCCC_DAMP: _CHANGES_MCCC_ONLY,
-    EventParameter.MCCC_MIN_CC: _CHANGES_MCCC_ONLY,
-    EventParameter.MIN_CC: Rule(_EVERYTHING, _TRACKED),
-    EventParameter.COMPLETED: Rule(_EVERYTHING, _UNCHANGED),
+PHASE_RULES: dict[PhaseParameter, Rule] = {
+    PhaseParameter.WINDOW_PRE: _CHANGES_THE_STACK,
+    PhaseParameter.WINDOW_POST: _CHANGES_THE_STACK,
+    PhaseParameter.RAMP_WIDTH: _CHANGES_THE_STACK,
+    PhaseParameter.BANDPASS_APPLY: _CHANGES_THE_STACK,
+    PhaseParameter.BANDPASS_FMIN: _CHANGES_THE_STACK,
+    PhaseParameter.BANDPASS_FMAX: _CHANGES_THE_STACK,
+    PhaseParameter.CORNERS: _CHANGES_THE_STACK,
+    PhaseParameter.MCCC_DAMP: _CHANGES_MCCC_ONLY,
+    PhaseParameter.MCCC_MIN_CC: _CHANGES_MCCC_ONLY,
+    PhaseParameter.MIN_CC: Rule(_EVERYTHING, _TRACKED),
+    PhaseParameter.COMPLETED: Rule(_EVERYTHING, _UNCHANGED),
 }
 
 # Keyed by (parameter, target selected, target in the MCCC run).
 #
-# A pick or polarity change on a seismogram outside the stack leaves the other
-# seismograms' `iccs_cc` alone, and one outside the MCCC run leaves the MCCC
+# A pick or polarity change on a member outside the stack leaves the other
+# members' `iccs_cc` alone, and one outside the MCCC run leaves the MCCC
 # results alone.
 _PICK_OR_POLARITY: dict[tuple[bool, bool], Rule] = {
     (True, True): Rule(_NOTHING, _INSTANCE),
@@ -113,19 +120,23 @@ SEISMOGRAM_RULES: dict[tuple[SeismogramParameter, bool, bool], Rule] = {
     (name, *state): rule
     for name, rules in (
         (SeismogramParameter.FLIP, _PICK_OR_POLARITY),
-        (SeismogramParameter.T1, _PICK_OR_POLARITY),
+        (SeismogramParameter.REFINED_PICK, _PICK_OR_POLARITY),
         (SeismogramParameter.SELECT, _SELECTION),
     )
     for state, rule in rules.items()
 }
 
 
+# An initial pick change, as `data add` makes it, follows the pick rules.
+INITIAL_PICK_RULES = _PICK_OR_POLARITY
+
+
 @dataclass(frozen=True)
 class Seeded:
-    """The event under test, the seismogram whose parameters change, and the
+    """The phase under test, the member whose parameters change, and the
     digests when seeded."""
 
-    event_id: uuid.UUID
+    phase_id: uuid.UUID
     target_id: uuid.UUID
     tracked: str
     instance: str
@@ -138,14 +149,14 @@ def _seed(
     selected: bool = True,
     in_mccc: bool = True,
 ) -> Seeded:
-    """Give one event a full set of valid live quality values.
+    """Give one phase a full set of valid live quality values.
 
     Args:
         engine: Engine of a project with data loaded.
         situation: Decides whether a snapshot of the seeded state is taken.
-        selected: Whether the target seismogram is selected.
-        in_mccc: Whether the target seismogram took part in the MCCC run that
-            the seeded results stand for.
+        selected: Whether the target member is selected.
+        in_mccc: Whether the target member took part in the MCCC run that the
+            seeded results stand for.
     """
     with Session(engine) as session:
         # Ordered so the same seismogram is the target on every run.
@@ -160,46 +171,53 @@ def _seed(
             )
         ).first()
         assert target is not None
-        event = target.event
-        assert len(event.seismograms) >= 3
-        target.parameters.select = selected
+        phase = add_phase(session, target.event_id, "P", "Z")
+        session.refresh(phase)
+        members = phase.seismogram_parameters
+        assert len(members) >= 3
+        next(m for m in members if m.seismogram_id == target.id).select = selected
         session.commit()
 
-        digests = compute_digests(session, event.id)[event.id]
-        members = {
-            seismogram.id
-            for seismogram in event.seismograms
-            if in_mccc or seismogram.id != target.id
+        digests = compute_digests(session, phase.id)[phase.id]
+        in_run = {
+            m.seismogram_id for m in members if in_mccc or m.seismogram_id != target.id
         }
-        for seismogram in event.seismograms:
-            quality = AimbatSeismogramQuality(
-                seismogram_id=seismogram.id,
-                iccs_cc=0.9,
-                iccs_fingerprint=digests.seismogram_cc[seismogram.id],
+        for member in members:
+            quality = AimbatSeismogramQuality.model_validate(
+                {
+                    "seismogram_parameters_id": member.id,
+                    "iccs_cc": 0.9,
+                    "iccs_fingerprint": digests.seismogram_cc[member.seismogram_id],
+                }
             )
-            if seismogram.id in members:
+            if member.seismogram_id in in_run:
                 quality.mccc_cc_mean = 0.8
                 quality.mccc_cc_std = 0.1
                 quality.mccc_error = Timedelta(seconds=0.01)
             session.add(quality)
+        if phase.quality is not None:
+            session.delete(phase.quality)
+            session.flush()
         session.add(
-            AimbatEventQuality(
-                event_id=event.id,
-                mccc_rmse=Timedelta(seconds=0.02),
-                mccc_members=encode_members(members),
-                mccc_fingerprint=digests.mccc(members),
+            AimbatPhaseQuality.model_validate(
+                {
+                    "phase_id": phase.id,
+                    "mccc_rmse": Timedelta(seconds=0.02),
+                    "mccc_members": encode_members(in_run),
+                    "mccc_fingerprint": digests.mccc(in_run),
+                }
             )
         )
         session.commit()
         if situation == "api_with_snapshot":
-            create_snapshot(session, event)
+            create_snapshot(session, phase)
             session.commit()
 
-        validity = Validity.read(session, event.id)
-        assert validity.mccc(event.id)
-        assert all(validity.iccs_cc(s.id) for s in event.seismograms)
+        validity = Validity.read(session, phase.id)
+        assert validity.mccc(phase.id)
+        assert all(validity.iccs_cc(phase.id, m.seismogram_id) for m in members)
         return Seeded(
-            event_id=event.id,
+            phase_id=phase.id,
             target_id=target.id,
             tracked=digests.tracked,
             instance=digests.instance,
@@ -209,20 +227,20 @@ def _seed(
 def _observe(engine: Engine, seeded: Seeded) -> tuple[frozenset[str], frozenset[str]]:
     """Report what is still valid, and which digests moved."""
     with Session(engine) as session:
-        validity = Validity.read(session, seeded.event_id)
-        digests = validity.digests(seeded.event_id)
+        validity = Validity.read(session, seeded.phase_id)
+        digests = validity.digests(seeded.phase_id)
         other_iccs = {
-            validity.iccs_cc(seismogram_id)
+            validity.iccs_cc(seeded.phase_id, seismogram_id)
             for seismogram_id in digests.seismogram_cc
             if seismogram_id != seeded.target_id
         }
-        # The rules take for granted that the other seismograms are alike.
-        assert len(other_iccs) == 1, "Only some of the other seismograms' iccs_cc."
+        # The rules take for granted that the other members are alike.
+        assert len(other_iccs) == 1, "Only some of the other members' iccs_cc."
 
         survives = {
-            "target_iccs": validity.iccs_cc(seeded.target_id),
+            "target_iccs": validity.iccs_cc(seeded.phase_id, seeded.target_id),
             "other_iccs": other_iccs.pop(),
-            "mccc": validity.mccc(seeded.event_id),
+            "mccc": validity.mccc(seeded.phase_id),
         }
         moved = {
             "tracked": digests.tracked != seeded.tracked,
@@ -252,16 +270,25 @@ _NEW_VALUE: dict[str, Callable[[Any], Any]] = {
 """A valid value for each parameter that differs from the current one."""
 
 
-def _change_event_parameter(
-    engine: Engine, seeded: Seeded, name: EventParameter, situation: Situation
+def _initial_pick(session: Session, seeded: Seeded) -> AimbatPick:
+    phase = session.get_one(AimbatPhase, seeded.phase_id)
+    return session.exec(
+        select(AimbatPick)
+        .where(AimbatPick.seismogram_id == seeded.target_id)
+        .where(AimbatPick.phase_name == phase.name)
+    ).one()
+
+
+def _change_phase_parameter(
+    engine: Engine, seeded: Seeded, name: PhaseParameter, situation: Situation
 ) -> None:
     with Session(engine) as session:
-        event = session.get_one(AimbatEvent, seeded.event_id)
-        value = _NEW_VALUE[name](getattr(event.parameters, name))
+        phase = session.get_one(AimbatPhase, seeded.phase_id)
+        value = _NEW_VALUE[name](getattr(phase.parameters, name))
         if situation == "orm":
-            setattr(event.parameters, name, value)
+            setattr(phase.parameters, name, value)
         else:
-            set_event_parameter(session, event.id, name, value)
+            set_phase_parameters(session, phase.id, {name: value})
         session.commit()
 
 
@@ -269,15 +296,21 @@ def _change_seismogram_parameter(
     engine: Engine, seeded: Seeded, name: SeismogramParameter, situation: Situation
 ) -> None:
     with Session(engine) as session:
-        target = session.get_one(AimbatSeismogram, seeded.target_id)
-        if name == SeismogramParameter.T1:
-            value = target.t0 + Timedelta(seconds=1)
+        member = session.exec(
+            select(AimbatSeismogramParameters)
+            .where(AimbatSeismogramParameters.phase_id == seeded.phase_id)
+            .where(AimbatSeismogramParameters.seismogram_id == seeded.target_id)
+        ).one()
+        if name == SeismogramParameter.REFINED_PICK:
+            value = _initial_pick(session, seeded).time + Timedelta(seconds=1)
         else:
-            value = _NEW_VALUE[name](getattr(target.parameters, name))
+            value = _NEW_VALUE[name](getattr(member, name))
         if situation == "orm":
-            setattr(target.parameters, name, value)
+            setattr(member, name, value)
         else:
-            set_seismogram_parameter(session, target.id, name, value)
+            set_seismogram_parameters(
+                session, seeded.phase_id, [seeded.target_id], {name: value}
+            )
         session.commit()
 
 
@@ -287,15 +320,15 @@ class TestValidityRules:
 
     # Parametrised over the enum, not the table, so a new parameter fails
     # here until it has a rule.
-    @pytest.mark.parametrize("name", list(EventParameter))
-    def test_event_parameter(
-        self, loaded_engine: Engine, name: EventParameter, situation: Situation
+    @pytest.mark.parametrize("name", list(PhaseParameter))
+    def test_phase_parameter(
+        self, loaded_engine: Engine, name: PhaseParameter, situation: Situation
     ) -> None:
-        """An event parameter change."""
-        rule = EVENT_RULES[name]
+        """A phase parameter change."""
+        rule = PHASE_RULES[name]
         seeded = _seed(loaded_engine, situation)
 
-        _change_event_parameter(loaded_engine, seeded, name, situation)
+        _change_phase_parameter(loaded_engine, seeded, name, situation)
 
         assert _observe(loaded_engine, seeded) == (rule.survives, rule.digests)
 
@@ -310,10 +343,30 @@ class TestValidityRules:
         in_mccc: bool,
         situation: Situation,
     ) -> None:
-        """A seismogram parameter change, by the state the seismogram was in."""
+        """A seismogram parameter change, by the state the member was in."""
         rule = SEISMOGRAM_RULES[name, selected, in_mccc]
         seeded = _seed(loaded_engine, situation, selected=selected, in_mccc=in_mccc)
 
         _change_seismogram_parameter(loaded_engine, seeded, name, situation)
+
+        assert _observe(loaded_engine, seeded) == (rule.survives, rule.digests)
+
+    @pytest.mark.parametrize("in_mccc", [True, False], ids=["in-mccc", "not-in-mccc"])
+    @pytest.mark.parametrize("selected", [True, False], ids=["selected", "deselected"])
+    def test_initial_pick(
+        self,
+        loaded_engine: Engine,
+        selected: bool,
+        in_mccc: bool,
+        situation: Situation,
+    ) -> None:
+        """An initial pick change, by the state the member was in."""
+        rule = INITIAL_PICK_RULES[selected, in_mccc]
+        seeded = _seed(loaded_engine, situation, selected=selected, in_mccc=in_mccc)
+
+        with Session(loaded_engine) as session:
+            pick = _initial_pick(session, seeded)
+            pick.time = pick.time + Timedelta(seconds=1)
+            session.commit()
 
         assert _observe(loaded_engine, seeded) == (rule.survives, rule.digests)

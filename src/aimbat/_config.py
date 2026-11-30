@@ -167,26 +167,19 @@ class Settings(BaseSettings):
         description="AIMBAT project file location (ignored if `db_url` is specified).",
     )
 
-    sac_pick_header: str = Field(
-        default="t0", description="SAC header field where initial pick is stored."
-    )
-
     sampledata_dir: Path = Field(
         default=Path("sample-data"),
         description="Directory to store downloaded sample data.",
     )
 
-    strict_schema_check: bool = Field(
-        default=False,
+    station_coordinate_tolerance: float = Field(
+        default=100.0,
+        ge=0,
         description=(
-            "Raise an error instead of a non-blocking warning when the project "
-            + "database schema is out of date. Only affects third-party code using "
-            + "aimbat.db.engine directly - AIMBAT's own CLI and TUI always treat a "
-            + "stale schema as a hard failure regardless of this setting. Intended "
-            + "for scripting: setting PYTHONWARNINGS/-W directly does not reliably "
-            + "work for third-party warning categories, since Python resolves them "
-            + "very early during interpreter startup, before the AIMBAT package is "
-            + "reliably importable."
+            "Largest distance in metres, horizontally and in elevation, by which "
+            + "a data source may place a station already in the project. Within "
+            + "it the stored coordinates are kept and the difference is logged. "
+            + "Beyond it the data source is refused."
         ),
     )
 

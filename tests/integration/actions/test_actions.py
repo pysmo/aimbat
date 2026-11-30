@@ -2,12 +2,10 @@
 
 Most rules of each operation are tested against `aimbat.core`. These tests
 cover what the actions add (one transaction per call, lists of IDs, plain
-results that outlive the session, the default engine) and the rules of a
-user action as a whole.
+results that outlive the session, the default engine, cache eviction).
 """
 
 import uuid
-from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -16,26 +14,29 @@ from pandas import Timedelta
 from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
-from sqlmodel import Session, col, select
+from sqlmodel import Session, select
 
 from aimbat import actions, core
 from aimbat.core import _iccs as core_iccs
 from aimbat.io import DataType
 from aimbat.models import (
     AimbatEvent,
-    AimbatEventParametersSnapshot,
     AimbatNote,
+    AimbatPhase,
+    AimbatPhaseParametersSnapshot,
     AimbatSeismogram,
+    AimbatSeismogramParameters,
     AimbatSeismogramParametersSnapshot,
-    AimbatSeismogramQuality,
     AimbatSnapshot,
     AimbatStation,
 )
-from aimbat.types import EventParameter, SeismogramParameter
+from aimbat.types import PhaseParameter, SeismogramParameter
 
 _UNKNOWN = uuid.UUID(int=0)
 
-type _Model = type[AimbatEvent] | type[AimbatStation] | type[AimbatSeismogram]
+type _Model = (
+    type[AimbatEvent] | type[AimbatStation] | type[AimbatSeismogram] | type[AimbatPhase]
+)
 type _Delete = Callable[[Sequence[uuid.UUID]], None]
 
 
@@ -44,27 +45,37 @@ def _ids(engine: Engine, model: _Model) -> list[uuid.UUID]:
         return list(session.exec(select(model.id)).all())
 
 
-def _seismogram_ids(engine: Engine) -> list[uuid.UUID]:
-    with Session(engine) as session:
-        return list(session.exec(select(AimbatSeismogram.id)).all())
-
-
 def _count(engine: Engine, model: type) -> int:
     with Session(engine) as session:
         return len(session.exec(select(model)).all())
 
 
+def _phase_id(engine: Engine, index: int = 0) -> uuid.UUID:
+    """Add the phase P on Z to a loaded event."""
+    return actions.add_phase(_ids(engine, AimbatEvent)[index], "P", "Z")
+
+
+def _members(engine: Engine, phase_id: uuid.UUID) -> list[AimbatSeismogramParameters]:
+    with Session(engine) as session:
+        return list(
+            session.exec(
+                select(AimbatSeismogramParameters).where(
+                    AimbatSeismogramParameters.phase_id == phase_id
+                )
+            ).all()
+        )
+
+
 class TestDefaultEngine:
     def test_uses_the_project_engine(self, loaded_engine: Engine) -> None:
         """Without `engine`, an action writes to `aimbat.db.engine`."""
-        event_id = _ids(loaded_engine, AimbatEvent)[0]
+        phase_id = _phase_id(loaded_engine)
 
-        completed = actions.toggle_event_completed(event_id)
+        completed = actions.toggle_phase_completed(phase_id)
 
         with Session(loaded_engine) as session:
-            event = session.get(AimbatEvent, event_id)
-            assert event is not None
-            assert event.parameters.completed is completed
+            phase = session.get_one(AimbatPhase, phase_id)
+            assert phase.parameters.completed is completed
 
 
 class TestListDeletes:
@@ -74,11 +85,14 @@ class TestListDeletes:
             (actions.delete_events, AimbatEvent),
             (actions.delete_stations, AimbatStation),
             (actions.delete_seismograms, AimbatSeismogram),
+            (actions.delete_phases, AimbatPhase),
         ],
     )
     def test_deletes_every_id(
         self, loaded_engine: Engine, delete: _Delete, model: _Model
     ) -> None:
+        _phase_id(loaded_engine, 0)
+        _phase_id(loaded_engine, 1)
         ids = _ids(loaded_engine, model)[:2]
         before = _count(loaded_engine, model)
 
@@ -92,11 +106,13 @@ class TestListDeletes:
             (actions.delete_events, AimbatEvent, "event"),
             (actions.delete_stations, AimbatStation, "station"),
             (actions.delete_seismograms, AimbatSeismogram, "seismogram"),
+            (actions.delete_phases, AimbatPhase, "phase"),
         ],
     )
     def test_unknown_id_deletes_nothing(
         self, loaded_engine: Engine, delete: _Delete, model: _Model, label: str
     ) -> None:
+        _phase_id(loaded_engine)
         known = _ids(loaded_engine, model)[0]
         before = _count(loaded_engine, model)
 
@@ -129,18 +145,21 @@ class TestListDeletes:
         assert calls == 2
         assert _count(loaded_engine, AimbatEvent) == before
 
-    def test_delete_events_evicts_cached_iccs(self, loaded_engine: Engine) -> None:
-        """A deleted event's cached ICCS instance does not linger in the cache."""
-        event_id = _ids(loaded_engine, AimbatEvent)[0]
-        actions.prepare_iccs(event_id)
-        assert event_id in core_iccs._iccs_cache
+    @pytest.mark.parametrize("what", ["event", "phase"])
+    def test_delete_evicts_cached_iccs(self, loaded_engine: Engine, what: str) -> None:
+        phase_id = _phase_id(loaded_engine)
+        actions.prepare_iccs(phase_id)
+        assert phase_id in core_iccs._iccs_cache
 
-        actions.delete_events([event_id])
+        if what == "event":
+            actions.delete_events([_ids(loaded_engine, AimbatEvent)[0]])
+        else:
+            actions.delete_phases([phase_id])
 
-        assert event_id not in core_iccs._iccs_cache
+        assert phase_id not in core_iccs._iccs_cache
 
     def test_duplicates_and_empty_list(self, loaded_engine: Engine) -> None:
-        seismogram_id = _seismogram_ids(loaded_engine)[0]
+        seismogram_id = _ids(loaded_engine, AimbatSeismogram)[0]
         before = _count(loaded_engine, AimbatSeismogram)
 
         actions.delete_seismograms([])
@@ -163,98 +182,85 @@ class TestListDeletes:
         assert _count(loaded_engine, AimbatSeismogram) == seismograms
 
     def test_delete_snapshots(self, loaded_engine: Engine) -> None:
-        event_id = _ids(loaded_engine, AimbatEvent)[0]
-        actions.create_snapshot(event_id, "one")
-        actions.create_snapshot(event_id, "two")
-        with Session(loaded_engine) as session:
-            ids = list(session.exec(select(AimbatSnapshot.id)).all())
-        assert len(ids) >= 2
+        phase_id = _phase_id(loaded_engine)
+        actions.create_snapshot(phase_id, "one")
+        ids = _ids(loaded_engine, AimbatSnapshot)  # type: ignore[arg-type]
+        assert len(ids) == 2
 
         with pytest.raises(NoResultFound, match="No snapshot found"):
             actions.delete_snapshots([*ids, _UNKNOWN])
-        assert _count(loaded_engine, AimbatSnapshot) == len(ids)
+        assert _count(loaded_engine, AimbatSnapshot) == 2
 
         actions.delete_snapshots(ids)
         assert _count(loaded_engine, AimbatSnapshot) == 0
 
-    def test_delete_snapshot_removes_only_its_parameters(
+    def test_delete_snapshot_removes_only_its_copies(
         self, loaded_engine: Engine
     ) -> None:
-        event_id = _ids(loaded_engine, AimbatEvent)[0]
-        actions.create_snapshot(event_id, "keep")
-        actions.create_snapshot(event_id, "drop")
-        with Session(loaded_engine) as session:
-            snapshots = {
-                s.comment: s.id for s in session.exec(select(AimbatSnapshot)).all()
-            }
-        per_snapshot = _count(loaded_engine, AimbatSeismogramParametersSnapshot) // 2
+        phase_id = _phase_id(loaded_engine)
+        keep = actions.create_snapshot(phase_id, "keep")
+        drop = actions.create_snapshot(phase_id, "drop")
+        members = len(_members(loaded_engine, phase_id))
 
-        actions.delete_snapshots([snapshots["drop"]])
+        actions.delete_snapshots([drop])
 
         with Session(loaded_engine) as session:
-            kept = session.get(AimbatSnapshot, snapshots["keep"])
-            assert kept is not None
-            assert kept.event_parameters_snapshot is not None
-            assert len(kept.seismogram_parameters_snapshots) == per_snapshot
-        assert _count(loaded_engine, AimbatEventParametersSnapshot) == 1
-        assert _count(loaded_engine, AimbatSeismogramParametersSnapshot) == per_snapshot
+            kept = session.get_one(AimbatSnapshot, keep)
+            assert kept.phase_parameters_snapshot is not None
+            assert len(kept.seismogram_parameters_snapshots) == members
+        assert _count(loaded_engine, AimbatPhaseParametersSnapshot) == 2
+        assert _count(loaded_engine, AimbatSeismogramParametersSnapshot) == 2 * members
 
 
 class TestSeismogramParameters:
     def test_set_on_several(self, loaded_engine: Engine) -> None:
-        all_ids = _seismogram_ids(loaded_engine)
+        phase_id = _phase_id(loaded_engine)
+        all_ids = [m.seismogram_id for m in _members(loaded_engine, phase_id)]
         ids = all_ids[:3]
 
-        actions.set_seismogram_parameters(ids, {SeismogramParameter.FLIP: True})
+        actions.set_seismogram_parameters(
+            phase_id, ids, {SeismogramParameter.FLIP: True}
+        )
 
-        with Session(loaded_engine) as session:
-            for seismogram_id in all_ids:
-                seismogram = session.get(AimbatSeismogram, seismogram_id)
-                assert seismogram is not None
-                assert seismogram.parameters.flip is (seismogram_id in ids)
+        flips = {m.seismogram_id: m.flip for m in _members(loaded_engine, phase_id)}
+        assert flips == {sid: sid in ids for sid in all_ids}
 
     def test_reset_several(self, loaded_engine: Engine) -> None:
-        ids = _seismogram_ids(loaded_engine)[:2]
-        actions.set_seismogram_parameters(ids, {SeismogramParameter.FLIP: True})
+        phase_id = _phase_id(loaded_engine)
+        ids = [m.seismogram_id for m in _members(loaded_engine, phase_id)][:2]
+        actions.set_seismogram_parameters(
+            phase_id, ids, {SeismogramParameter.FLIP: True}
+        )
 
-        actions.reset_seismogram_parameters(ids)
+        actions.reset_seismogram_parameters(phase_id, ids)
 
-        with Session(loaded_engine) as session:
-            flips = session.exec(
-                select(AimbatSeismogram).where(col(AimbatSeismogram.id).in_(ids))
-            ).all()
-            assert all(not s.parameters.flip for s in flips)
+        assert not any(m.flip for m in _members(loaded_engine, phase_id))
 
     def test_reset_unknown_id_changes_nothing(self, loaded_engine: Engine) -> None:
-        seismogram_id = _seismogram_ids(loaded_engine)[0]
+        phase_id = _phase_id(loaded_engine)
+        seismogram_id = _members(loaded_engine, phase_id)[0].seismogram_id
         actions.set_seismogram_parameters(
-            [seismogram_id], {SeismogramParameter.FLIP: True}
+            phase_id, [seismogram_id], {SeismogramParameter.FLIP: True}
         )
 
         with pytest.raises(NoResultFound):
-            actions.reset_seismogram_parameters([seismogram_id, _UNKNOWN])
+            actions.reset_seismogram_parameters(phase_id, [seismogram_id, _UNKNOWN])
 
-        with Session(loaded_engine) as session:
-            seismogram = session.get(AimbatSeismogram, seismogram_id)
-            assert seismogram is not None
-            assert seismogram.parameters.flip is True
+        flips = {m.seismogram_id: m.flip for m in _members(loaded_engine, phase_id)}
+        assert flips[seismogram_id] is True
 
 
-class TestEventParameters:
+class TestPhaseParameters:
     def test_invalid_value_changes_nothing(self, loaded_engine: Engine) -> None:
-        event_id = _ids(loaded_engine, AimbatEvent)[0]
+        phase_id = _phase_id(loaded_engine)
         with Session(loaded_engine) as session:
-            event = session.get(AimbatEvent, event_id)
-            assert event is not None
-            before = event.parameters.min_cc
+            before = session.get_one(AimbatPhase, phase_id).parameters.min_cc
 
         with pytest.raises(ValidationError):
-            actions.set_event_parameters(event_id, {"min_cc": 2.0})  # type: ignore[dict-item]
+            actions.set_phase_parameters(phase_id, {PhaseParameter.MIN_CC: 2.0})
 
         with Session(loaded_engine) as session:
-            event = session.get(AimbatEvent, event_id)
-            assert event is not None
-            assert event.parameters.min_cc == before
+            assert session.get_one(AimbatPhase, phase_id).parameters.min_cc == before
 
     def test_rejected_write_evicts_cached_iccs(self, loaded_engine: Engine) -> None:
         """A refused value an interactive tool applied does not stay cached.
@@ -263,70 +269,85 @@ class TestEventParameters:
         the database, so a tool can leave a value on the cached instance that
         storing then refuses.
         """
-        event_id = _ids(loaded_engine, AimbatEvent)[0]
-        bound = actions.prepare_iccs(event_id)
-        assert core_iccs._iccs_cache.get(event_id) is bound
+        phase_id = _phase_id(loaded_engine)
+        bound = actions.prepare_iccs(phase_id)
+        assert core_iccs._iccs_cache.get(phase_id) is bound
         bound.iccs.min_cc = 1.5
 
         with pytest.raises(ValidationError):
-            actions.set_event_parameters(event_id, {EventParameter.MIN_CC: 1.5})
+            actions.set_phase_parameters(phase_id, {PhaseParameter.MIN_CC: 1.5})
 
-        assert event_id not in core_iccs._iccs_cache
+        assert phase_id not in core_iccs._iccs_cache
 
 
 class TestPicks:
-    def test_sets_each_pick(self, loaded_engine: Engine) -> None:
+    def test_sets_each_refined_pick(self, loaded_engine: Engine) -> None:
+        phase_id = _phase_id(loaded_engine)
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
-            event_id = event.id
-            picks = {
-                s.id: s.t0 + Timedelta(seconds=i)
-                for i, s in enumerate(event.seismograms)
-            }
+            initial = core.initial_picks(
+                session, session.get_one(AimbatPhase, phase_id)
+            )
+        picks = {
+            sid: time + Timedelta(seconds=i)
+            for i, (sid, time) in enumerate(initial.items())
+        }
 
-        actions.set_picks(event_id, picks)
+        actions.set_picks(phase_id, picks)
 
-        with Session(loaded_engine) as session:
-            for seismogram_id, pick in picks.items():
-                seismogram = session.get(AimbatSeismogram, seismogram_id)
-                assert seismogram is not None
-                assert seismogram.parameters.t1 == pick
+        refined = {
+            m.seismogram_id: m.refined_pick for m in _members(loaded_engine, phase_id)
+        }
+        assert refined == picks
 
-    def test_seismogram_of_another_event_changes_nothing(
+    def test_seismogram_of_another_phase_changes_nothing(
         self, loaded_engine: Engine
     ) -> None:
+        own = _phase_id(loaded_engine, 0)
+        other = _phase_id(loaded_engine, 1)
+        own_id = _members(loaded_engine, own)[0].seismogram_id
+        other_id = _members(loaded_engine, other)[0].seismogram_id
         with Session(loaded_engine) as session:
-            events = session.exec(select(AimbatEvent)).all()
-            own, other = events[0].seismograms[0], events[1].seismograms[0]
-            event_id, own_id, other_id = events[0].id, own.id, other.id
-            picks = {own_id: own.t0, other_id: other.t0}
-            before = own.parameters.t1
+            time = core.initial_picks(session, session.get_one(AimbatPhase, own))[
+                own_id
+            ]
 
         with pytest.raises(NoResultFound, match=str(other_id)):
-            actions.set_picks(event_id, picks)
+            actions.set_picks(own, {own_id: time, other_id: time})
 
-        with Session(loaded_engine) as session:
-            seismogram = session.get(AimbatSeismogram, own_id)
-            assert seismogram is not None
-            assert seismogram.parameters.t1 == before
+        assert all(m.refined_pick is None for m in _members(loaded_engine, own))
 
 
 class TestIccs:
     def test_prepare_keeps_the_cc_values(self, loaded_engine: Engine) -> None:
-        bound = actions.prepare_iccs(_ids(loaded_engine, AimbatEvent)[0])
+        phase_id = _phase_id(loaded_engine)
+        actions.prepare_iccs(phase_id)
 
         with Session(loaded_engine) as session:
-            ccs = session.exec(
-                select(AimbatSeismogramQuality.iccs_cc)
-                .join(AimbatSeismogram)
-                .where(AimbatSeismogram.event_id == bound.event_id)
-            ).all()
-        assert ccs
-        assert all(cc is not None for cc in ccs)
+            members = session.get_one(AimbatPhase, phase_id).seismogram_parameters
+            assert all(
+                m.quality is not None and m.quality.iccs_cc is not None for m in members
+            )
+
+    @pytest.mark.parametrize("run", ["run_iccs", "run_mccc"])
+    def test_failed_run_evicts_cached_iccs(
+        self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch, run: str
+    ) -> None:
+        """A run that fails part way does not leave its changes cached."""
+        phase_id = _phase_id(loaded_engine)
+        actions.prepare_iccs(phase_id)
+        assert phase_id in core_iccs._iccs_cache
+
+        def fail(*args: object) -> None:
+            raise RuntimeError("part way")
+
+        monkeypatch.setattr(core, run, fail)
+        with pytest.raises(RuntimeError, match="part way"):
+            getattr(actions, run)(phase_id)
+
+        assert phase_id not in core_iccs._iccs_cache
 
     def test_run_iccs_returns_a_summary(self, loaded_engine: Engine) -> None:
-        run = actions.run_iccs(_ids(loaded_engine, AimbatEvent)[0])
+        run = actions.run_iccs(_phase_id(loaded_engine))
 
         assert run.summary.message
         assert run.result is not None
@@ -340,8 +361,9 @@ class TestAddData:
 
         assert len(result.sources) == len(multi_event_data)
         assert all(s.new_seismogram for s in result.sources)
-        assert set(result.snapshotted_event_ids) == {s.event_id for s in result.sources}
+        assert len(result.pick_changes) == len(multi_event_data)
         assert _count(patched_engine, AimbatSeismogram) == len(multi_event_data)
+        assert _count(patched_engine, AimbatSnapshot) == 0
 
     def test_dry_run_changes_nothing(
         self, patched_engine: Engine, multi_event_data: Sequence[Path]
@@ -350,8 +372,8 @@ class TestAddData:
 
         assert result.dry_run
         assert len(result.sources) == len(multi_event_data)
+        assert all(s.new_station for s in result.sources[:1])
         assert _count(patched_engine, AimbatSeismogram) == 0
-        assert _count(patched_engine, AimbatSnapshot) == 0
 
     def test_readding_reports_nothing_new(
         self, loaded_engine: Engine, multi_event_data: Sequence[Path]
@@ -359,32 +381,7 @@ class TestAddData:
         result = actions.add_data(multi_event_data, DataType.SAC)
 
         assert not any(s.new_seismogram for s in result.sources)
-        assert result.snapshotted_event_ids == []
-        assert _count(loaded_engine, AimbatSnapshot) == 0
-
-    def test_one_automatic_snapshot_per_event(
-        self, patched_engine: Engine, multi_event_data: Sequence[Path]
-    ) -> None:
-        """Each snapshot's comment counts the seismograms added to its own event."""
-        result = actions.add_data(multi_event_data, DataType.SAC)
-
-        added = Counter(s.event_id for s in result.sources)
-        assert len(added) > 1
-        with Session(patched_engine) as session:
-            snapshots = session.exec(select(AimbatSnapshot)).all()
-            assert {s.event_id: s.comment for s in snapshots} == {
-                event_id: f"Added {n} seismogram{'' if n == 1 else 's'}"
-                for event_id, n in added.items()
-            }
-            assert all(s.automatic for s in snapshots)
-
-    def test_without_automatic_snapshots(
-        self, patched_engine: Engine, multi_event_data: Sequence[Path]
-    ) -> None:
-        result = actions.add_data(multi_event_data, DataType.SAC, auto_snapshot=False)
-
-        assert result.snapshotted_event_ids == []
-        assert _count(patched_engine, AimbatSnapshot) == 0
+        assert not result.pick_changes
 
 
 class TestPruneData:
@@ -415,7 +412,7 @@ class TestPruneData:
             seen.append(result)
             return True
 
-        result = actions.prune_data("all", auto_snapshot=False, confirm=confirm)
+        result = actions.prune_data("all", confirm=confirm)
 
         assert [o.seismogram_id for o in seen[0].orphans] == [seismogram_id]
         assert result.pruned
@@ -431,7 +428,7 @@ class TestPruneData:
             Path(pruned.datasource.sourcename).unlink()
             kept_id, pruned_id, event_id = kept.id, pruned.id, events[1].id
 
-        actions.prune_data(event_id, auto_snapshot=False, confirm=lambda _: True)
+        actions.prune_data(event_id, confirm=lambda _: True)
 
         with Session(loaded_engine) as session:
             assert session.get(AimbatSeismogram, kept_id) is not None
@@ -452,26 +449,15 @@ class TestNotesAndSnapshots:
             assert note.content == "hello"
 
     def test_create_and_roll_back(self, loaded_engine: Engine) -> None:
-        seismogram_id = _seismogram_ids(loaded_engine)[0]
-        with Session(loaded_engine) as session:
-            seismogram = session.get(AimbatSeismogram, seismogram_id)
-            assert seismogram is not None
-            event_id = seismogram.event_id
-            flip = seismogram.parameters.flip
+        phase_id = _phase_id(loaded_engine)
+        seismogram_id = _members(loaded_engine, phase_id)[0].seismogram_id
 
-        actions.create_snapshot(event_id, "before")
+        snapshot_id = actions.create_snapshot(phase_id, "before")
         actions.set_seismogram_parameters(
-            [seismogram_id], {SeismogramParameter.FLIP: not flip}
+            phase_id, [seismogram_id], {SeismogramParameter.FLIP: True}
         )
-        with Session(loaded_engine) as session:
-            snapshot_id = session.exec(
-                select(AimbatSnapshot.id).where(AimbatSnapshot.comment == "before")
-            ).one()
-
         actions.rollback_to_snapshot(snapshot_id)
 
-        with Session(loaded_engine) as session:
-            seismogram = session.get(AimbatSeismogram, seismogram_id)
-            assert seismogram is not None
-            assert seismogram.parameters.flip is flip
-            assert session.get(AimbatSnapshot, snapshot_id) is not None
+        flips = {m.seismogram_id: m.flip for m in _members(loaded_engine, phase_id)}
+        assert flips[seismogram_id] is False
+        assert _count(loaded_engine, AimbatSnapshot) == 2

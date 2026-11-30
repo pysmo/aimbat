@@ -10,26 +10,18 @@ AIMBAT_DB_URL=sqlite+pysqlite:///absolute/path/to/project.db  # explicit overrid
 ```
 
 For SQLite connections, `PRAGMA foreign_keys=ON` is set automatically on every
-new connection to enforce referential integrity. If the project's schema is
-out of date, a one-time `aimbat.core.SchemaStaleWarning` is raised. It suggests
-`aimbat db upgrade`, or says that the project has to be recreated when it
-cannot be upgraded; nothing is changed automatically. The same message is
-also logged at `WARNING` level (see `aimbat.logger`), so it remains visible in
-`aimbat.log` even if the on-screen warning is missed.
-
-Third-party code using this module's `engine` directly can promote the
-warning to a hard error, either with
-`warnings.simplefilter("error", SchemaStaleWarning)` or by setting
-`AIMBAT_STRICT_SCHEMA_CHECK=true` (`PYTHONWARNINGS`/`-W` are not a reliable
-way to do this for this warning category; use `AIMBAT_STRICT_SCHEMA_CHECK`
-instead). AIMBAT's own CLI and TUI always treat a stale schema as a hard
-failure regardless of `AIMBAT_STRICT_SCHEMA_CHECK`; that setting only
-affects third-party code that imports `engine` from this module directly.
+new connection to enforce referential integrity. A project whose schema is not
+at the latest revision is refused: every connection raises
+`aimbat.core.SchemaStaleError`, whose message suggests `aimbat db upgrade` or
+says that the project has to be recreated when it cannot be upgraded. Nothing
+is changed automatically. Upgrading the project takes `stale_schema_allowed`.
 """
 
 import sqlite3
-import threading
-import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
 
 from sqlalchemy import event, make_url
 from sqlalchemy.engine.interfaces import ExceptionContext
@@ -37,10 +29,9 @@ from sqlalchemy.pool import ConnectionPoolEntry
 from sqlmodel import create_engine
 
 from aimbat import settings
-from aimbat.core._migrations import SchemaStaleWarning
 from aimbat.logger import logger
 
-__all__ = ["engine"]
+__all__ = ["engine", "stale_schema_allowed"]
 
 logger.debug(f"Initialising AIMBAT database engine with {settings.db_url=}.")
 
@@ -102,63 +93,69 @@ if engine.name == "sqlite":
                 "No AIMBAT project found. Run: aimbat project create"
             ) from exception_context.original_exception
 
-    _schema_staleness_checked = False
-    _schema_staleness_lock = threading.Lock()
-
-    @event.listens_for(engine, "first_connect")
-    def _warn_if_schema_stale(
-        dbapi_connection: sqlite3.Connection, connection_record: ConnectionPoolEntry
+    @event.listens_for(engine, "checkout")
+    def _refuse_stale_schema(
+        dbapi_connection: sqlite3.Connection,
+        connection_record: ConnectionPoolEntry,
+        connection_proxy: object,
     ) -> None:
-        """Warn if the project's schema is behind the latest Alembic revision.
+        """Refuse a connection to a project whose schema is out of date.
 
-        Checks at most once per process. Has no effect if no AIMBAT project
-        exists yet at the configured database location.
-
-        Args:
-            dbapi_connection: The raw DBAPI connection that was just opened.
-            connection_record: The connection pool's record for the connection.
+        Has no effect if no AIMBAT project exists yet at the configured
+        database location, or inside `stale_schema_allowed`.
 
         Raises:
-            SchemaStaleWarning: If the schema is out of date. Raised as a
-                warning via `warnings.warn`, which becomes a hard exception
-                when `AIMBAT_STRICT_SCHEMA_CHECK` is enabled.
+            SchemaStaleError: If the schema is not at the latest revision.
         """
-        global _schema_staleness_checked
-        # Hold the lock for the whole body, not just the flag flip: the check
-        # must run exactly once even if this listener is ever re-registered on
-        # `connect` (which fires per connection) instead of `first_connect`.
-        with _schema_staleness_lock:
-            if _schema_staleness_checked:
+        if _stale_schema_allowed.get():
+            return
+
+        cursor = dbapi_connection.cursor()
+        try:
+            if cursor.execute("PRAGMA table_info(aimbatevent)").fetchall() == []:
+                # No project: the handle_error listener above reports it.
                 return
-            _schema_staleness_checked = True
-
-            cursor = dbapi_connection.cursor()
             try:
-                no_project = (
-                    cursor.execute("PRAGMA table_info(aimbatevent)").fetchall() == []
-                )
-                if no_project:
-                    # No project at all - the handle_error listener above
-                    # already covers this with its own friendly message.
-                    return
+                cursor.execute("SELECT version_num FROM alembic_version")
+                row = cursor.fetchone()
+                current_revision: str | None = row[0] if row else None
+            except sqlite3.OperationalError:
+                current_revision = None  # no version history
+        finally:
+            cursor.close()
 
-                try:
-                    cursor.execute("SELECT version_num FROM alembic_version")
-                    row = cursor.fetchone()
-                    current_revision: str | None = row[0] if row else None
-                except sqlite3.OperationalError:
-                    current_revision = None  # no version history
-            finally:
-                cursor.close()
+        if current_revision is not None and current_revision == _head_revision():
+            return
 
-            from aimbat.core._migrations import _build_staleness_warning
+        from aimbat.core._migrations import _build_staleness_error
 
-            warning = _build_staleness_warning(current_revision)
-            if warning is not None:
-                # Applied here rather than at module import time, so merely
-                # importing aimbat.db doesn't mutate the process-global
-                # warnings filter for every importer - only a process that
-                # actually hits a stale schema does.
-                if settings.strict_schema_check:
-                    warnings.simplefilter("error", SchemaStaleWarning)
-                warnings.warn(warning, stacklevel=1)
+        error = _build_staleness_error(current_revision)
+        if error is not None:
+            logger.error(str(error))
+            raise error
+
+
+@cache
+def _head_revision() -> str | None:
+    """The latest revision of the installed migration scripts, read once."""
+    from aimbat.core._migrations import get_head_revision
+
+    return get_head_revision()
+
+
+_stale_schema_allowed: ContextVar[bool] = ContextVar(
+    "_stale_schema_allowed", default=False
+)
+
+
+@contextmanager
+def stale_schema_allowed() -> Iterator[None]:
+    """Let `engine` connect to a project whose schema is out of date.
+
+    For checking and upgrading the schema only.
+    """
+    token = _stale_schema_allowed.set(True)
+    try:
+        yield
+    finally:
+        _stale_schema_allowed.reset(token)

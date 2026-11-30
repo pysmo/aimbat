@@ -14,18 +14,23 @@ monkeypatched to the test fixture's database:
 """
 
 import asyncio
+import shutil
+import threading
 import uuid
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import cast
 
 import pytest
 from pandas import Timestamp
 from sqlalchemy import Engine
-from sqlmodel import Session, select
+from sqlalchemy.exc import NoResultFound
+from sqlmodel import Session, SQLModel, select
+from testkit.fixtures import MULTI_PHASE_EVENTS_DIR, THREE_COMPONENT_EVENTS_DIR
 from textual.binding import Binding
 from textual.widgets import DataTable, Static, TabbedContent, TabPane
+from textual.worker import WorkerCancelled
 from textual_fspicker import FileOpen
 
 import aimbat._tui._iccs_lifecycle
@@ -35,12 +40,16 @@ import aimbat._tui._widgets
 import aimbat._tui.app
 import aimbat._tui.modals
 import aimbat.db
+from aimbat._cli.common import CAUSAL_DEFAULTS
 from aimbat._tui._panels import ProjectPanel, SeismogramPanel, SnapshotPanel
+from aimbat._tui._tools import CAUSAL_TOOL_REGISTRY
 from aimbat._tui.app import AimbatTUI
 from aimbat._tui.modals import (
     ActionMenuModal,
     AlignModal,
     InteractiveToolsModal,
+    ParametersModal,
+    PhaseSelectModal,
     SchemaStaleModal,
     SnapshotDetailsModal,
     ToolLaunchResult,
@@ -49,20 +58,103 @@ from aimbat.actions import prepare_iccs
 from aimbat.core import (
     BoundICCS,
     IccsLifecycle,
+    RunSummary,
+    add_phase,
+    create_iccs_instance,
     create_snapshot,
     current_instance_digest,
     get_current_revision,
 )
-from aimbat.core import create_iccs_instance as _real_create_iccs_instance
 from aimbat.models import (
     AimbatEvent,
-    AimbatEventParameters,
+    AimbatPhase,
     AimbatSeismogram,
     AimbatSnapshot,
 )
 from aimbat.types import SeismogramParameter
 
 _TUI_SIZE = (120, 40)
+
+
+def first[M: SQLModel](session: Session, model: type[M]) -> M:
+    """The first record of `model`."""
+    record = session.exec(select(model)).first()
+    assert record is not None
+    return record
+
+
+def _real_create_iccs_instance(session: Session, phase_id: uuid.UUID) -> BoundICCS:
+    """Build the ICCS instance of a phase, bypassing any patch of the TUI's."""
+    return create_iccs_instance(session, session.get_one(AimbatPhase, phase_id))
+
+
+def add_empty_phase(
+    session: Session, event: AimbatEvent, name: str, component: str = "Z"
+) -> AimbatPhase:
+    """Add a phase whose members have no initial pick of its name."""
+    return add_phase(session, event.id, name, component)
+
+
+def _add_phases(engine: Engine) -> Engine:
+    """Add the phase P on Z to every event."""
+    with Session(engine) as session:
+        for event_id in session.exec(select(AimbatEvent.id)).all():
+            add_phase(session, event_id, "P", "Z")
+        session.commit()
+    return engine
+
+
+@pytest.fixture
+def loaded_engine(loaded_engine: Engine) -> Engine:
+    """The loaded project with the phase P on Z on every event."""
+    return _add_phases(loaded_engine)
+
+
+@pytest.fixture
+def loaded_engine_from_file(loaded_engine_from_file: Engine) -> Engine:
+    """The file-backed loaded project with the phase P on Z on every event."""
+    return _add_phases(loaded_engine_from_file)
+
+
+def _imported_engine(
+    engine: Engine, paths: list[Path], phases: list[tuple[str, str]]
+) -> Engine:
+    """Import `paths` into a new project on `engine` and add `phases` to its event."""
+    from aimbat import actions
+    from aimbat.core import create_project
+    from aimbat.io import DataType
+
+    create_project(engine)
+    actions.add_data(paths, DataType.SAC, engine=engine)
+    with Session(engine) as session:
+        event_id = session.exec(select(AimbatEvent.id)).one()
+    for name, component in phases:
+        actions.add_phase(event_id, name, component, engine=engine)
+    return engine
+
+
+def _copies(paths: list[Path], directory: Path) -> list[Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    return [Path(shutil.copy(p, directory / p.name)) for p in paths]
+
+
+@pytest.fixture
+def multi_phase_engine_from_file(engine_from_file: Engine, tmp_path: Path) -> Engine:
+    """testkit's event with labelled P and pP picks, with both phases on Z."""
+    paths = sorted((MULTI_PHASE_EVENTS_DIR / "fiji_region").glob("*.BHZ"))
+    return _imported_engine(
+        engine_from_file, _copies(paths, tmp_path / "multi"), [("P", "Z"), ("pP", "Z")]
+    )
+
+
+@pytest.fixture
+def two_component_engine_from_file(engine_from_file: Engine, tmp_path: Path) -> Engine:
+    """Four stations of testkit's rotated event on Z and T, with P on both."""
+    directory = THREE_COMPONENT_EVENTS_DIR / "prepared" / "fiji_region"
+    paths = sorted(directory.glob("AK.*.BH[ZT]"))[:8]
+    return _imported_engine(
+        engine_from_file, _copies(paths, tmp_path / "two"), [("P", "T"), ("P", "Z")]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -81,14 +173,20 @@ def _patch_engine(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> None:
 
 
 async def _wait_for_iccs_worker(app: AimbatTUI) -> None:
-    """Wait for the background ICCS-creation worker to actually finish.
+    """Wait until no worker is running, including workers started meanwhile.
 
     A fixed `pilot.pause(delay=...)` races against the worker thread, which
     on a successful retry does real seismogram I/O and can outlast a short
     sleep on slower CI runners (observed flaking on Windows). Waiting on the
     worker itself is deterministic regardless of how long it takes.
+
+    `wait_for_complete()` waits only for the workers present when it is
+    called. A finished build can start another (`_assign_iccs` discards an
+    instance for a phase that is no longer current and builds again), so
+    wait until none is left.
     """
-    await app.workers.wait_for_complete()
+    while any(not worker.is_finished for worker in app.workers):
+        await app.workers.wait_for_complete()
 
 
 # ===========================================================================
@@ -180,16 +278,7 @@ class TestTUIEmptyDatabase:
 
 @pytest.mark.slow
 class TestTUISchemaStalenessModal:
-    """Tests for the blocking modal shown on startup for an out-of-date schema.
-
-    A stale schema used to only produce a toast (see git history), which let
-    the TUI proceed into panels that could query columns the live schema
-    doesn't have - crashing with a raw `sqlalchemy.exc.OperationalError` from
-    whichever panel happened to touch the drifted table first, sometimes
-    before the toast even had a chance to render. `on_mount` now blocks
-    entirely on a modal instead, mirroring `NoProjectModal` - see
-    `aimbat.db`'s module docstring for the full reasoning.
-    """
+    """Tests for the blocking modal shown on startup for an out-of-date schema."""
 
     def test_modal_shown_for_unstamped_database(
         self, patched_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -232,13 +321,13 @@ class TestTUISchemaStalenessModal:
         A stale database that can be upgraded cannot be built while AIMBAT
         has only a baseline revision, so the staleness check is stubbed.
         """
-        from aimbat.core._migrations import SchemaStaleWarning
+        from aimbat.core._migrations import SchemaStaleError
 
         _patch_engine(monkeypatch, patched_engine)
         monkeypatch.setattr(
             aimbat._tui.app,
-            "_build_staleness_warning",
-            lambda _: SchemaStaleWarning("stale", "old", "new", upgradeable=True),
+            "_build_staleness_error",
+            lambda _: SchemaStaleError("stale", "old", "new", upgradeable=True),
         )
         upgraded: list[Engine] = []
         monkeypatch.setattr(aimbat._tui.app, "upgrade_project", upgraded.append)
@@ -323,8 +412,7 @@ class TestTUIWithData:
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
                 with Session(loaded_engine) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event.id
                 app.refresh_all()
@@ -380,8 +468,7 @@ class TestSeismogramPlotDebounce:
         )
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -505,7 +592,7 @@ class TestICCSStalenessRetry:
 
         call_count = 0
 
-        def _always_fails(event_id: uuid.UUID) -> BoundICCS:
+        def _always_fails(phase_id: uuid.UUID) -> BoundICCS:
             nonlocal call_count
             call_count += 1
             raise ValueError("simulated persistent failure")
@@ -523,14 +610,14 @@ class TestICCSStalenessRetry:
                 await _wait_for_iccs_worker(app)
 
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 # Mirror what `_check_iccs_staleness` records before a fresh
                 # attempt, so later polls see an unchanged instance digest.
                 with Session(loaded_engine_from_file) as session:
+                    phase_id = session.get_one(AimbatEvent, event.id).phases[0].id
                     app._iccs_lifecycle.note_checked(
-                        current_instance_digest(session, event.id)
+                        current_instance_digest(session, phase_id)
                     )
 
                 app._create_iccs()
@@ -561,12 +648,12 @@ class TestICCSStalenessRetry:
 
         attempts = 0
 
-        def _fail_once_then_succeed(event_id: uuid.UUID) -> BoundICCS:
+        def _fail_once_then_succeed(phase_id: uuid.UUID) -> BoundICCS:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
                 raise ValueError("simulated transient failure")
-            return prepare_iccs(event_id)
+            return prepare_iccs(phase_id)
 
         monkeypatch.setattr(
             aimbat._tui._iccs_lifecycle, "prepare_iccs", _fail_once_then_succeed
@@ -583,12 +670,12 @@ class TestICCSStalenessRetry:
                 await _wait_for_iccs_worker(app)
 
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 with Session(loaded_engine_from_file) as session:
+                    phase_id = session.get_one(AimbatEvent, event.id).phases[0].id
                     app._iccs_lifecycle.note_checked(
-                        current_instance_digest(session, event.id)
+                        current_instance_digest(session, phase_id)
                     )
 
                 app._create_iccs()
@@ -634,8 +721,7 @@ class TestICCSStalenessRetry:
                 await _wait_for_iccs_worker(app)
 
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
 
                 app._create_iccs()
@@ -675,8 +761,6 @@ class TestICCSEmptyEvent:
                 depth=29.0,
             )
             session.add(empty)
-            session.flush()
-            session.add(AimbatEventParameters(event=empty))
             session.commit()
             empty_id = empty.id
 
@@ -723,8 +807,7 @@ class TestStalenessUIRefresh:
                 await _wait_for_iccs_worker(app)
 
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 app._create_iccs()
                 await _wait_for_iccs_worker(app)
@@ -746,8 +829,10 @@ class TestStalenessUIRefresh:
                 with Session(loaded_engine_from_file) as session:
                     ev = session.get(AimbatEvent, event.id)
                     assert ev is not None
-                    ev.parameters.mccc_damp = ev.parameters.mccc_damp + 0.5
-                    session.add(ev.parameters)
+                    ev.phases[0].parameters.mccc_damp = (
+                        ev.phases[0].parameters.mccc_damp + 0.5
+                    )
+                    session.add(ev.phases[0].parameters)
                     session.commit()
 
                 app._check_iccs_staleness()
@@ -790,7 +875,7 @@ class TestIccsAssignmentRace:
                     stale_event_reloaded = session.get(AimbatEvent, stale_event.id)
                     assert stale_event_reloaded is not None
                     stale_bound = _real_create_iccs_instance(
-                        session, stale_event_reloaded
+                        session, stale_event_reloaded.phases[0].id
                     )
 
                 # Simulate the user having switched to a different event
@@ -803,7 +888,108 @@ class TestIccsAssignmentRace:
 
                 await _wait_for_iccs_worker(app)
                 assert app._iccs_lifecycle.bound is not None
-                assert app._iccs_lifecycle.bound.event_id == current_event.id
+                with Session(loaded_engine_from_file) as session:
+                    current = session.get_one(AimbatEvent, current_event.id)
+                    assert app._iccs_lifecycle.bound.phase_id == current.phases[0].id
+
+        asyncio.run(_run())
+
+    def test_result_for_another_phase_of_the_event_is_discarded(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A build for P that ends after a switch to PKP is dropped, and PKP is built."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            p_phase_id = event.phases[0].id
+            pkp = add_empty_phase(session, event, "PKP")
+            session.commit()
+            event_id, pkp_id = event.id, pkp.id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                with Session(loaded_engine_from_file) as session:
+                    stale_bound = _real_create_iccs_instance(session, p_phase_id)
+
+                started: list[uuid.UUID] = []
+                monkeypatch.setattr(
+                    AimbatTUI,
+                    "_worker_create_iccs",
+                    lambda self, phase_id, is_retry=False: started.append(phase_id),
+                )
+                app._current_event_id = event_id
+                app._current_phase = ("PKP", "Z")
+
+                app._assign_iccs(stale_bound)
+
+                assert app._iccs_lifecycle.bound is None
+                assert started == [pkp_id]
+
+        asyncio.run(_run())
+
+    def test_request_dropped_during_a_build_is_replayed(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A request made while a build runs is replayed if that build yields nothing."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id, phase_id = event.id, event.phases[0].id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                started: list[uuid.UUID] = []
+                monkeypatch.setattr(
+                    AimbatTUI,
+                    "_worker_create_iccs",
+                    lambda self, phase_id, is_retry=False: started.append(phase_id),
+                )
+                app._current_event_id = event_id
+                assert app._iccs_lifecycle.start_creating()  # a build in flight
+
+                app._create_iccs()
+                assert started == []
+
+                app._end_creation_without_instance(None)  # that build aborts
+                assert started == [phase_id]
+
+        asyncio.run(_run())
+
+    def test_request_during_a_successful_build_is_replayed(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A rebuild asked for during a build follows it, since it may predate a change."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id, phase_id = event.id, event.phases[0].id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                with Session(loaded_engine_from_file) as session:
+                    built = _real_create_iccs_instance(session, phase_id)
+
+                started: list[uuid.UUID] = []
+                monkeypatch.setattr(
+                    AimbatTUI,
+                    "_worker_create_iccs",
+                    lambda self, phase_id, is_retry=False: started.append(phase_id),
+                )
+                app._current_event_id = event_id
+                assert app._iccs_lifecycle.start_creating()
+                app._create_iccs()  # e.g. the Parameters modal closed with changes
+
+                app._assign_iccs(built)
+
+                assert started == [phase_id]
 
         asyncio.run(_run())
 
@@ -819,13 +1005,14 @@ class TestIccsAssignmentRace:
                 await _wait_for_iccs_worker(app)
 
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
 
                 with Session(loaded_engine_from_file) as session:
                     event_reloaded = session.get(AimbatEvent, event.id)
                     assert event_reloaded is not None
-                    stale_bound = _real_create_iccs_instance(session, event_reloaded)
+                    stale_bound = _real_create_iccs_instance(
+                        session, event_reloaded.phases[0].id
+                    )
 
                 # Simulate the event having been deleted (and none selected)
                 # while `stale_bound` was still being built.
@@ -851,7 +1038,7 @@ class TestRequireIccs:
 
     See `_IccsLifecycleMixin._require_iccs`: with no current event it points
     the user at the Project tab; with an event selected but no bound ICCS
-    instance yet, it points at the Parameters tab instead.
+    instance yet, it points at the phase parameters instead.
     """
 
     def test_no_event_selected(
@@ -907,8 +1094,7 @@ class TestRequireIccs:
                 )
 
                 with Session(loaded_engine) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 assert app._iccs_lifecycle.ready is False
 
@@ -921,6 +1107,523 @@ class TestRequireIccs:
         assert "iccs not ready" in message.lower()
         assert "parameters" in message.lower()
         assert severity == "warning"
+
+
+class TestParametersOnSeveralPhases:
+    """Opening the parameters of an event with several phases warns."""
+
+    def test_names_the_phases(
+        self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine)
+        with Session(loaded_engine) as session:
+            event = first(session, AimbatEvent)
+            add_empty_phase(session, event, "PKP")
+            session.commit()
+            event_id = event.id
+
+        notifications: list[tuple[str, str]] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, *, severity="information", **kwargs: (
+                        notifications.append((message, severity))
+                    ),
+                )
+                app._current_event_id = event_id
+
+                app.action_open_parameters()
+
+                assert not isinstance(app.screen, ParametersModal)
+
+        asyncio.run(_run())
+
+        assert len(notifications) == 1
+        message, severity = notifications[0]
+        assert "This event has phases P (Z), PKP" in message
+        assert "Press p to select one" in message
+        assert severity == "warning"
+
+    def test_selecting_opens_the_picker_and_escape_leaves_no_phase(
+        self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine)
+        with Session(loaded_engine) as session:
+            event = first(session, AimbatEvent)
+            add_empty_phase(session, event, "PKP")
+            session.commit()
+            event_id = event.id
+
+        notifications: list[tuple[str, str]] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, *, severity="information", **kwargs: (
+                        notifications.append((message, severity))
+                    ),
+                )
+
+                app._select_event(str(event_id))
+                await pilot.pause()
+                assert isinstance(app.screen, PhaseSelectModal)
+                await pilot.press("escape")
+                await _wait_for_iccs_worker(app)
+
+                assert app._current_phase is None
+                assert not app._iccs_lifecycle.ready
+                bar = app.query_one("#event-bar", Static)
+                assert "select a phase (p)" in str(bar.render())
+                app.action_open_align()
+
+        asyncio.run(_run())
+
+        notices = [m for m, s in notifications if s == "warning"]
+        assert notices == [
+            "This event has phases P (Z), PKP (Z). Press p to select one."
+        ]
+
+    def test_choosing_a_phase_filters_the_tabs(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            add_empty_phase(session, event, "PKP")
+            session.commit()
+            event_id = event.id
+            p_phase = next(p for p in event.phases if p.name == "P")
+            p_rows = len(p_phase.seismogram_parameters)
+            create_snapshot(session, p_phase, "P snapshot")
+            session.commit()
+        assert p_rows > 0
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                app._select_event(str(event_id))
+                await pilot.pause()
+                assert isinstance(app.screen, PhaseSelectModal)
+                await pilot.press("enter")  # cursor starts on P, the first
+                await _wait_for_iccs_worker(app)
+                await pilot.pause()
+
+                assert app._current_phase == ("P", "Z")
+                assert app._iccs_lifecycle.ready
+                table = app.query_one("#seismogram-table", DataTable)
+                snapshots = app.query_one("#snapshot-table", DataTable)
+                assert table.row_count == p_rows
+                assert snapshots.row_count == 2
+                assert "|  P " in str(app.query_one("#event-bar", Static).render())
+
+                # PKP has the same members, none with a pick, and only the
+                # snapshot of `phase add`.
+                await pilot.press("p")
+                await pilot.pause()
+                assert isinstance(app.screen, PhaseSelectModal)
+                await pilot.press("down", "enter")
+                await _wait_for_iccs_worker(app)
+                await pilot.pause()
+                assert app._current_phase == ("PKP", "Z")
+                assert table.row_count == p_rows
+                assert snapshots.row_count == 1
+                assert "|  PKP " in str(app.query_one("#event-bar", Static).render())
+
+        asyncio.run(_run())
+
+    def test_a_deleted_event_clears_the_phase(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._current_event_id = uuid.uuid4()
+                app._current_phase = ("P", "Z")
+
+                with Session(loaded_engine_from_file) as session:
+                    with pytest.raises(NoResultFound):
+                        app._get_current_event(session)
+
+                assert app._current_event_id is None
+                assert app._current_phase is None
+
+        asyncio.run(_run())
+
+    def test_phase_key_on_an_event_without_phases_opens_nothing(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id = event.id
+            for phase in list(event.phases):
+                session.delete(phase)
+            session.commit()
+
+        notifications: list[tuple[str, str]] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, *, severity="information", **kwargs: (
+                        notifications.append((message, severity))
+                    ),
+                )
+                app._current_event_id = event_id
+                app.action_select_phase()
+                await pilot.pause()
+                assert not isinstance(app.screen, PhaseSelectModal)
+
+        asyncio.run(_run())
+
+        assert ("The event has no phases.", "warning") in notifications
+
+    def test_poll_clears_a_phase_the_event_no_longer_has(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id = event.id
+
+        notifications: list[tuple[str, str]] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, *, severity="information", **kwargs: (
+                        notifications.append((message, severity))
+                    ),
+                )
+                # As if PKP was selected, then renamed from the CLI.
+                app._current_event_id = event_id
+                app._current_phase = ("PKP", "Z")
+
+                app._check_iccs_staleness()
+                await _wait_for_iccs_worker(app)
+
+                assert app._current_phase is None
+                assert app._iccs_lifecycle.ready
+
+        asyncio.run(_run())
+
+        assert ("The event has no phase PKP (Z) any more", "warning") in [
+            (m.split(".")[0], s) for m, s in notifications
+        ]
+
+    def test_only_phase_carries_to_an_event_with_several(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            first, second = session.exec(select(AimbatEvent)).all()[:2]
+            add_empty_phase(session, second, "PKP")
+            session.commit()
+            first_id, second_id = first.id, second.id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                app._select_event(str(first_id))  # P only, no name chosen
+                await _wait_for_iccs_worker(app)
+                app._select_event(str(second_id))
+                await _wait_for_iccs_worker(app)
+                await pilot.pause()
+
+                assert not isinstance(app.screen, PhaseSelectModal)
+                assert app._current_phase == ("P", "Z")
+
+        asyncio.run(_run())
+
+    def test_choosing_the_current_phase_keeps_the_instance(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id = event.id
+            (phase,) = event.phases
+            phase_id = phase.id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._select_event(str(event_id))
+                await _wait_for_iccs_worker(app)
+                bound = app._iccs_lifecycle.bound
+                assert bound is not None
+
+                app._on_phase_chosen(str(phase_id))
+                await _wait_for_iccs_worker(app)
+
+                assert app._iccs_lifecycle.bound is bound
+
+        asyncio.run(_run())
+
+    def test_phase_key_is_off_while_a_dialog_is_open(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id = event.id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._select_event(str(event_id))
+                await _wait_for_iccs_worker(app)
+                assert app.check_action("select_phase", ()) is True
+
+                app.action_select_phase()
+                await pilot.pause()
+                assert isinstance(app.screen, PhaseSelectModal)
+                assert app.check_action("select_phase", ()) is False
+                await pilot.press("p")
+                await pilot.pause()
+                assert len(app.screen_stack) == 2
+
+        asyncio.run(_run())
+
+    def test_processing_clears_a_phase_the_event_no_longer_has(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id = event.id
+
+        notifications: list[str] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, **kwargs: notifications.append(message),
+                )
+                app._current_event_id = event_id
+                app._current_phase = ("PKP", "Z")  # renamed from the CLI since
+
+                assert app._require_iccs() is False
+
+                assert app._current_phase is None
+                await _wait_for_iccs_worker(app)
+
+        asyncio.run(_run())
+
+        assert notifications == [
+            "The event has no phase PKP (Z) any more. The phase selection is cleared."
+        ]
+
+    def test_phase_name_carries_to_an_event_that_has_it(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            first, second = session.exec(select(AimbatEvent)).all()[:2]
+            add_empty_phase(session, first, "PKP")
+            session.commit()
+            first_id, second_id = first.id, second.id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                app._current_phase = ("P", "Z")
+                app._select_event(str(first_id))
+                await pilot.pause()
+                assert not isinstance(app.screen, PhaseSelectModal)
+                assert app._current_phase == ("P", "Z")
+
+                app._current_phase = ("PKP", "Z")
+                app._select_event(str(second_id))
+                await pilot.pause()
+                assert not isinstance(app.screen, PhaseSelectModal)
+                assert app._current_phase is None
+                await _wait_for_iccs_worker(app)
+                assert app._iccs_lifecycle.ready
+
+        asyncio.run(_run())
+
+
+class _FakeAlignResult:
+    summary = RunSummary("Alignment complete", warning=False)
+
+
+@pytest.mark.slow
+class TestAlignGuard:
+    """While an alignment runs, the main thread leaves its ICCS instance alone.
+
+    See `IccsLifecycle.aligning`: the align worker changes the instance in
+    place, so the poll, panel refreshes, rebuilds and row actions that write
+    must not touch it until the worker stops.
+    """
+
+    def test_nothing_reads_or_replaces_the_instance(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        with Session(loaded_engine_from_file) as session:
+            event = first(session, AimbatEvent)
+            event_id, seismogram_id = event.id, event.seismograms[0].id
+
+        notifications: list[tuple[str, str]] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._select_event(str(event_id))
+                await _wait_for_iccs_worker(app)
+                bound = app._iccs_lifecycle.bound
+                assert bound is not None
+                selects = [s.select for s in bound.iccs.seismograms]
+
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, *, severity="information", **kwargs: (
+                        notifications.append((message, severity))
+                    ),
+                )
+                handed: list[BoundICCS | None] = []
+                monkeypatch.setattr(
+                    SeismogramPanel,
+                    "refresh_data",
+                    lambda self, session, event_id, phase_name, bound_iccs: (
+                        handed.append(bound_iccs)
+                    ),
+                )
+                started: list[uuid.UUID] = []
+                monkeypatch.setattr(
+                    AimbatTUI,
+                    "_worker_create_iccs",
+                    lambda self, phase_id, is_retry=False: started.append(phase_id),
+                )
+
+                assert app._iccs_lifecycle.start_aligning()
+                app._check_iccs_staleness()
+                app._create_iccs()
+                app.refresh_all()
+                app._handle_row_action(
+                    "tab-seismograms", str(seismogram_id), "toggle_select"
+                )
+
+                assert started == []
+                assert handed == [None]
+                assert app._iccs_lifecycle.bound is bound
+                assert [s.select for s in bound.iccs.seismograms] == selects
+                for action in (
+                    "open_align",
+                    "open_interactive_tools",
+                    "open_parameters",
+                    "select_phase",
+                ):
+                    assert app.check_action(action, ()) is False
+                bar = app.query_one("#event-bar", Static)
+                assert "aligning" in str(bar.render())
+
+        asyncio.run(_run())
+
+        assert ("Alignment running: wait for it to finish", "warning") in notifications
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_worker_end_clears_the_guard(
+        self,
+        fails: bool,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+
+        def _fake_run_iccs(phase_id: uuid.UUID, **kwargs: bool) -> _FakeAlignResult:
+            if fails:
+                raise RuntimeError("simulated alignment failure")
+            return _FakeAlignResult()
+
+        monkeypatch.setattr("aimbat.actions.run_iccs", _fake_run_iccs)
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                assert app._iccs_lifecycle.start_aligning()
+                app._run_align_tool(uuid.uuid4(), "iccs", False, False, False)
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+                assert app._iccs_lifecycle.aligning is False
+
+        asyncio.run(_run())
+
+    def test_cancelled_worker_keeps_the_guard_until_its_thread_ends(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Textual marks a cancelled thread worker CANCELLED while it still runs."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        release = threading.Event()
+        running = threading.Event()
+
+        def _blocking_run_iccs(phase_id: uuid.UUID, **kwargs: bool) -> _FakeAlignResult:
+            running.set()
+            release.wait(timeout=10)
+            return _FakeAlignResult()
+
+        monkeypatch.setattr("aimbat.actions.run_iccs", _blocking_run_iccs)
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                assert app._iccs_lifecycle.start_aligning()
+                worker = app._run_align_tool(uuid.uuid4(), "iccs", False, False, False)
+                assert await asyncio.to_thread(running.wait, 5)
+                worker.cancel()
+                with suppress(WorkerCancelled):
+                    await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert app._iccs_lifecycle.aligning is True
+
+                release.set()
+                for _ in range(100):
+                    if not app._iccs_lifecycle.aligning:
+                        break
+                    await pilot.pause(delay=0.05)
+                assert app._iccs_lifecycle.aligning is False
+
+        asyncio.run(_run())
 
 
 @pytest.mark.slow
@@ -950,11 +1653,10 @@ class TestAlignModalLosesIccsWhileOpen:
                 await _wait_for_iccs_worker(app)
 
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                    assert event is not None
+                    event = first(session, AimbatEvent)
                     app._current_event_id = event.id
                     app._iccs_lifecycle.assign(
-                        _real_create_iccs_instance(session, event)
+                        _real_create_iccs_instance(session, event.phases[0].id)
                     )
                 assert app._iccs_lifecycle.ready is True
 
@@ -1042,7 +1744,7 @@ class TestRowActionMenuWiring:
         with Session(loaded_engine) as session:
             event = session.get(AimbatEvent, event_id)
             assert event is not None
-            assert event.parameters.completed is True
+            assert event.phases[0].parameters.completed is True
 
     def test_seismogram_action_toggles_select(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -1051,8 +1753,7 @@ class TestRowActionMenuWiring:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> uuid.UUID:
@@ -1080,7 +1781,7 @@ class TestRowActionMenuWiring:
         with Session(loaded_engine) as session:
             seismogram = session.get(AimbatSeismogram, seismogram_id)
             assert seismogram is not None
-            assert seismogram.parameters.select is False
+            assert seismogram.parameters[0].select is False
 
     def test_snapshot_action_shows_details(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -1089,10 +1790,9 @@ class TestRowActionMenuWiring:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
-            create_snapshot(session, event, "wiring test snapshot")
+            create_snapshot(session, event.phases[0], "wiring test snapshot")
             session.commit()
 
         async def _run() -> None:
@@ -1139,8 +1839,7 @@ class TestRowActionFooterHotkeys:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> uuid.UUID:
@@ -1166,7 +1865,7 @@ class TestRowActionFooterHotkeys:
         with Session(loaded_engine) as session:
             seismogram = session.get(AimbatSeismogram, seismogram_id)
             assert seismogram is not None
-            assert seismogram.parameters.select is False
+            assert seismogram.parameters[0].select is False
 
     def test_footer_shows_row_action_only_for_focused_table(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -1254,8 +1953,7 @@ class TestHotkeyScoping:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -1283,8 +1981,7 @@ class TestHotkeyScoping:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -1317,8 +2014,7 @@ class TestHotkeyScoping:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -1333,13 +2029,13 @@ class TestHotkeyScoping:
                 event_table.focus()
                 await pilot.pause()
                 assert app.check_action("open_parameters", ()) is True
-                assert "p" in pilot.app.screen.active_bindings
+                assert "P" in pilot.app.screen.active_bindings
 
                 station_table = pilot.app.query_one("#project-station-table", DataTable)
                 station_table.focus()
                 await pilot.pause()
                 assert app.check_action("open_parameters", ()) is False
-                assert "p" not in pilot.app.screen.active_bindings
+                assert "P" not in pilot.app.screen.active_bindings
 
         asyncio.run(_run())
 
@@ -1349,8 +2045,7 @@ class TestHotkeyScoping:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -1361,7 +2056,7 @@ class TestHotkeyScoping:
                 app.refresh_all()
                 await pilot.pause(delay=0.5)
 
-                # Leave focus on the stations table (where 'p' is hidden),
+                # Leave focus on the stations table (where 'P' is hidden),
                 # then switch tabs — the seismograms-tab branch must not
                 # inherit that restriction.
                 station_table = pilot.app.query_one("#project-station-table", DataTable)
@@ -1370,7 +2065,7 @@ class TestHotkeyScoping:
                 await pilot.press("L")  # -> tab-seismograms
                 await pilot.pause()
                 assert app.check_action("open_parameters", ()) is True
-                assert "p" in pilot.app.screen.active_bindings
+                assert "P" in pilot.app.screen.active_bindings
 
         asyncio.run(_run())
 
@@ -1380,8 +2075,7 @@ class TestHotkeyScoping:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -1395,7 +2089,7 @@ class TestHotkeyScoping:
                 await pilot.press("L")  # -> tab-snapshots
                 await pilot.pause()
                 assert app.check_action("open_parameters", ()) is False
-                assert "p" not in pilot.app.screen.active_bindings
+                assert "P" not in pilot.app.screen.active_bindings
 
         asyncio.run(_run())
 
@@ -1440,8 +2134,7 @@ class TestEventSwitcherRetirement:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
 
         async def _run() -> None:
@@ -1503,7 +2196,7 @@ class TestCausalZeroPhaseToggle:
                 modal = InteractiveToolsModal()
                 pilot.app.push_screen(modal)
                 await pilot.pause()
-                # _TOOLS[0] == "phase", causal default True.
+                # _TOOLS[0] == "pick", causal default True.
                 assert modal._causal is True
                 table = modal.query_one("#tools-table", DataTable)
                 # _TOOLS[1] == "window", causal default False.
@@ -1549,16 +2242,15 @@ class TestCausalZeroPhaseToggle:
                 app = cast(AimbatTUI, pilot.app)
                 await _wait_for_iccs_worker(app)
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 app._create_iccs()
                 await _wait_for_iccs_worker(app)
                 assert app._iccs_lifecycle.bound is not None
 
-                # "phase"'s causal default is True; pass the non-default
+                # "pick"'s causal default is True; pass the non-default
                 # value through explicitly.
-                app._run_tool("phase", True, False, False)
+                app._run_tool("pick", True, False, False)
                 await pilot.pause()
 
         asyncio.run(_run())
@@ -1595,8 +2287,7 @@ class TestCausalZeroPhaseToggle:
                 app = cast(AimbatTUI, pilot.app)
                 await _wait_for_iccs_worker(app)
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 app._create_iccs()
                 await _wait_for_iccs_worker(app)
@@ -1608,6 +2299,36 @@ class TestCausalZeroPhaseToggle:
         asyncio.run(_run())
         assert len(calls) == 1
         assert "causal" not in calls[0]
+
+    @pytest.mark.parametrize("tool", sorted(CAUSAL_TOOL_REGISTRY))
+    def test_causal_tools_launch_from_the_modal(
+        self, patched_engine: Engine, monkeypatch: pytest.MonkeyPatch, tool: str
+    ) -> None:
+        """Each causal tool shows the toggle and is launched with its default."""
+        _patch_engine(monkeypatch, patched_engine)
+
+        results: list[ToolLaunchResult | None] = []
+        options: list[str] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                await pilot.pause()
+                modal = InteractiveToolsModal()
+                pilot.app.push_screen(modal, results.append)
+                await pilot.pause()
+                table = modal.query_one("#tools-table", DataTable)
+                table.move_cursor(row=table.get_row_index(tool))
+                await pilot.pause()
+                options.append(str(modal.query_one("#tools-options", Static).render()))
+                await pilot.press("enter")
+                await pilot.pause()
+
+        asyncio.run(_run())
+        assert "zero-phase" in options[0]
+        result = results[0]
+        assert result is not None
+        assert result.tool == tool
+        assert result.causal is CAUSAL_DEFAULTS[tool]
 
     def test_tool_launch_result_causal_is_none_for_non_causal_tools(
         self, patched_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -1671,8 +2392,7 @@ class TestRunToolRebuildsIccs:
                 app = cast(AimbatTUI, pilot.app)
                 await _wait_for_iccs_worker(app)
                 with Session(engine) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 app._create_iccs()
                 await _wait_for_iccs_worker(app)
@@ -1715,8 +2435,7 @@ class TestRunToolRebuildsIccs:
                 app = cast(AimbatTUI, pilot.app)
                 await _wait_for_iccs_worker(app)
                 with Session(loaded_engine_from_file) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
                 app._current_event_id = event.id
                 app._create_iccs()
                 await _wait_for_iccs_worker(app)
@@ -1744,8 +2463,7 @@ class TestToggleSeismogramBoolRefresh:
         _patch_engine(monkeypatch, loaded_engine)
 
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
             seis = session.exec(
                 select(AimbatSeismogram).where(AimbatSeismogram.event_id == event_id)
@@ -1774,7 +2492,7 @@ class TestToggleSeismogramBoolRefresh:
         with Session(loaded_engine) as session:
             refetched = session.get(AimbatSeismogram, seis_id)
             assert refetched is not None
-            assert refetched.parameters.select is False
+            assert refetched.parameters[0].select is False
 
 
 # ===========================================================================
@@ -1844,8 +2562,7 @@ class TestNoteWidgetAutoSave:
                 app = cast(AimbatTUI, pilot.app)
                 await pilot.pause()
                 with Session(loaded_engine) as session:
-                    event = session.exec(select(AimbatEvent)).first()
-                assert event is not None
+                    event = first(session, AimbatEvent)
 
                 note = app.query_one("#project-note", NoteWidget)
                 note.set_entity("event", event.id)
@@ -1869,18 +2586,13 @@ class TestNoteWidgetAutoSave:
 
 
 @pytest.mark.slow
-class TestAddDataAutoSnapshot:
-    """The TUI's own data import (`i`) auto-snapshots the touched event.
+class TestAddData:
+    """The TUI's own data import (`i`)."""
 
-    Regression coverage for the pre-existing CLI/TUI inconsistency: the CLI's
-    `data add` always auto-snapshots, but `action_add_data` used to discard
-    its `add_data_to_project` return value and never snapshot at all.
-    """
-
-    def test_import_creates_snapshot(
+    def test_import_stores_the_picks_and_takes_no_snapshot(
         self, engine: Engine, sac_file_good: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Importing a SAC file via `i` creates an automatic snapshot for its event."""
+        """Importing a SAC file via `i` stores it with its picks, like `data add`."""
         _patch_engine(monkeypatch, engine)
 
         async def _run() -> None:
@@ -1916,12 +2628,83 @@ class TestAddDataAutoSnapshot:
         asyncio.run(_run())
 
         with Session(engine) as session:
-            event = session.exec(select(AimbatEvent)).one()
-            snapshot = session.exec(
-                select(AimbatSnapshot).where(AimbatSnapshot.event_id == event.id)
-            ).one()
-            assert snapshot.automatic is True
-            assert snapshot.comment == "Added 1 seismogram"
+            seismogram = session.exec(select(AimbatSeismogram)).one()
+            assert [pick.phase_name for pick in seismogram.picks] == ["P"]
+            assert not session.exec(select(AimbatSnapshot)).all()
+
+    def test_non_standard_phase_name_is_notified(
+        self,
+        engine: Engine,
+        sac_file_good: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A pick under a name not in the IASPEI list is stored with a warning."""
+        import json
+
+        from aimbat import actions
+        from aimbat.io import DataType
+
+        _patch_engine(monkeypatch, engine)
+        actions.add_data([sac_file_good], DataType.SAC, engine=engine)
+        with Session(engine) as session:
+            seismogram = session.exec(select(AimbatSeismogram)).one()
+            picks = tmp_path / "picks.json"
+            picks.write_text(
+                json.dumps(
+                    [
+                        {
+                            "network": seismogram.station.network,
+                            "station": seismogram.station.name,
+                            "location": seismogram.station.location,
+                            "channel": seismogram.station.channel,
+                            "event_time": seismogram.event.time.isoformat(),
+                            "phase": "Sfoo",
+                            "time": seismogram.begin_time.isoformat(),
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+        notifications: list[tuple[str, str]] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await pilot.pause()
+
+                def fake_push_screen(
+                    screen: object,
+                    callback: Callable[[object], object] | None = None,
+                    **kwargs: object,
+                ) -> None:
+                    assert callback is not None
+                    if isinstance(screen, ActionMenuModal):
+                        callback(DataType.JSON_PICKS.value)
+                    elif isinstance(screen, FileOpen):
+                        callback(picks)
+
+                monkeypatch.setattr(app, "push_screen", fake_push_screen)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, *, severity="information", **kwargs: (
+                        notifications.append((message, severity))
+                    ),
+                )
+                app.action_add_data()
+                await pilot.pause()
+
+        asyncio.run(_run())
+
+        assert (
+            "Phase name 'Sfoo' is not in the IASPEI standard phase list.",
+            "warning",
+        ) in notifications
+        with Session(engine) as session:
+            seismogram = session.exec(select(AimbatSeismogram)).one()
+            assert {pick.phase_name for pick in seismogram.picks} == {"P", "Sfoo"}
 
 
 @pytest.mark.slow
@@ -1969,3 +2752,97 @@ class TestAddDataTypeMenuExcludesUncreatableTypes:
         offered_types = {key for key, _ in captured[0]._actions}
         assert "mseed" not in offered_types
         assert "sac" in offered_types
+
+
+class TestPhaseSelectorOnLabelledData:
+    """The phase picker on testkit's real data with labelled P and pP picks."""
+
+    def test_each_phase_has_its_own_rows_and_instance(
+        self, multi_phase_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = multi_phase_engine_from_file
+        _patch_engine(monkeypatch, engine)
+        with Session(engine) as session:
+            event = session.exec(select(AimbatEvent)).one()
+            event_id = event.id
+            phase_ids = {phase.name: phase.id for phase in event.phases}
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                table = app.query_one("#seismogram-table", DataTable)
+
+                app._select_event(str(event_id))
+                await pilot.pause()
+                assert isinstance(app.screen, PhaseSelectModal)
+                assert [key for key, _ in app.screen._actions] == [
+                    str(phase_ids[name]) for name in ("P", "pP")
+                ]
+
+                # Every member is listed, and only those with a pick are in
+                # the instance.
+                for keys, name, picked in (
+                    (("down", "enter"), "pP", 13),
+                    (("p", "up", "enter"), "P", 14),
+                ):
+                    await pilot.press(*keys)
+                    await _wait_for_iccs_worker(app)
+                    await pilot.pause()
+
+                    assert app._current_phase == (name, "Z")
+                    bound = app._iccs_lifecycle.bound
+                    assert bound is not None
+                    assert bound.phase_id == phase_ids[name]
+                    assert len(bound.iccs.seismograms) == picked
+                    assert table.row_count == 14
+                    bar = str(app.query_one("#event-bar", Static).render())
+                    assert f"|  {name} " in bar
+
+        asyncio.run(_run())
+
+
+class TestPhaseSelectorByComponent:
+    """The phase picker with one phase name on two components."""
+
+    def test_each_component_is_its_own_phase(
+        self, two_component_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = two_component_engine_from_file
+        _patch_engine(monkeypatch, engine)
+        with Session(engine) as session:
+            event = first(session, AimbatEvent)
+            phases = {phase.component: phase for phase in event.phases}
+            rows = len(phases["Z"].seismogram_parameters)
+            event_id = event.id
+            phase_ids = {component: phase.id for component, phase in phases.items()}
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                table = app.query_one("#seismogram-table", DataTable)
+
+                app._select_event(str(event_id))
+                await pilot.pause()
+                assert isinstance(app.screen, PhaseSelectModal)
+                assert [key for key, _ in app.screen._actions] == [
+                    str(phase_ids["T"]),
+                    str(phase_ids["Z"]),
+                ]
+
+                await pilot.press("down", "enter")
+                await _wait_for_iccs_worker(app)
+                await pilot.pause()
+                assert app._current_phase == ("P", "Z")
+                assert table.row_count == rows
+                assert "|  P (Z) " in str(app.query_one("#event-bar", Static).render())
+
+                await pilot.press("p", "up", "enter")
+                await _wait_for_iccs_worker(app)
+                await pilot.pause()
+                assert app._current_phase == ("P", "T")
+                assert table.row_count == rows
+                assert "|  P (T) " in str(app.query_one("#event-bar", Static).render())
+
+        asyncio.run(_run())

@@ -1,7 +1,7 @@
-"""Query, update, and delete AimbatSeismogram records and their processing parameters."""
+"""Query and delete seismograms, and set the processing state of phase members."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, overload
+from typing import Any
 from uuid import UUID
 
 from pandas import Timestamp
@@ -11,15 +11,17 @@ from sqlmodel import Session, col, select
 
 from aimbat.logger import logger
 from aimbat.models import (
-    AimbatEvent,
+    AimbatPhase,
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramParametersBase,
+    AimbatSeismogramParametersRead,
     AimbatSeismogramRead,
 )
 from aimbat.types import SeismogramParameter
 from aimbat.utils import check_field_name_flags, dump_models, rel
 
+from ._phase import initial_picks
 from ._session import flush_deletes
 from ._validity import Validity
 
@@ -27,21 +29,14 @@ __all__ = [
     "delete_seismogram",
     "dump_seismogram_parameter_table",
     "dump_seismogram_table",
-    "get_selected_seismograms",
     "reset_seismogram_parameters",
-    "set_seismogram_parameter",
     "set_seismogram_parameters",
     "set_seismogram_picks",
 ]
 
-type SeismogramParameterBool = Literal[
-    SeismogramParameter.SELECT, SeismogramParameter.FLIP
-]
-type SeismogramParameterTimestamp = Literal[SeismogramParameter.T1]
-
 
 def delete_seismogram(session: Session, seismogram_id: UUID) -> None:
-    """Delete an AimbatSeismogram from the database.
+    """Delete a seismogram, with its initial picks and its parameters in every phase.
 
     Args:
         session: Database session.
@@ -69,7 +64,7 @@ def dump_seismogram_table(
     exclude: set[str] | None = None,
     event_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
-    """Dump the AimbatSeismogram table to json serialisable list of dicts.
+    """Dump the seismograms, as observations, to a json serialisable list of dicts.
 
     Args:
         session: Database session.
@@ -78,8 +73,7 @@ def dump_seismogram_table(
         by_title: Whether to use titles for the field names in the output (only
             applicable when from_read_model is True). Mutually exclusive with by_alias.
         exclude: Set of field names to exclude from the output.
-        event_id: Event ID to filter seismograms by (if none is provided,
-            seismograms for all events are dumped).
+        event_id: Event whose seismograms to dump. All events if `None`.
 
     Returns:
         List of dicts representing the seismograms, built from the read
@@ -93,26 +87,20 @@ def dump_seismogram_table(
 
     check_field_name_flags(by_alias, by_title, from_read_model)
 
+    statement = select(AimbatSeismogram)
     if event_id is not None:
-        statement = select(AimbatSeismogram).where(
-            AimbatSeismogram.event_id == event_id
-        )
-    else:
-        statement = select(AimbatSeismogram)
-
+        statement = statement.where(AimbatSeismogram.event_id == event_id)
     statement = statement.options(
         selectinload(rel(AimbatSeismogram.station)),
         selectinload(rel(AimbatSeismogram.event)),
-        selectinload(rel(AimbatSeismogram.parameters)),
-        selectinload(rel(AimbatSeismogram.quality)),
+        selectinload(rel(AimbatSeismogram.picks)),
     )
 
     seismograms = session.exec(statement).all()
 
     if from_read_model:
-        validity = Validity.read(session, event_id)
         seismogram_reads = [
-            AimbatSeismogramRead.from_seismogram(s, validity, session=session)
+            AimbatSeismogramRead.from_seismogram(s, session=session)
             for s in seismograms
         ]
         return dump_models(
@@ -128,320 +116,201 @@ def dump_seismogram_table(
     )
 
 
-def reset_seismogram_parameters(session: Session, seismogram_id: UUID) -> None:
-    """Reset an AimbatSeismogram's parameters to their default values.
-
-    All fields defined on AimbatSeismogramParametersBase are reset to the
-    values produced by a fresh default instance, so newly added fields are
-    picked up automatically. This includes `t1`, so a manual pick is
-    discarded along with `select` and `flip`.
-
-    Args:
-        session: Database session.
-        seismogram_id: ID of seismogram to reset parameters for.
+def _members(
+    session: Session, phase_id: UUID, seismogram_ids: Sequence[UUID]
+) -> list[AimbatSeismogramParameters]:
+    """The seismogram parameters of the given members of a phase.
 
     Raises:
-        NoResultFound: If no seismogram with the given ID is found.
+        NoResultFound: If the phase does not exist, or a seismogram is not
+            one of its members.
     """
-
-    logger.info(f"Resetting parameters for seismogram {seismogram_id}.")
-
-    seismogram = session.exec(
-        select(AimbatSeismogram)
-        .where(AimbatSeismogram.id == seismogram_id)
-        .options(
-            selectinload(rel(AimbatSeismogram.parameters)),
-            selectinload(rel(AimbatSeismogram.event)).options(
-                selectinload(rel(AimbatEvent.parameters)),
-                selectinload(rel(AimbatEvent.seismograms)).selectinload(
-                    rel(AimbatSeismogram.parameters)
-                ),
-            ),
+    if session.get(AimbatPhase, phase_id) is None:
+        raise NoResultFound(f"No AimbatPhase found with {phase_id=}")
+    ids = list(dict.fromkeys(seismogram_ids))
+    members = session.exec(
+        select(AimbatSeismogramParameters)
+        .where(col(AimbatSeismogramParameters.phase_id) == phase_id)
+        .where(col(AimbatSeismogramParameters.seismogram_id).in_(ids))
+    ).all()
+    found = {member.seismogram_id for member in members}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise NoResultFound(
+            f"Not a member of phase {phase_id}: " + ", ".join(map(str, missing))
         )
-    ).one_or_none()
-    if seismogram is None:
-        raise NoResultFound(f"No AimbatSeismogram found with {seismogram_id=}")
-
-    from ._snapshot import resync_quality
-
-    defaults = AimbatSeismogramParametersBase()
-    for field_name in AimbatSeismogramParametersBase.model_fields:
-        setattr(seismogram.parameters, field_name, getattr(defaults, field_name))
-    session.add(seismogram)
-    resync_quality(session, seismogram.event)
+    return list(members)
 
 
-@overload
-def set_seismogram_parameter(
+def _update_members(
     session: Session,
-    seismogram_id: UUID,
-    name: SeismogramParameterBool,
-    value: bool | str,
-) -> None: ...
-
-
-@overload
-def set_seismogram_parameter(
-    session: Session,
-    seismogram_id: UUID,
-    name: SeismogramParameterTimestamp,
-    value: Timestamp,
-) -> None: ...
-
-
-@overload
-def set_seismogram_parameter(
-    session: Session,
-    seismogram_id: UUID,
-    name: SeismogramParameter,
-    value: Timestamp | bool | str,
-) -> None: ...
-
-
-def set_seismogram_parameter(
-    session: Session,
-    seismogram_id: UUID,
-    name: SeismogramParameter,
-    value: Timestamp | bool | str,
+    phase_id: UUID,
+    updates: Mapping[UUID, Mapping[str, Timestamp | bool | str | None]],
 ) -> None:
-    """Set parameter value for an AimbatSeismogram instance.
-
-    Args:
-        session: Database session
-        seismogram_id: Seismogram id.
-        name: Name of the parameter.
-        value: Value to set parameter to.
-
-    Raises:
-        ValueError: If no seismogram with the given ID is found.
-        ValidationError: If `value` fails Pydantic validation for `name`.
-    """
-    from ._snapshot import resync_quality
-
-    logger.debug(
-        f"Setting seismogram {name=} to {value=} in seismogram {seismogram_id=}."
-    )
-
-    seismogram = session.exec(
-        select(AimbatSeismogram)
-        .where(AimbatSeismogram.id == seismogram_id)
-        .options(
-            selectinload(rel(AimbatSeismogram.parameters)),
-            selectinload(rel(AimbatSeismogram.event)).options(
-                selectinload(rel(AimbatEvent.parameters)),
-                selectinload(rel(AimbatEvent.seismograms)).selectinload(
-                    rel(AimbatSeismogram.parameters)
-                ),
+    """Apply per-member parameter updates after validating all of them."""
+    members = _members(session, phase_id, list(updates))
+    validated = [
+        (
+            member,
+            AimbatSeismogramParametersBase.model_validate(
+                member, update=dict(updates[member.seismogram_id])
             ),
         )
-    ).one_or_none()
-    if seismogram is None:
-        raise ValueError(f"No AimbatSeismogram found with {seismogram_id=}")
-
-    parameters = AimbatSeismogramParametersBase.model_validate(
-        seismogram.parameters, update={name: value}
-    )
-    setattr(seismogram.parameters, name, getattr(parameters, name))
-    session.add(seismogram)
-    resync_quality(session, seismogram.event)
+        for member in members
+        if updates[member.seismogram_id]
+    ]
+    for member, parameters in validated:
+        for name in updates[member.seismogram_id]:
+            setattr(member, name, getattr(parameters, name))
+        session.add(member)
+    session.flush()
 
 
 def set_seismogram_parameters(
     session: Session,
+    phase_id: UUID,
     seismogram_ids: Sequence[UUID],
     values: Mapping[SeismogramParameter, Timestamp | bool | str],
 ) -> None:
-    """Set the same parameter values on several seismograms at once.
+    """Set the same parameter values on several members of a phase at once.
 
-    Every seismogram and value is checked before anything changes, so an
-    unknown ID or an invalid value leaves all seismograms as they were. The
-    seismograms may belong to different events.
+    Every member and value is checked before anything changes, so an unknown
+    ID or an invalid value leaves all members as they were.
 
     Args:
         session: Database session.
-        seismogram_ids: IDs of the seismograms to update. Duplicates are
+        phase_id: Phase of the members.
+        seismogram_ids: Seismograms of the members to update. Duplicates are
             ignored. An empty sequence is a no-op.
         values: New value for each parameter, keyed by parameter name. An
             empty mapping is a no-op.
 
     Raises:
-        NoResultFound: If any of the IDs is not a seismogram.
+        NoResultFound: If the phase does not exist, or a seismogram is not one
+            of its members.
         ValidationError: If any value fails Pydantic validation.
     """
     updates = {str(name): value for name, value in values.items()}
-    logger.debug(f"Setting {updates} for {len(seismogram_ids)} seismogram(s).")
-    _update_seismograms(session, dict.fromkeys(seismogram_ids, updates))
+    logger.debug(
+        f"Setting {updates} for {len(seismogram_ids)} member(s) of phase {phase_id}."
+    )
+    _update_members(session, phase_id, dict.fromkeys(seismogram_ids, updates))
 
 
-def set_seismogram_picks(session: Session, picks: Mapping[UUID, Timestamp]) -> None:
-    """Set the refined pick (`t1`) of several seismograms, each to its own value.
+def set_seismogram_picks(
+    session: Session, phase_id: UUID, picks: Mapping[UUID, Timestamp]
+) -> None:
+    """Set the refined pick of several members of a phase, each to its own value.
 
-    Every seismogram and pick is checked before anything changes, so an
-    unknown ID or an invalid pick leaves all seismograms as they were. The
-    seismograms may belong to different events.
+    Every member and pick is checked before anything changes, so an unknown
+    ID or an invalid pick leaves all members as they were.
 
     Args:
         session: Database session.
-        picks: New refined pick for each seismogram, keyed by seismogram ID.
-            An empty mapping is a no-op.
+        phase_id: Phase of the members.
+        picks: New refined pick, keyed by seismogram ID. An empty mapping is
+            a no-op.
 
     Raises:
-        NoResultFound: If any of the IDs is not a seismogram.
+        NoResultFound: If the phase does not exist, or a seismogram is not one
+            of its members.
         ValidationError: If any pick fails Pydantic validation.
     """
-    logger.debug(f"Setting t1 for {len(picks)} seismogram(s).")
-    _update_seismograms(
+    logger.debug(f"Setting refined picks of {len(picks)} member(s).")
+    _update_members(
         session,
+        phase_id,
         {
-            seismogram_id: {str(SeismogramParameter.T1): pick}
+            seismogram_id: {str(SeismogramParameter.REFINED_PICK): pick}
             for seismogram_id, pick in picks.items()
         },
     )
 
 
-def _update_seismograms(
-    session: Session, updates: Mapping[UUID, Mapping[str, Timestamp | bool | str]]
+def reset_seismogram_parameters(
+    session: Session, phase_id: UUID, seismogram_ids: Sequence[UUID]
 ) -> None:
-    """Apply per-seismogram parameter updates after validating all of them."""
-    from ._snapshot import resync_quality
+    """Reset the parameters of members of a phase to their default values.
 
-    ids = list(updates)
-
-    seismograms = session.exec(
-        select(AimbatSeismogram)
-        .where(col(AimbatSeismogram.id).in_(ids))
-        .options(
-            selectinload(rel(AimbatSeismogram.parameters)),
-            selectinload(rel(AimbatSeismogram.event)).options(
-                selectinload(rel(AimbatEvent.parameters)),
-                selectinload(rel(AimbatEvent.seismograms)).selectinload(
-                    rel(AimbatSeismogram.parameters)
-                ),
-            ),
-        )
-    ).all()
-    found = {seismogram.id for seismogram in seismograms}
-    missing = [i for i in ids if i not in found]
-    if missing:
-        raise NoResultFound(
-            "No AimbatSeismogram found with ID(s): " + ", ".join(map(str, missing))
-        )
-
-    seismograms = [s for s in seismograms if updates[s.id]]
-    if not seismograms:
-        return
-
-    validated = [
-        (
-            seismogram,
-            AimbatSeismogramParametersBase.model_validate(
-                seismogram.parameters, update=dict(updates[seismogram.id])
-            ),
-        )
-        for seismogram in seismograms
-    ]
-    for seismogram, parameters in validated:
-        for name in updates[seismogram.id]:
-            setattr(seismogram.parameters, name, getattr(parameters, name))
-        session.add(seismogram)
-
-    events = {seismogram.event.id: seismogram.event for seismogram in seismograms}
-    for event in events.values():
-        resync_quality(session, event)
-
-
-def get_selected_seismograms(
-    session: Session, event_id: UUID | None = None, all_events: bool = False
-) -> Sequence[AimbatSeismogram]:
-    """Get the selected seismograms for the given event.
-
-    A selected seismogram is one whose `select` parameter is set, i.e. one
-    that is included in the ICCS stack and, by default, in MCCC.
+    Every field of `AimbatSeismogramParametersBase` is reset, the refined
+    pick included.
 
     Args:
         session: Database session.
-        event_id: Event ID to get seismograms for (only used when all_events is False).
-        all_events: Get the selected seismograms for all events.
-
-    Returns:
-        Selected seismograms.
+        phase_id: Phase of the members.
+        seismogram_ids: Seismograms of the members to reset.
 
     Raises:
-        ValueError: If `all_events` is False and `event_id` is not given.
+        NoResultFound: If the phase does not exist, or a seismogram is not one
+            of its members.
     """
-
-    if all_events is True:
-        logger.debug("Selecting seismograms for all events.")
-        statement = (
-            select(AimbatSeismogram)
-            .join(AimbatSeismogramParameters)
-            .where(col(AimbatSeismogramParameters.select).is_(True))
-        )
-    else:
-        if event_id is None:
-            raise ValueError("An event must be provided when all_events is False.")
-        logger.debug(f"Selecting seismograms for event {event_id} only.")
-        statement = (
-            select(AimbatSeismogram)
-            .join(AimbatSeismogramParameters)
-            .where(col(AimbatSeismogramParameters.select).is_(True))
-            .where(AimbatSeismogram.event_id == event_id)
-        )
-
-    statement = statement.options(
-        selectinload(rel(AimbatSeismogram.station)),
-        selectinload(rel(AimbatSeismogram.event)),
-        selectinload(rel(AimbatSeismogram.parameters)),
-        selectinload(rel(AimbatSeismogram.quality)),
-    )
-    seismograms = session.exec(statement).all()
-
-    logger.debug(f"Found {len(seismograms)} selected seismograms.")
-
-    return seismograms
+    logger.info(f"Resetting parameters of {len(seismogram_ids)} member(s).")
+    defaults = AimbatSeismogramParametersBase().model_dump()
+    _update_members(session, phase_id, dict.fromkeys(seismogram_ids, defaults))
 
 
 def dump_seismogram_parameter_table(
     session: Session,
+    phase_id: UUID,
+    from_read_model: bool = False,
     by_alias: bool = False,
     by_title: bool = False,
     exclude: set[str] | None = None,
-    event_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
-    """Dump the seismogram parameter table data to json serialisable list of dicts.
+    """Dump the members of a phase to a json serialisable list of dicts.
 
     Args:
         session: Database session.
+        phase_id: Phase whose members to dump.
+        from_read_model: Whether to dump from the read model (True) or the ORM model.
         by_alias: Whether to use serialisation aliases for the field names in the output.
-        by_title: Whether to use titles for the field names in the output.
+        by_title: Whether to use titles for the field names in the output (only
+            applicable when from_read_model is True). Mutually exclusive with by_alias.
         exclude: Set of field names to exclude from the output.
-        event_id: Event ID to filter seismogram parameters by (if none is provided,
-            all seismogram parameters for all events are dumped).
 
     Returns:
-        list of dicts representing the seismogram parameters.
+        List of dicts, one per member.
 
     Raises:
+        NoResultFound: If the phase does not exist.
         ValueError: If both `by_alias` and `by_title` are True.
+        ValueError: If `by_title` is True but `from_read_model` is False.
     """
-    logger.debug("Dumping AimbatSeismogramParameters table to json.")
+    logger.debug(f"Dumping the members of phase {phase_id} to json.")
 
-    check_field_name_flags(by_alias, by_title)
+    check_field_name_flags(by_alias, by_title, from_read_model)
 
-    if event_id is not None:
-        statement = (
-            select(AimbatSeismogramParameters)
-            .join(AimbatSeismogram)
-            .where(AimbatSeismogram.event_id == event_id)
+    phase = session.get(AimbatPhase, phase_id)
+    if phase is None:
+        raise NoResultFound(f"No AimbatPhase found with {phase_id=}")
+
+    members = session.exec(
+        select(AimbatSeismogramParameters)
+        .where(AimbatSeismogramParameters.phase_id == phase_id)
+        .options(
+            selectinload(rel(AimbatSeismogramParameters.seismogram)).selectinload(
+                rel(AimbatSeismogram.station)
+            ),
+            selectinload(rel(AimbatSeismogramParameters.quality)),
         )
-    else:
-        statement = select(AimbatSeismogramParameters)
+    ).all()
 
-    parameters = session.exec(statement).all()
+    if not from_read_model:
+        return dump_models(
+            members, AimbatSeismogramParameters, by_alias=by_alias, exclude=exclude
+        )
 
+    validity = Validity.read(session, phase_id)
+    picks = initial_picks(session, phase)
+    reads = [
+        AimbatSeismogramParametersRead.from_parameters(
+            member, picks.get(member.seismogram_id), validity, session=session
+        )
+        for member in members
+    ]
     return dump_models(
-        parameters,
-        AimbatSeismogramParameters,
+        reads,
+        AimbatSeismogramParametersRead,
         by_alias=by_alias,
         by_title=by_title,
         exclude=exclude,

@@ -5,28 +5,30 @@ Each class in this module corresponds to a table in the SQLite project database
 and is built on [SQLModel](https://sqlmodel.tiangolo.com), which combines
 SQLAlchemy (for database access) with Pydantic (for validation).
 
-The main classes and their relationships are:
+Observations, brought in by import:
 
-- `AimbatEvent` — a seismic event.
-- `AimbatStation` — a seismic recording station.
-- `AimbatSeismogram` — links an `AimbatEvent` to an `AimbatStation` and holds
-  the timing metadata (`begin_time`, `delta`, `t0`). Waveform data are accessed
-  via the associated `AimbatDataSource`.
-- `AimbatDataSource` — identifies the logical source of the waveform data for a
-  seismogram and its type (e.g. SAC).
-- `AimbatEventParameters` — processing parameters shared across all seismograms
-  of an event (window bounds, bandpass filter settings, MCCC settings, etc.).
-- `AimbatSeismogramParameters` — per-seismogram processing parameters
-  (`flip`, `select`, working pick `t1`).
-- `AimbatSnapshot` — captures a point-in-time copy of event and seismogram
-  parameters via `AimbatEventParametersSnapshot` and
-  `AimbatSeismogramParametersSnapshot`, enabling rollback and comparison.
-- `AimbatEventQuality` / `AimbatSeismogramQuality` — live quality metrics updated
-  during processing; `AimbatSeismogramQuality` stores the ICCS cross-correlation
-  coefficient `iccs_cc` and MCCC per-seismogram metrics; `AimbatEventQuality`
-  stores the MCCC global RMSE.
-- `AimbatEventQualitySnapshot` / `AimbatSeismogramQualitySnapshot` — point-in-time
-  copies of quality metrics captured alongside parameter snapshots.
+- `AimbatEvent`: a seismic event.
+- `AimbatStation`: one recording channel of a station.
+- `AimbatSeismogram`: one recording of one event at one station, with its
+  timing metadata (`begin_time`, `delta`). Waveform data are accessed via the
+  associated `AimbatDataSource`.
+- `AimbatDataSource`: the logical source of a seismogram's waveform and its
+  type (e.g. SAC).
+- `AimbatPick`: the initial pick of one phase on one seismogram.
+
+Processing decisions and state:
+
+- `AimbatPhase`: one phase of one event on one component, the unit of
+  processing. Its members are the seismograms of its event on its component.
+- `AimbatPhaseParameters`: processing parameters shared by the members of a
+  phase (window bounds, bandpass filter, MCCC settings, etc.).
+- `AimbatSeismogramParameters`: the processing state of one member (`flip`,
+  `select`, `refined_pick`).
+- `AimbatPhaseQuality` and `AimbatSeismogramQuality`: live quality metrics,
+  each stored with the fingerprint of the parameters it was computed from.
+- `AimbatSnapshot`: a point-in-time copy of a phase's processing state, held
+  in `AimbatPhaseParametersSnapshot`, `AimbatPhaseQualitySnapshot`,
+  `AimbatSeismogramParametersSnapshot` and `AimbatSeismogramQualitySnapshot`.
 """
 
 from .._utils import export_module_names

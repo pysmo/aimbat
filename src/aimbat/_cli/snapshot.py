@@ -1,13 +1,14 @@
-"""View and manage snapshots of processing parameters.
+"""View and manage snapshots of the processing state of phases.
 
-A snapshot captures the current event and seismogram processing parameters
-(e.g. time window, bandpass filter, picks) so they can be restored later.
-Use `snapshot create` before making experimental changes, and `snapshot rollback`
-to undo them if needed.
+A snapshot captures the parameters of a phase (e.g. time window, bandpass
+filter), the processing state of its members (e.g. refined picks), and their
+quality, so they can be restored later. Initial picks are observations and
+are not captured. `snapshot create` records a checkpoint before experimental
+changes, and `snapshot rollback` undoes them.
 """
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID
 
 from cyclopts import App, Parameter, validators
@@ -19,11 +20,9 @@ from .common import (
     DebugParameter,
     IccsPlotParameters,
     JsonDumpParameters,
+    PhaseDebugParameters,
     TableParameters,
     confirm_or_abort,
-    event_parameter,
-    event_parameter_is_all,
-    event_parameter_with_all,
     handle_issues,
     id_label,
     id_parameter,
@@ -48,23 +47,23 @@ app.command(_quality)
 @app.command(name="create")
 @handle_issues
 def cli_snapshot_create(
-    event_id: Annotated[UUID, event_parameter()],
     comment: str | None = None,
     *,
-    _: DebugParameter = DebugParameter(),
+    phase_parameters: PhaseDebugParameters,
 ) -> None:
-    """Create a new snapshot of current processing parameters.
+    """Create a new snapshot of the processing state of a phase.
 
-    Saves the current event and seismogram parameters for an event so
-    they can be restored later with `snapshot rollback`.
+    Saves the current parameters of the phase and the processing state and
+    quality of its members, so they can be restored later with `snapshot
+    rollback`.
 
     Args:
-        event_id: UUID (or unique prefix) of the event to snapshot.
         comment: Optional description to help identify this snapshot later.
+        phase_parameters: Event, phase and debug mode.
     """
     from aimbat.actions import create_snapshot
 
-    create_snapshot(event_id, comment)
+    create_snapshot(phase_parameters.phase_id(), comment)
 
 
 @app.command(name="rollback")
@@ -80,16 +79,15 @@ def cli_snapshot_rollback(
     *,
     confirm: ConfirmParameters = ConfirmParameters(),
 ) -> None:
-    """Restore saved parameters from a snapshot as the current live values.
+    """Restore the processing state recorded in a snapshot.
 
-    Overwrites the current event and per-seismogram parameters for the event
-    with those recorded in the snapshot. Any ICCS runs or parameter changes
-    made after the snapshot was taken are undone. The snapshot itself is not
-    deleted, so you can roll back to it again.
-
-    If the snapshot has MCCC quality data, the live quality metrics are also
-    restored from the best matching snapshot (same parameter hash, most recent
-    MCCC run).
+    Overwrites the parameters of the snapshot's phase, and the processing
+    state and quality of each member recorded in it, with the recorded
+    values. ICCS runs and parameter changes made after the snapshot was taken
+    are undone. Members added since keep their current values. The restored
+    quality counts as valid only while it matches the current parameters and
+    initial picks. The snapshot itself is kept, so it can be rolled back to
+    again.
     """
     from aimbat.actions import rollback_to_snapshot
 
@@ -114,8 +112,8 @@ def cli_snapshot_delete(
 ) -> None:
     """Delete an existing snapshot.
 
-    Only removes the snapshot's frozen parameter and quality records;
-    current event and seismogram data are unaffected.
+    Only removes the snapshot's frozen parameter and quality records. The
+    live processing state is unaffected.
     """
     from aimbat.actions import delete_snapshots
 
@@ -134,8 +132,8 @@ def cli_snapshot_dump(
     from sqlmodel import Session
 
     from aimbat.core import (
-        dump_event_parameter_snapshot_table,
-        dump_event_quality_snapshot_table,
+        dump_phase_parameter_snapshot_table,
+        dump_phase_quality_snapshot_table,
         dump_seismogram_parameter_snapshot_table,
         dump_seismogram_quality_snapshot_table,
         dump_snapshot_table,
@@ -147,13 +145,13 @@ def cli_snapshot_dump(
             "snapshots": dump_snapshot_table(
                 session, by_alias=dump_parameters.by_alias
             ),
-            "event_parameters": dump_event_parameter_snapshot_table(
+            "phase_parameters": dump_phase_parameter_snapshot_table(
                 session, by_alias=dump_parameters.by_alias
             ),
             "seismogram_parameters": dump_seismogram_parameter_snapshot_table(
                 session, by_alias=dump_parameters.by_alias
             ),
-            "event_quality": dump_event_quality_snapshot_table(
+            "phase_quality": dump_phase_quality_snapshot_table(
                 session, by_alias=dump_parameters.by_alias
             ),
             "seismogram_quality": dump_seismogram_quality_snapshot_table(
@@ -166,53 +164,33 @@ def cli_snapshot_dump(
 @app.command(name="list")
 @handle_issues
 def cli_snapshot_list(
-    event_id: Annotated[UUID | Literal["all"], event_parameter_with_all()],
     *,
-    table_parameters: TableParameters = TableParameters(),
+    phase_parameters: PhaseDebugParameters,
+    raw: Annotated[bool, Parameter(help="Print the table unformatted.")] = False,
 ) -> None:
-    """Print information on the snapshots for an event."""
+    """Print information on the snapshots of a phase."""
     from sqlmodel import Session
 
-    from aimbat.core import dump_snapshot_table, resolve_event
+    from aimbat.core import dump_snapshot_table
     from aimbat.db import engine
-    from aimbat.logger import logger
-    from aimbat.models import AimbatSnapshotRead
-    from aimbat.utils import uuid_shortener
+    from aimbat.models import AimbatPhase, AimbatSnapshotRead, phase_label
 
     from .common import json_to_table
 
-    if raw := table_parameters.raw:
-        exclude = {"short_id", "short_event_id"}
-    else:
-        exclude = {"id", "event_id"}
+    exclude = {"short_id", "phase_id", "short_phase_id"} if raw else {"id"}
+    exclude |= {"phase_id", "short_phase_id"}
+    phase_id = phase_parameters.phase_id()
 
     with Session(engine) as session:
-        logger.info("Printing AIMBAT snapshots table.")
-
-        if event_parameter_is_all(event_id):
-            event = None
-            title = "AIMBAT snapshots for all events"
-        else:
-            event = resolve_event(session, event_id)
-            if raw:
-                time = event.time.isoformat()
-                id = str(event.id)
-                exclude.add("event_id")
-            else:
-                time = event.time.strftime("%Y-%m-%d %H:%M:%S")
-                id = uuid_shortener(session, event)
-                exclude.add("short_event_id")
-            title = f"AIMBAT snapshots for event {time} (ID={id})"
-
-        snapshot_data = dump_snapshot_table(
-            session,
-            from_read_model=True,
-            event_id=event.id if event else None,
-            exclude=exclude,
-        )
-
+        phase = session.get_one(AimbatPhase, phase_id)
+        title = f"Snapshots of phase {phase_label(phase.name, phase.component)}"
         json_to_table(
-            data=snapshot_data, model=AimbatSnapshotRead, title=title, raw=raw
+            data=dump_snapshot_table(
+                session, from_read_model=True, phase_id=phase_id, exclude=exclude
+            ),
+            model=AimbatSnapshotRead,
+            title=title,
+            raw=raw,
         )
 
 
@@ -269,11 +247,11 @@ def cli_snapshot_details(
     *,
     table_parameters: TableParameters = TableParameters(),
 ) -> None:
-    """Print information on the event parameters saved in a snapshot."""
+    """Print the phase parameters saved in a snapshot."""
     from sqlmodel import Session
 
     from aimbat.db import engine
-    from aimbat.models import AimbatEventParametersSnapshot
+    from aimbat.models import AimbatPhaseParametersSnapshot
 
     from .common import json_to_table
 
@@ -287,15 +265,15 @@ def cli_snapshot_details(
 
         raw = table_parameters.raw
         label = id_label(session, AimbatSnapshot, snapshot.id, raw=raw)
-        title = f"Saved event parameters in snapshot: {label}"
+        title = f"Saved phase parameters in snapshot: {label}"
 
-        parameters_snapshot = snapshot.event_parameters_snapshot
+        parameters_snapshot = snapshot.phase_parameters_snapshot
 
         json_to_table(
             data=parameters_snapshot.model_dump(
-                mode="json", exclude={"id", "snapshot_id", "parameters_id"}
+                mode="json", exclude={"id", "snapshot_id"}
             ),
-            model=AimbatEventParametersSnapshot,
+            model=AimbatPhaseParametersSnapshot,
             title=title,
             key_header="Parameter",
         )
@@ -318,39 +296,34 @@ def cli_snapshot_quality_dump(
 @_quality.command(name="list")
 @handle_issues
 def cli_snapshot_quality_list(
-    event_id: Annotated[UUID | Literal["all"], event_parameter_with_all()],
     *,
-    table_parameters: TableParameters = TableParameters(),
+    phase_parameters: PhaseDebugParameters,
+    raw: Annotated[bool, Parameter(help="Print the table unformatted.")] = False,
 ) -> None:
-    """Show aggregated quality statistics for snapshots of an event or all events.
+    """Show aggregated quality statistics for the snapshots of a phase.
 
     Displays ICCS and MCCC quality metrics (means, SEMs, RMSE) from the frozen
-    quality records of each snapshot.
+    quality records of each snapshot, as they were frozen.
     """
     from sqlmodel import Session
 
-    from aimbat.core import dump_snapshot_quality_table, resolve_event
+    from aimbat.core import dump_snapshot_quality_table
     from aimbat.db import engine
-    from aimbat.models import AimbatEvent
+    from aimbat.models import AimbatPhase, phase_label
 
-    raw = table_parameters.raw
-
+    phase_id = phase_parameters.phase_id()
     with Session(engine) as session:
-        if event_parameter_is_all(event_id):
-            title, filter_id = "Quality statistics for all snapshots", None
-        else:
-            event = resolve_event(session, event_id)
-            label = id_label(session, AimbatEvent, event.id, raw=raw)
-            title = f"Quality statistics for snapshots of event: {label}"
-            filter_id = event.id
-
+        phase = session.get_one(AimbatPhase, phase_id)
+        title = "Quality statistics for snapshots of phase " + phase_label(
+            phase.name, phase.component
+        )
         print_quality_table(
             session,
             dump_snapshot_quality_table,
             title=title,
-            filter_id=filter_id,
-            id_field="event_id",
-            id_columns={"event_id": AimbatEvent, "snapshot_id": AimbatSnapshot},
+            filter_id=phase_id,
+            id_field="phase_id",
+            id_columns={"snapshot_id": AimbatSnapshot},
             raw=raw,
         )
 
@@ -377,10 +350,11 @@ def cli_snapshot_results(
     ] = False,
     dump_parameters: JsonDumpParameters = JsonDumpParameters(),
 ) -> None:
-    """Export per-seismogram MCCC results from a snapshot as JSON.
+    """Export the per-member MCCC results of a snapshot as JSON.
 
-    Each row contains the frozen pick time (T1), ICCS correlation coefficient,
-    per-seismogram MCCC quality metrics, and the event-level MCCC RMSE.
+    Each row contains the frozen refined pick, ICCS correlation coefficient,
+    and MCCC quality metrics of one member. The envelope holds the event, the
+    phase and its MCCC RMSE.
 
     Results are printed to stdout unless `--output` is given, in which case
     they are written to the specified file.

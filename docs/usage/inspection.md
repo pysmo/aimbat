@@ -13,8 +13,9 @@ Two views help.
 
 A record section: every seismogram for one event, sorted by epicentral distance,
 with absolute time on the x-axis. Coherent arrivals show as a roughly linear
-moveout across the traces. A dashed line marks each trace's initial pick (`t0`)
-and, once set, a solid line marks the working pick (`t1`).
+moveout across the traces. A short vertical line on each trace marks each of its
+initial picks. The view covers every seismogram of the event, on every
+component, and does not depend on a phase.
 
 === "CLI"
 
@@ -65,10 +66,10 @@ Look for:
 ## By station
 
 Every seismogram recorded at one station across all events in the project,
-aligned on the working pick (`t1`, or `t0` if not yet set) and stacked
-vertically in pick order. The `t0` and `t1` picks are marked as in the event
-view. Useful for telling whether a station is consistently problematic or the
-issue is isolated to one event.
+stacked vertically in order of event time, with time since the event origin on
+the x-axis. The initial picks are marked as in the event view. Useful for
+telling whether a station is consistently problematic or the issue is isolated
+to one event.
 
 === "CLI"
 
@@ -114,22 +115,19 @@ Both plots apply the same in-memory preprocessing before display. The files are
 never modified.
 
 1. **Detrend.** Remove the mean and linear trend.
-2. **Bandpass filter** *(optional)*. Applied only if `bandpass_apply` is enabled
-    in the event parameters, using that event's `bandpass_fmin` /
-    `bandpass_fmax`. Off by default, so inspection shows the waveforms as
-    imported. Data pre-filtered before import can be inspected with it left
-    off.
-3. **Resample.** To a common 10 Hz for consistent display.
-4. **Normalise.** Each trace to unit amplitude, so shapes are comparable
+2. **Resample.** To a common 10 Hz for consistent display.
+3. **Normalise.** Each trace to unit amplitude, so shapes are comparable
     regardless of gain.
 
-Because the filter follows the current event parameters, the plots change with
-it. Inspecting both filtered and unfiltered helps separate noise from signal.
+No filter is applied, since filters are parameters of a phase and these views
+show the waveforms as imported. The filtered waveforms of a phase are seen in
+its stack and matrix image. See [The ICCS Stack](iccs-stack.md).
 
 ## Excluding bad data
 
-Excluding a seismogram from processing means deleting it: see
-[Removing data](data.md#removing-data). The file on disk is unaffected.
+A seismogram is excluded from one phase by deselecting it (`select = False`),
+and from the project by deleting it: see [Removing data](data.md#removing-data).
+The file on disk is unaffected.
 
 Deletion is for the obvious cases above; autoselect handles the rest via
 `min_cc`.
