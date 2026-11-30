@@ -84,7 +84,7 @@ class TestPick:
         self, loaded_engine: Engine, cli: _Cli, cli_json: _CliJson
     ) -> None:
         before = _pick_ids(cli_json)
-        with pytest.raises((SystemExit, NoResultFound)):
+        with pytest.raises(NoResultFound):
             cli(f"pick delete {uuid.uuid4()} --yes")
         assert _pick_ids(cli_json) == before
 

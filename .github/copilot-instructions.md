@@ -17,16 +17,13 @@ uv run ruff format .               # format code (replaces black)
 # Type checking
 make mypy                          # uv run pytest --mypy -m mypy src tests
 
-# Run the tests in parallel (includes mypy + matplotlib comparison)
+# Run the tests in parallel (includes mypy)
 make tests                         # skips tests marked slow
 make tests-full                    # all tests, including slow functional ones
 
 # Run a single test file or test
 uv run pytest tests/unit/test_foo.py
 uv run pytest tests/unit/test_foo.py::test_specific_function
-
-# Regenerate matplotlib baseline images (then manually move to test directories)
-make test-figs
 ```
 
 Configuration: `pyproject.toml` (pytest, mypy, ruff, coverage). Tests run against Python 3.13–3.15 in CI via tox.
@@ -127,14 +124,12 @@ Settings live in `_config.py` as a `pydantic-settings` class. All settings can b
 ### Testing
 
 - **Each test gets a fresh in-memory SQLite database** via the `engine` fixture in `tests/conftest.py`; never share state between tests
-- **UUID generation is seeded** (`random.Random(42)`) in tests via `mock_uuid4` autouse fixture — do not rely on random UUIDs in assertions
 - Override a setting with `monkeypatch.setattr(aimbat.settings, "<name>", value)`
 - `loaded_engine` / `loaded_session` give a project with the multi-event test data already ingested (built once per worker and copied)
 - Test data come from testkit (`testkit.fixtures`), including two-phase and three-component events; use `tmp_path_factory` copies to avoid mutating them
 - Mirror `src/aimbat/` directory structure under `tests/` (e.g. `tests/unit/core/`, `tests/unit/models/`)
-- Matplotlib comparison tests use `--mpl` flag; baseline images live in `baseline/`
 - Tests run in parallel with pytest-xdist; subprocess-based functional tests are marked `slow`
-- Behaviour is tested against `aimbat.actions` (`tests/integration/actions/`); CLI tests cover argument parsing and wiring
+- Most rules of an operation are tested against its `core` function. `tests/integration/actions/` covers what an action adds: one transaction per call, all-or-nothing handling of ID lists, and results that remain usable after the session closes. CLI tests cover argument parsing and the wiring to the action or read behind each command, not the behaviour itself
 
 ### CLI Pattern
 

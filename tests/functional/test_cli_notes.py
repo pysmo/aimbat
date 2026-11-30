@@ -108,9 +108,9 @@ class TestNoteCommands:
         cli(f"snapshot create --event-id {event_id}")
         missing = uuid.uuid4()
 
-        # Debug mode lets the error through as itself; otherwise `handle_issues`
-        # turns it into a styled panel and a non-zero exit.
-        with pytest.raises((SystemExit, NoResultFound)):
+        # Tests run at DEBUG level, so `handle_issues` re-raises the error
+        # instead of printing a panel and exiting.
+        with pytest.raises(NoResultFound):
             cli(f"{target} note read {missing}")
-        with pytest.raises((SystemExit, NoResultFound)):
+        with pytest.raises(NoResultFound):
             cli(f"{target} note edit {missing}")

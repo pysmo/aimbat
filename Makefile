@@ -1,6 +1,6 @@
 .PHONY: help check-uv \
 	build check-migrations check-wheel clean docs format format-check lint \
-	live-docs mypy python sync test-figs tests tests-full upgrade
+	live-docs mypy python sync tests tests-full upgrade
 
 ifeq ($(OS),Windows_NT)
   UV_VERSION := $(shell uv --version 2> NUL)
@@ -69,14 +69,11 @@ python: check-uv ## Start an interactive python shell in the project virtual env
 sync: check-uv ## Install this project and its dependencies in a virtual environment.
 	uv sync --locked --all-extras
 
-test-figs: check-uv ## Generate baseline figures for testing (then manually move them to the test directories).
-	uv run py.test --mpl-generate-path=baseline
-
 tests: check-uv mypy ## Run tests with pytest (excludes slow functional tests).
-	uv run pytest -n $(PYTEST_WORKERS) --dist worksteal --cov --cov-report=term-missing --cov-report=html --mpl -m "not slow"
+	uv run pytest -n $(PYTEST_WORKERS) --dist worksteal --cov --cov-report=term-missing --cov-report=html -m "not slow"
 
 tests-full: check-uv mypy ## Run all tests including slow functional tests.
-	uv run pytest -n $(PYTEST_WORKERS) --dist worksteal --cov --cov-report=term-missing --cov-report=html --mpl
+	uv run pytest -n $(PYTEST_WORKERS) --dist worksteal --cov --cov-report=term-missing --cov-report=html
 
 upgrade: check-uv ## Upgrade dependencies to their latest versions.
 	uv sync --upgrade

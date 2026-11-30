@@ -33,7 +33,7 @@ class TestProjectLifecycle:
         self, patched_engine: Engine, cli: _Cli
     ) -> None:
         """Verifies that creating a project when one already exists fails."""
-        with pytest.raises((SystemExit, RuntimeError)):
+        with pytest.raises(RuntimeError):
             cli("project create")
 
     def test_project_info(

@@ -93,9 +93,9 @@ class TestDataPrune:
             session.commit()
 
         before = _seismogram_count(loaded_engine)
-        # Debug log level is on in tests, so handle_issues re-raises instead of
-        # exiting; a real terminal would see a red panel and exit 1.
-        with pytest.raises((SystemExit, SourceUnavailableError)):
+        # Tests run at DEBUG level, so `handle_issues` re-raises the error
+        # instead of printing a panel and exiting.
+        with pytest.raises(SourceUnavailableError):
             cli("data prune all --yes")
 
         cli("data prune all --yes --force")
