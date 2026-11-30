@@ -146,6 +146,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - Close raw SQLite connections in test_cli_db
 - Fix tests that are wrong or misleading
 - Remove and rewrite tests that guard nothing
+- Add tests where AIMBAT has its own logic
 
 ## [2.0.0.dev0](https://github.com/pysmo/aimbat/compare/v1.0.7...v2.0.0.dev0) - 2026-08-12
 
