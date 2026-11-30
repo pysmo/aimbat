@@ -141,8 +141,14 @@ def _default_path(shell: Shell) -> Path:
             config_home = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
             return Path(config_home) / "fish" / "completions" / f"{_PROG_NAME}.fish"
         case "zsh":
-            # zsh has no standard user directory. Same choice as cyclopts.
-            directory = _omz_completions_dir() or Path.home() / ".zsh" / "completions"
+            # zsh has no standard user directory. Without `$ZDOTDIR`, the same
+            # choice as cyclopts.
+            zdotdir = os.environ.get("ZDOTDIR")
+            directory = _omz_completions_dir() or (
+                Path(zdotdir) / "completions"
+                if zdotdir
+                else Path.home() / ".zsh" / "completions"
+            )
             return directory / f"_{_PROG_NAME}"
         case "powershell":
             from cyclopts.completion.install import powershell_profile

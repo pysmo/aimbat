@@ -7,7 +7,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from aimbat.core import create_project, delete_project
 from aimbat.core._project import _project_exists
@@ -140,6 +140,34 @@ class TestProjectLifecycle:
         assert not _project_exists(engine), (
             "expected no tables to survive a failed stamp"
         )
+
+    def test_project_with_stale_schema_can_be_deleted(
+        self, engine: Engine, db_path: Path
+    ) -> None:
+        """Regression test: the stale-schema guard refused `delete_project`."""
+        create_project(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE alembic_version SET version_num = 'not_a_real_revision'")
+            )
+        engine.dispose()
+
+        delete_project(engine)
+        assert not db_path.exists()
+
+    def test_create_refuses_project_with_stale_schema_as_existing(
+        self, engine: Engine
+    ) -> None:
+        """A stale project is reported as existing, not as a schema error."""
+        create_project(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE alembic_version SET version_num = 'not_a_real_revision'")
+            )
+        engine.dispose()
+
+        with pytest.raises(RuntimeError, match="project already exists"):
+            create_project(engine)
 
     def test_delete_project_when_there_is_none(self, engine: Engine) -> None:
         """Verifies that attempting to delete a non-existent project raises an error.

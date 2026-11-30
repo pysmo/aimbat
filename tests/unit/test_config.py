@@ -76,6 +76,15 @@ class TestSettings:
         with pytest.raises(ValidationError):
             Settings(bandpass_fmin=0)
 
+    def test_env_file_keys_of_other_tools_are_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression test: an `.env` key that names no setting made `Settings()` fail."""
+        (tmp_path / ".env").write_text("OTHER_TOOL_KEY=1\nAIMBAT_BANDPASS_FMAX=3\n")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("AIMBAT_BANDPASS_FMAX", raising=False)
+        assert Settings().bandpass_fmax == 3
+
 
 class TestPrintSettingsTablePlain:
     """Tests for print_settings_table with pretty=False."""

@@ -14,7 +14,7 @@ def _project_exists(engine: Engine) -> bool:
     """Check whether an AIMBAT project already exists at `engine`.
 
     Presence is inferred from the `aimbatevent` table rather than any
-    explicit marker.
+    explicit marker. A project with an out-of-date schema counts as existing.
 
     Args:
         engine: The SQLAlchemy/SQLModel Engine instance connected to the
@@ -33,8 +33,10 @@ def _project_exists(engine: Engine) -> bool:
         f"Checking if project already exists with {engine=} by searching for the {_TABLE_TO_CHECK} table."
     )
 
+    from aimbat.db import stale_schema_allowed
+
     if engine.driver == "pysqlite":
-        with engine.connect() as connection:
+        with stale_schema_allowed(), engine.connect() as connection:
             result = connection.execute(
                 text(f"PRAGMA table_info({_TABLE_TO_CHECK})")
             ).all()
