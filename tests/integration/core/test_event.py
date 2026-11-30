@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Callable
 
 import pytest
+from project_db import first
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
@@ -37,8 +38,7 @@ def _statements(session: Session, call: Callable[[], object]) -> list[str]:
 
 class TestDeleteEvent:
     def test_deletes_its_seismograms_and_phases(self, loaded_session: Session) -> None:
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
+        event = first(loaded_session, AimbatEvent)
         add_phase(loaded_session, event.id, "P", "Z")
         event_id = event.id
 

@@ -5,20 +5,13 @@ from typing import Any
 
 import pytest
 from pandas import Timedelta
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 import aimbat.plot._iccs as plot_iccs
-from aimbat.core import add_phase, clear_iccs_cache, create_iccs_instance, initial_picks
-from aimbat.models import AimbatEvent, AimbatPhase
+from aimbat.core import clear_iccs_cache, create_iccs_instance, initial_picks
+from aimbat.models import AimbatPhase
 from aimbat.plot import update_bandpass, update_min_cc, update_pick, update_timewindow
 from aimbat.types import PhaseParameter
-
-
-@pytest.fixture
-def phase(loaded_session: Session) -> AimbatPhase:
-    event_id = loaded_session.exec(select(AimbatEvent.id)).first()
-    assert event_id is not None
-    return add_phase(loaded_session, event_id, "P", "Z")
 
 
 class TestUpdateReturnsChanges:
@@ -27,13 +20,13 @@ class TestUpdateReturnsChanges:
     def test_min_cc_is_returned_not_stored(
         self,
         loaded_session: Session,
-        phase: AimbatPhase,
+        loaded_phase: AimbatPhase,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The new threshold is returned and the stored parameter is unchanged."""
-        before = phase.parameters.min_cc
+        before = loaded_phase.parameters.min_cc
         clear_iccs_cache()
-        iccs = create_iccs_instance(loaded_session, phase).iccs
+        iccs = create_iccs_instance(loaded_session, loaded_phase).iccs
 
         # Stands in for the interactive widget, which mutates the instance.
         def _set(iccs_arg: Any, *args: object, **kwargs: object) -> None:
@@ -47,7 +40,7 @@ class TestUpdateReturnsChanges:
 
         assert changes == {PhaseParameter.MIN_CC: 0.25}
         loaded_session.expire_all()
-        assert phase.parameters.min_cc == before
+        assert loaded_phase.parameters.min_cc == before
 
     @pytest.mark.parametrize(
         ("update", "widget", "values", "kwargs"),
@@ -78,7 +71,7 @@ class TestUpdateReturnsChanges:
     def test_phase_parameters_are_returned_not_stored(
         self,
         loaded_session: Session,
-        phase: AimbatPhase,
+        loaded_phase: AimbatPhase,
         monkeypatch: pytest.MonkeyPatch,
         update: Callable[..., Any],
         widget: str,
@@ -86,9 +79,9 @@ class TestUpdateReturnsChanges:
         kwargs: dict[str, bool],
     ) -> None:
         """Each value the widget sets is returned under its parameter."""
-        before = phase.parameters.model_dump()
+        before = loaded_phase.parameters.model_dump()
         clear_iccs_cache()
-        iccs = create_iccs_instance(loaded_session, phase).iccs
+        iccs = create_iccs_instance(loaded_session, loaded_phase).iccs
 
         def _set(iccs_arg: Any, *args: object, **kwargs: object) -> None:
             for name, value in values.items():
@@ -102,17 +95,17 @@ class TestUpdateReturnsChanges:
 
         assert changes == values
         loaded_session.expire_all()
-        assert phase.parameters.model_dump() == before
+        assert loaded_phase.parameters.model_dump() == before
 
     def test_picks_are_keyed_by_seismogram_id(
         self,
         loaded_session: Session,
-        phase: AimbatPhase,
+        loaded_phase: AimbatPhase,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Each seismogram's new pick is returned under its ID."""
         clear_iccs_cache()
-        iccs = create_iccs_instance(loaded_session, phase).iccs
+        iccs = create_iccs_instance(loaded_session, loaded_phase).iccs
         shift = Timedelta(seconds=1)
 
         def _shift(iccs_arg: Any, *args: object, **kwargs: object) -> None:
@@ -132,5 +125,7 @@ class TestUpdateReturnsChanges:
 
         assert picks == {
             seismogram_id: time + shift
-            for seismogram_id, time in initial_picks(loaded_session, phase).items()
+            for seismogram_id, time in initial_picks(
+                loaded_session, loaded_phase
+            ).items()
         }

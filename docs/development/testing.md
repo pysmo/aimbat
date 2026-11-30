@@ -30,7 +30,9 @@ fixtures come in a few families:
 
 - `engine` provides a new, empty project in an in-memory database.
 - The `loaded_*` fixtures provide a project with the multi-event test data
-    added.
+    added. `loaded_phase` adds the phase P on Z to its first event.
+- `session` provides a session on an empty project, for tests that build their
+    records with the builders described below.
 - Every project fixture other than `engine` also installs its project as
     `aimbat.db.engine`, so that actions and CLI commands use it.
     `patched_engine` is `engine` installed in this way.
@@ -41,6 +43,11 @@ Every test receives its own database. The loaded fixtures do not repeat the
 ingestion for each test. The data are added once per worker process, and each
 test receives a copy of the resulting database.
 
+The engines of all project fixtures are configured like `aimbat.db.engine`:
+foreign keys are enforced, a missing project is reported, and a project whose
+schema is out of date is refused. A test that makes a project stale on purpose
+reads it inside `stale_schema_allowed()`, as the schema commands do.
+
 The test data come from [testkit](https://github.com/pysmo/testkit), which pysmo
 and AIMBAT share. Tests work on temporary copies of the files, never on the
 originals.
@@ -48,6 +55,27 @@ originals.
 Some fixtures in `conftest.py` apply to every test automatically. Among them,
 the caches are cleared after each test, and no plot window opens. IDs are
 random, so no test relies on the value of a generated ID.
+
+## Shared helpers
+
+Two modules in `tests/` hold the helpers that test files import:
+
+- `project_db.py` creates configured engines, finds or counts records, and
+    builds events, stations, seismograms, picks, phases and members with
+    placeholder values. Tests in which the values matter build their records
+    themselves.
+- `cli_support.py` reads printed output as plain text and names the log file of
+    each worker process.
+
+## Platforms
+
+The tests run on Linux, macOS and Windows. A test therefore checks the state of
+the project rather than printed text where it can. Printed messages are read
+through `error_text`, which removes panel borders and line wrapping. Commands
+that take paths receive their arguments as a list, so that no path is split or
+unescaped. TUI tests wait for a condition or for running workers to finish,
+never for a fixed time, and a check that something does not happen asserts
+that no worker was started.
 
 ## Settings
 

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from project_db import first
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
@@ -32,15 +33,9 @@ from aimbat.models import (
 )
 
 
-def _first_event(session: Session) -> AimbatEvent:
-    event = session.exec(select(AimbatEvent)).first()
-    assert event is not None
-    return event
-
-
 def _phase(session: Session) -> AimbatPhase:
     """The phase P on Z of the first event."""
-    return add_phase(session, _first_event(session).id, "P", "Z")
+    return add_phase(session, first(session, AimbatEvent).id, "P", "Z")
 
 
 def _unlink_seismogram_source(session: Session, seismogram: AimbatSeismogram) -> Path:
@@ -54,7 +49,7 @@ class TestPruneProject:
     def test_dry_run_reports_but_keeps_everything(
         self, loaded_session: Session
     ) -> None:
-        event = _first_event(loaded_session)
+        event = first(loaded_session, AimbatEvent)
         seismogram = event.seismograms[0]
         _unlink_seismogram_source(loaded_session, seismogram)
 
@@ -85,7 +80,7 @@ class TestPruneProject:
 
     def test_report_graph_is_usable_after_prune(self, loaded_session: Session) -> None:
         """The returned report's relationships are not detached."""
-        event = _first_event(loaded_session)
+        event = first(loaded_session, AimbatEvent)
         seismogram = event.seismograms[0]
         station_name = seismogram.station.name
         _unlink_seismogram_source(loaded_session, seismogram)
@@ -138,8 +133,7 @@ class TestPruneProject:
         assert current_instance_digest(loaded_session, phase_id) != instance_before
 
     def test_emptied_station_is_removed(self, loaded_session: Session) -> None:
-        station = loaded_session.exec(select(AimbatStation)).first()
-        assert station is not None
+        station = first(loaded_session, AimbatStation)
         station_id = station.id
         for seismogram in list(station.seismograms):
             path = Path(seismogram.datasource.sourcename)
@@ -152,7 +146,7 @@ class TestPruneProject:
         assert loaded_session.get(AimbatStation, station_id) is None
 
     def test_emptied_event_kept_without_flag(self, loaded_session: Session) -> None:
-        event = _first_event(loaded_session)
+        event = first(loaded_session, AimbatEvent)
         event_id = event.id
         for seismogram in list(event.seismograms):
             _unlink_seismogram_source(loaded_session, seismogram)
@@ -181,7 +175,7 @@ class TestPruneProject:
         assert loaded_session.exec(select(AimbatSnapshot)).first() is None
 
     def test_declined_confirm_deletes_nothing(self, loaded_session: Session) -> None:
-        seismogram = _first_event(loaded_session).seismograms[0]
+        seismogram = first(loaded_session, AimbatEvent).seismograms[0]
         seismogram_id = seismogram.id
         _unlink_seismogram_source(loaded_session, seismogram)
         seen: list[PruneReport] = []
@@ -206,7 +200,7 @@ class TestPruneProject:
     def test_cascaded_notes_are_counted(
         self, loaded_session: Session, prune_empty: bool, counted: dict[str, int]
     ) -> None:
-        seismogram = _first_event(loaded_session).seismograms[0]
+        seismogram = first(loaded_session, AimbatEvent).seismograms[0]
         save_note(loaded_session, "seismogram", seismogram.id, "seismogram")
         save_note(loaded_session, "station", seismogram.station_id, "station")
         save_note(loaded_session, "event", seismogram.event_id, "event")
@@ -243,7 +237,7 @@ class TestPruneProject:
             raise SourceUnavailableError("cannot stat")
 
         monkeypatch.setitem(_source_probes, DataType.SAC, _boom)
-        event = _first_event(loaded_session)
+        event = first(loaded_session, AimbatEvent)
         count_before = len(event.seismograms)
 
         with pytest.raises(SourceUnavailableError):
@@ -255,7 +249,7 @@ class TestPruneProject:
     def test_missing_parent_directory_requires_force(
         self, loaded_session: Session, tmp_path: Path
     ) -> None:
-        event = _first_event(loaded_session)
+        event = first(loaded_session, AimbatEvent)
         seismogram = event.seismograms[0]
         # Point the source at a path whose parent does not exist.
         seismogram.datasource.sourcename = str(tmp_path / "gone" / "x.sac")

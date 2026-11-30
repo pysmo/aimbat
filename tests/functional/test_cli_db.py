@@ -1,7 +1,7 @@
 """Functional tests for the AIMBAT schema checks and upgrades on a real file.
 
-These tests are run via subprocess so that Alembic operates on an actual
-database file rather than an in-memory database.
+Tests of `aimbat.db.engine` itself run in a subprocess, which configures the
+engine from the environment at import.
 """
 
 import os
@@ -14,30 +14,39 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from cli_support import error_text
+from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
+
+from aimbat.core import create_project
+
+
+class TestMissingProject:
+    """How the commands report a project that is missing or broken."""
+
+    @pytest.mark.parametrize("command", ["db current", "db upgrade"])
+    def test_no_project_is_reported(
+        self, engine_from_file: Engine, cli: Callable[[str], None], command: str
+    ) -> None:
+        with pytest.raises(RuntimeError, match="No AIMBAT project found"):
+            cli(command)
+
+    def test_missing_unrelated_table_is_not_reported_as_no_project(
+        self, engine_from_file: Engine, cli: Callable[[str], None]
+    ) -> None:
+        """Only a missing `aimbatevent` table means that no project exists."""
+        create_project(engine_from_file)
+        with engine_from_file.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE aimbatstation")
+
+        with pytest.raises(OperationalError, match="no such table: aimbatstation"):
+            cli("station list all")
 
 
 @pytest.mark.slow
 @pytest.mark.cli
 class TestDbCommands:
     """Tests for `aimbat db upgrade`/`aimbat db current` against a real file."""
-
-    def test_current_fails_when_no_project(
-        self,
-        aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
-    ) -> None:
-        """Verifies `db current` fails with a friendly error when there is no project."""
-        result = aimbat_subprocess(["db", "current"])
-        assert result.returncode != 0
-        assert "No AIMBAT project found" in result.stderr
-
-    def test_upgrade_fails_when_no_project(
-        self,
-        aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
-    ) -> None:
-        """Verifies `db upgrade` fails with a friendly error when there is no project."""
-        result = aimbat_subprocess(["db", "upgrade"])
-        assert result.returncode != 0
-        assert "No AIMBAT project found" in result.stderr
 
     def test_current_reports_a_revision_for_a_new_project(
         self,
@@ -78,26 +87,6 @@ class TestDbCommands:
         after = aimbat_subprocess(["db", "current"])
         assert before.stdout == after.stdout
 
-    def test_missing_unrelated_table_is_not_reported_as_no_project(
-        self,
-        aimbat_subprocess: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
-        db_path: Path,
-    ) -> None:
-        """A missing table other than `aimbatevent` must not be reported as "no project".
-
-        Regression test: the `handle_error` listener in `db.py` previously
-        matched any "no such table" error, which produced a misleading "No
-        AIMBAT project found" message for a project whose schema is present
-        but broken in some other way.
-        """
-        aimbat_subprocess(["project", "create"])
-        with closing(sqlite3.connect(db_path)) as connection, connection:
-            connection.execute("DROP TABLE aimbatstation")
-
-        result = aimbat_subprocess(["station", "list", "all"])
-        assert result.returncode != 0
-        assert "No AIMBAT project found" not in result.stderr
-
 
 @pytest.mark.slow
 @pytest.mark.cli
@@ -117,7 +106,7 @@ class TestSchemaStaleness:
         """
         aimbat_subprocess(["project", "create"])
         result = aimbat_subprocess(["db", "current"])
-        assert "run `aimbat db upgrade`" not in result.stderr
+        assert "run `aimbat db upgrade`" not in error_text(result.stderr)
 
     def test_fails_on_unstamped_database(
         self,
@@ -134,9 +123,9 @@ class TestSchemaStaleness:
         result = aimbat_subprocess(["event", "list"])
 
         assert result.returncode != 0
-        assert "earlier development version of AIMBAT" in result.stderr
-        assert "aimbat project create" in result.stderr
-        assert "run `aimbat db upgrade`" not in result.stderr
+        assert "earlier development version of AIMBAT" in error_text(result.stderr)
+        assert "aimbat project create" in error_text(result.stderr)
+        assert "run `aimbat db upgrade`" not in error_text(result.stderr)
 
     def test_upgrade_fails_cleanly_on_unstamped_database(
         self,
@@ -151,8 +140,8 @@ class TestSchemaStaleness:
         result = aimbat_subprocess(["db", "upgrade"])
 
         assert result.returncode != 0
-        assert "earlier development version of AIMBAT" in result.stderr
-        assert "run `aimbat db upgrade`" not in result.stderr
+        assert "earlier development version of AIMBAT" in error_text(result.stderr)
+        assert "run `aimbat db upgrade`" not in error_text(result.stderr)
 
     def test_fails_on_unrecognised_revision(
         self,
@@ -175,9 +164,9 @@ class TestSchemaStaleness:
         result = aimbat_subprocess(["event", "list"])
 
         assert result.returncode != 0
-        assert "different version of AIMBAT" in result.stderr
-        assert "not_a_real_revision" in result.stderr
-        assert "run `aimbat db upgrade`" not in result.stderr
+        assert "different version of AIMBAT" in error_text(result.stderr)
+        assert "not_a_real_revision" in error_text(result.stderr)
+        assert "run `aimbat db upgrade`" not in error_text(result.stderr)
 
     def test_current_reports_an_unrecognised_revision(
         self,
@@ -214,8 +203,8 @@ class TestSchemaStaleness:
         result = aimbat_subprocess(["db", "upgrade"])
 
         assert result.returncode != 0
-        assert "different version of AIMBAT" in result.stderr
-        assert "Can't locate revision" not in result.stderr
+        assert "different version of AIMBAT" in error_text(result.stderr)
+        assert "Can't locate revision" not in error_text(result.stderr)
 
     def test_no_staleness_error_when_no_project_exists(
         self,
@@ -225,7 +214,7 @@ class TestSchemaStaleness:
         project create" error, not a staleness error.
         """
         result = aimbat_subprocess(["db", "current"])
-        assert "run `aimbat db upgrade`" not in result.stderr
+        assert "run `aimbat db upgrade`" not in error_text(result.stderr)
 
 
 @pytest.mark.slow
@@ -264,6 +253,34 @@ class TestEngineRefusesStaleSchema:
 
         assert result.returncode == 0, result.stderr
         assert result.stdout.split() == ["connected", "SchemaStaleError"]
+
+
+@pytest.mark.slow
+@pytest.mark.cli
+class TestEngineConnections:
+    """What every connection of `aimbat.db.engine` comes with."""
+
+    def test_pragmas_are_set(self, db_path: Path) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", _SCRIPT.format(code=_PRINT_PRAGMAS)],
+            capture_output=True,
+            text=True,
+            env=_env(db_path),
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["1", "wal"]
+
+    def test_missing_project_is_reported(self, db_path: Path) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", _SCRIPT.format(code=_QUERY_WITHOUT_PROJECT)],
+            capture_output=True,
+            text=True,
+            env=_env(db_path),
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "RuntimeError"
 
 
 @pytest.mark.slow
@@ -331,6 +348,24 @@ with closing(sqlite3.connect(engine.url.database)) as connection, connection:
 try:
     with engine.connect():
         pass
+except Exception as e:
+    print(type(e).__name__)
+"""
+
+_PRINT_PRAGMAS = """
+from sqlalchemy import text
+
+with engine.connect() as connection:
+    print(connection.execute(text("PRAGMA foreign_keys")).scalar())
+    print(connection.execute(text("PRAGMA journal_mode")).scalar())
+"""
+
+_QUERY_WITHOUT_PROJECT = """
+from sqlalchemy import text
+
+try:
+    with engine.connect() as connection:
+        connection.execute(text("SELECT * FROM aimbatevent"))
 except Exception as e:
     print(type(e).__name__)
 """

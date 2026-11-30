@@ -40,27 +40,19 @@ from aimbat.models import (
 
 
 @pytest.fixture
-def phase(loaded_session: Session) -> AimbatPhase:
-    """The phase P on Z of the first loaded event, with its automatic snapshot."""
-    event_id = loaded_session.exec(select(AimbatEvent.id)).first()
-    assert event_id is not None
-    return add_phase(loaded_session, event_id, "P", "Z")
-
-
-@pytest.fixture
-def after_mccc(loaded_session: Session, phase: AimbatPhase) -> AimbatSnapshot:
+def after_mccc(loaded_session: Session, loaded_phase: AimbatPhase) -> AimbatSnapshot:
     """A snapshot taken after an MCCC run on the phase."""
-    bound = create_iccs_instance(loaded_session, phase)
-    run_mccc(loaded_session, phase, bound.iccs, all_seismograms=False)
-    return create_snapshot(loaded_session, phase, comment="after MCCC")
+    bound = create_iccs_instance(loaded_session, loaded_phase)
+    run_mccc(loaded_session, loaded_phase, bound.iccs, all_seismograms=False)
+    return create_snapshot(loaded_session, loaded_phase, comment="after MCCC")
 
 
 class TestDeleteAndRollback:
-    def test_delete(self, loaded_session: Session, phase: AimbatPhase) -> None:
-        snapshot = create_snapshot(loaded_session, phase)
+    def test_delete(self, loaded_session: Session, loaded_phase: AimbatPhase) -> None:
+        snapshot = create_snapshot(loaded_session, loaded_phase)
         delete_snapshot(loaded_session, snapshot.id)
         assert loaded_session.get(AimbatSnapshot, snapshot.id) is None
-        assert len(get_snapshots(loaded_session, phase.id)) == 1
+        assert len(get_snapshots(loaded_session, loaded_phase.id)) == 1
 
     @pytest.mark.parametrize("call", [delete_snapshot, rollback_to_snapshot])
     def test_unknown_snapshot_raises(
@@ -70,11 +62,11 @@ class TestDeleteAndRollback:
             call(loaded_session, uuid.uuid4())  # type: ignore[operator]
 
     def test_rollback_after_a_seismogram_was_deleted(
-        self, loaded_session: Session, phase: AimbatPhase
+        self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
         """A frozen member whose seismogram is gone is kept and skipped."""
-        snapshot = create_snapshot(loaded_session, phase)
-        deleted = phase.seismogram_parameters[0].seismogram_id
+        snapshot = create_snapshot(loaded_session, loaded_phase)
+        deleted = loaded_phase.seismogram_parameters[0].seismogram_id
         delete_seismogram(loaded_session, deleted)
 
         rollback_to_snapshot(loaded_session, snapshot.id)
@@ -88,53 +80,72 @@ class TestDeleteAndRollback:
 
 class TestGetSnapshots:
     def test_by_phase_in_sequence(
-        self, loaded_session: Session, phase: AimbatPhase
+        self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
-        create_snapshot(loaded_session, phase)
-        other = add_phase(loaded_session, phase.event_id, "pP", "Z")
-        assert [s.sequence for s in get_snapshots(loaded_session, phase.id)] == [1, 2]
+        create_snapshot(loaded_session, loaded_phase)
+        other = add_phase(loaded_session, loaded_phase.event_id, "pP", "Z")
+        assert [s.sequence for s in get_snapshots(loaded_session, loaded_phase.id)] == [
+            1,
+            2,
+        ]
         assert len(get_snapshots(loaded_session, other.id)) == 1
         assert len(get_snapshots(loaded_session)) == 3
 
 
 class TestTables:
-    def test_snapshot_table(self, loaded_session: Session, phase: AimbatPhase) -> None:
-        (row,) = dump_snapshot_table(loaded_session, phase.id, from_read_model=True)
+    def test_snapshot_table(
+        self, loaded_session: Session, loaded_phase: AimbatPhase
+    ) -> None:
+        (row,) = dump_snapshot_table(
+            loaded_session, loaded_phase.id, from_read_model=True
+        )
         assert row["automatic"] is True
-        assert row["seismogram_count"] == len(phase.seismogram_parameters)
+        assert row["seismogram_count"] == len(loaded_phase.seismogram_parameters)
         (aliased,) = dump_snapshot_table(
-            loaded_session, phase.id, from_read_model=True, by_alias=True
+            loaded_session, loaded_phase.id, from_read_model=True, by_alias=True
         )
         assert "seismogramCount" in aliased
 
     def test_frozen_parameter_tables(
-        self, loaded_session: Session, phase: AimbatPhase
+        self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
-        (parameters,) = dump_phase_parameter_snapshot_table(loaded_session, phase.id)
-        assert parameters["min_cc"] == phase.parameters.min_cc
-        members = dump_seismogram_parameter_snapshot_table(loaded_session, phase.id)
-        assert len(members) == len(phase.seismogram_parameters)
+        (parameters,) = dump_phase_parameter_snapshot_table(
+            loaded_session, loaded_phase.id
+        )
+        assert parameters["min_cc"] == loaded_phase.parameters.min_cc
+        members = dump_seismogram_parameter_snapshot_table(
+            loaded_session, loaded_phase.id
+        )
+        assert len(members) == len(loaded_phase.seismogram_parameters)
         excluded = dump_seismogram_parameter_snapshot_table(
-            loaded_session, phase.id, exclude={"flip"}
+            loaded_session, loaded_phase.id, exclude={"flip"}
         )
         assert "flip" not in excluded[0]
 
     def test_frozen_quality_tables(
-        self, loaded_session: Session, phase: AimbatPhase, after_mccc: AimbatSnapshot
+        self,
+        loaded_session: Session,
+        loaded_phase: AimbatPhase,
+        after_mccc: AimbatSnapshot,
     ) -> None:
-        phase_rows = dump_phase_quality_snapshot_table(loaded_session, phase.id)
+        phase_rows = dump_phase_quality_snapshot_table(loaded_session, loaded_phase.id)
         frozen = {row["snapshot_id"]: row for row in phase_rows}
         assert frozen[str(after_mccc.id)]["mccc_rmse"] is not None
         member_rows = [
             row
-            for row in dump_seismogram_quality_snapshot_table(loaded_session, phase.id)
+            for row in dump_seismogram_quality_snapshot_table(
+                loaded_session, loaded_phase.id
+            )
             if row["snapshot_id"] == str(after_mccc.id)
         ]
-        assert len(member_rows) == len(phase.seismogram_parameters)
+        assert len(member_rows) == len(loaded_phase.seismogram_parameters)
         assert all(row["iccs_cc"] is not None for row in member_rows)
 
     def test_snapshot_quality(
-        self, loaded_session: Session, phase: AimbatPhase, after_mccc: AimbatSnapshot
+        self,
+        loaded_session: Session,
+        loaded_phase: AimbatPhase,
+        after_mccc: AimbatSnapshot,
     ) -> None:
         stats = get_snapshot_quality(loaded_session, after_mccc.id)
         assert stats.snapshot_id == after_mccc.id
@@ -147,43 +158,54 @@ class TestTables:
             get_snapshot_quality(loaded_session, uuid.uuid4())
 
     def test_snapshot_quality_table(
-        self, loaded_session: Session, phase: AimbatPhase, after_mccc: AimbatSnapshot
+        self,
+        loaded_session: Session,
+        loaded_phase: AimbatPhase,
+        after_mccc: AimbatSnapshot,
     ) -> None:
         other_event_id = loaded_session.exec(
-            select(AimbatEvent.id).where(AimbatEvent.id != phase.event_id)
+            select(AimbatEvent.id).where(AimbatEvent.id != loaded_phase.event_id)
         ).first()
         assert other_event_id is not None
         other = add_phase(loaded_session, other_event_id, "P", "Z")
 
-        rows = dump_snapshot_quality_table(loaded_session, phase_id=phase.id)
+        rows = dump_snapshot_quality_table(loaded_session, phase_id=loaded_phase.id)
 
         by_id = {row["snapshot_id"]: row for row in rows}
         assert set(by_id) == {
-            str(s.id) for s in get_snapshots(loaded_session, phase.id)
+            str(s.id) for s in get_snapshots(loaded_session, loaded_phase.id)
         }
         assert by_id[str(after_mccc.id)]["mccc_rmse"] is not None
         assert all("station_id" not in row for row in rows)
         everything = dump_snapshot_quality_table(loaded_session)
-        assert {row["phase_id"] for row in everything} == {str(phase.id), str(other.id)}
+        assert {row["phase_id"] for row in everything} == {
+            str(loaded_phase.id),
+            str(other.id),
+        }
 
 
 class TestSnapshotResults:
     def test_envelope_and_one_row_per_member(
-        self, loaded_session: Session, phase: AimbatPhase, after_mccc: AimbatSnapshot
+        self,
+        loaded_session: Session,
+        loaded_phase: AimbatPhase,
+        after_mccc: AimbatSnapshot,
     ) -> None:
         results = dump_snapshot_results(loaded_session, after_mccc.id)
         assert results["snapshot_id"] == str(after_mccc.id)
         assert results["snapshot_comment"] == "after MCCC"
-        assert results["event_id"] == str(phase.event_id)
+        assert results["event_id"] == str(loaded_phase.event_id)
         assert (results["phase_name"], results["phase_component"]) == ("P", "Z")
         assert results["mccc_rmse"] is not None
         rows = results["seismograms"]
-        assert len(rows) == len(phase.seismogram_parameters)
+        assert len(rows) == len(loaded_phase.seismogram_parameters)
         assert all("snapshot_id" not in row and "mccc_rmse" not in row for row in rows)
         assert all(row["refined_pick"] is not None for row in rows)
 
-    def test_without_mccc(self, loaded_session: Session, phase: AimbatPhase) -> None:
-        (automatic,) = phase.snapshots
+    def test_without_mccc(
+        self, loaded_session: Session, loaded_phase: AimbatPhase
+    ) -> None:
+        (automatic,) = loaded_phase.snapshots
         results = dump_snapshot_results(loaded_session, automatic.id)
         assert results["mccc_rmse"] is None
         assert all(row["mccc_error"] is None for row in results["seismograms"])
@@ -201,10 +223,10 @@ class TestSnapshotResults:
 
 
 def test_rollback_restores_mccc_time_shift(
-    loaded_session: Session, phase: AimbatPhase, after_mccc: AimbatSnapshot
+    loaded_session: Session, loaded_phase: AimbatPhase, after_mccc: AimbatSnapshot
 ) -> None:
     """Refined picks set by MCCC come back after they are moved."""
-    member = phase.seismogram_parameters[0]
+    member = loaded_phase.seismogram_parameters[0]
     refined = member.refined_pick
     assert refined is not None
     member.refined_pick = refined + Timedelta(seconds=1)

@@ -6,14 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pandas import Timedelta
-from phase_db import (
-    add_sac_seismograms,
-    db,
-    make_event,
-    make_pick,
-    make_seismogram,
-    session,
-)
+from project_db import add_sac_seismograms, make_event, make_pick, make_seismogram
 from pydantic import ValidationError
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
@@ -36,8 +29,6 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatSeismogramParameters,
 )
-
-__all__ = ["db", "session"]
 
 
 def _member_ids(session: Session, phase: AimbatPhase) -> set[UUID]:

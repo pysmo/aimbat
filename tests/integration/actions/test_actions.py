@@ -11,10 +11,11 @@ from pathlib import Path
 
 import pytest
 from pandas import Timedelta
+from project_db import count, first
 from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
-from sqlmodel import Session, select
+from sqlmodel import Session, SQLModel, select
 
 from aimbat import actions, core
 from aimbat.core import _iccs as core_iccs
@@ -43,11 +44,6 @@ type _Delete = Callable[[Sequence[uuid.UUID]], None]
 def _ids(engine: Engine, model: _Model) -> list[uuid.UUID]:
     with Session(engine) as session:
         return list(session.exec(select(model.id)).all())
-
-
-def _count(engine: Engine, model: type) -> int:
-    with Session(engine) as session:
-        return len(session.exec(select(model)).all())
 
 
 def _phase_id(engine: Engine, index: int = 0) -> uuid.UUID:
@@ -94,11 +90,11 @@ class TestListDeletes:
         _phase_id(loaded_engine, 0)
         _phase_id(loaded_engine, 1)
         ids = _ids(loaded_engine, model)[:2]
-        before = _count(loaded_engine, model)
+        before = count(loaded_engine, model)
 
         delete(ids)
 
-        assert _count(loaded_engine, model) == before - 2
+        assert count(loaded_engine, model) == before - 2
 
     @pytest.mark.parametrize(
         ("delete", "model", "label"),
@@ -114,12 +110,12 @@ class TestListDeletes:
     ) -> None:
         _phase_id(loaded_engine)
         known = _ids(loaded_engine, model)[0]
-        before = _count(loaded_engine, model)
+        before = count(loaded_engine, model)
 
         with pytest.raises(NoResultFound, match=f"No {label} found with ID {_UNKNOWN}"):
             delete([known, _UNKNOWN])
 
-        assert _count(loaded_engine, model) == before
+        assert count(loaded_engine, model) == before
 
     def test_failure_part_way_deletes_nothing(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -137,13 +133,13 @@ class TestListDeletes:
             real_delete(session, event_id)
 
         monkeypatch.setattr(core, "delete_event", _fail_second)
-        before = _count(loaded_engine, AimbatEvent)
+        before = count(loaded_engine, AimbatEvent)
 
         with pytest.raises(RuntimeError):
             actions.delete_events(ids)
 
         assert calls == 2
-        assert _count(loaded_engine, AimbatEvent) == before
+        assert count(loaded_engine, AimbatEvent) == before
 
     @pytest.mark.parametrize("what", ["event", "phase"])
     def test_delete_evicts_cached_iccs(self, loaded_engine: Engine, what: str) -> None:
@@ -186,12 +182,12 @@ class TestListDeletes:
 
     def test_duplicates_and_empty_list(self, loaded_engine: Engine) -> None:
         seismogram_id = _ids(loaded_engine, AimbatSeismogram)[0]
-        before = _count(loaded_engine, AimbatSeismogram)
+        before = count(loaded_engine, AimbatSeismogram)
 
         actions.delete_seismograms([])
         actions.delete_seismograms([seismogram_id, seismogram_id])
 
-        assert _count(loaded_engine, AimbatSeismogram) == before - 1
+        assert count(loaded_engine, AimbatSeismogram) == before - 1
 
     def test_delete_snapshots(self, loaded_engine: Engine) -> None:
         phase_id = _phase_id(loaded_engine)
@@ -201,10 +197,10 @@ class TestListDeletes:
 
         with pytest.raises(NoResultFound, match="No snapshot found"):
             actions.delete_snapshots([*ids, _UNKNOWN])
-        assert _count(loaded_engine, AimbatSnapshot) == 2
+        assert count(loaded_engine, AimbatSnapshot) == 2
 
         actions.delete_snapshots(ids)
-        assert _count(loaded_engine, AimbatSnapshot) == 0
+        assert count(loaded_engine, AimbatSnapshot) == 0
 
     def test_delete_snapshot_removes_only_its_copies(
         self, loaded_engine: Engine
@@ -220,8 +216,8 @@ class TestListDeletes:
             kept = session.get_one(AimbatSnapshot, keep)
             assert kept.phase_parameters_snapshot is not None
             assert len(kept.seismogram_parameters_snapshots) == members
-        assert _count(loaded_engine, AimbatPhaseParametersSnapshot) == 2
-        assert _count(loaded_engine, AimbatSeismogramParametersSnapshot) == 2 * members
+        assert count(loaded_engine, AimbatPhaseParametersSnapshot) == 2
+        assert count(loaded_engine, AimbatSeismogramParametersSnapshot) == 2 * members
 
 
 class TestSeismogramParameters:
@@ -379,8 +375,8 @@ class TestAddData:
         assert len(result.sources) == len(multi_event_data)
         assert all(s.new_seismogram for s in result.sources)
         assert len(result.pick_changes) == len(multi_event_data)
-        assert _count(patched_engine, AimbatSeismogram) == len(multi_event_data)
-        assert _count(patched_engine, AimbatSnapshot) == 0
+        assert count(patched_engine, AimbatSeismogram) == len(multi_event_data)
+        assert count(patched_engine, AimbatSnapshot) == 0
 
     def test_dry_run_changes_nothing(
         self, patched_engine: Engine, multi_event_data: Sequence[Path]
@@ -390,7 +386,7 @@ class TestAddData:
         assert result.dry_run
         assert len(result.sources) == len(multi_event_data)
         assert all(s.new_station for s in result.sources[:1])
-        assert _count(patched_engine, AimbatSeismogram) == 0
+        assert count(patched_engine, AimbatSeismogram) == 0
 
     def test_dry_run_predicts_the_new_records(
         self, patched_engine: Engine, multi_event_data: Sequence[Path]
@@ -399,14 +395,14 @@ class TestAddData:
         dry = actions.add_data(multi_event_data, DataType.SAC, dry_run=True)
         actions.add_data(multi_event_data, DataType.SAC)
 
-        predicted = {
+        predicted: dict[type[SQLModel], set[uuid.UUID]] = {
             AimbatStation: {s.station_id for s in dry.sources if s.new_station},
             AimbatEvent: {s.event_id for s in dry.sources if s.new_event},
             AimbatSeismogram: {s.seismogram_id for s in dry.sources},
         }
         for model, ids in predicted.items():
-            assert len(ids) == _count(patched_engine, model), model
-        assert _count(patched_engine, AimbatEvent) < len(multi_event_data)
+            assert len(ids) == count(patched_engine, model), model
+        assert count(patched_engine, AimbatEvent) < len(multi_event_data)
 
     def test_readding_reports_nothing_new(
         self, loaded_engine: Engine, multi_event_data: Sequence[Path]
@@ -421,8 +417,7 @@ class TestPruneData:
     @staticmethod
     def _remove_one_source(engine: Engine) -> uuid.UUID:
         with Session(engine) as session:
-            seismogram = session.exec(select(AimbatSeismogram)).first()
-            assert seismogram is not None
+            seismogram = first(session, AimbatSeismogram)
             Path(seismogram.datasource.sourcename).unlink()
             return seismogram.id
 
@@ -493,4 +488,4 @@ class TestNotesAndSnapshots:
 
         flips = {m.seismogram_id: m.flip for m in _members(loaded_engine, phase_id)}
         assert flips[seismogram_id] is False
-        assert _count(loaded_engine, AimbatSnapshot) == 2
+        assert count(loaded_engine, AimbatSnapshot) == 2

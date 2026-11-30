@@ -16,21 +16,24 @@ monkeypatched to the test fixture's database:
 import asyncio
 import shutil
 import threading
+import time
 import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
-from pandas import Timestamp
+from project_db import make_event
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, SQLModel, select
 from testkit.fixtures import MULTI_PHASE_EVENTS_DIR, THREE_COMPONENT_EVENTS_DIR
+from textual.app import App
 from textual.binding import Binding
+from textual.pilot import Pilot
 from textual.widgets import DataTable, Static, TabbedContent, TabPane
-from textual.worker import WorkerCancelled
+from textual.worker import Worker, WorkerCancelled
 from textual_fspicker import FileOpen
 
 import aimbat._tui._iccs_lifecycle
@@ -65,6 +68,7 @@ from aimbat.core import (
     current_instance_digest,
     get_current_revision,
 )
+from aimbat.db import stale_schema_allowed
 from aimbat.models import (
     AimbatEvent,
     AimbatPhase,
@@ -185,8 +189,31 @@ async def _wait_for_iccs_worker(app: AimbatTUI) -> None:
     instance for a phase that is no longer current and builds again), so
     wait until none is left.
     """
-    while any(not worker.is_finished for worker in app.workers):
+    while _running_workers(app):
         await app.workers.wait_for_complete()
+
+
+def _running_workers(app: App[Any]) -> list[Worker[Any]]:
+    """The workers of `app` that have not finished."""
+    return [worker for worker in app.workers if not worker.is_finished]
+
+
+async def _settle(pilot: Pilot[Any]) -> None:
+    """Process pending messages and wait until no worker is running."""
+    await pilot.pause()
+    while _running_workers(pilot.app):
+        await pilot.app.workers.wait_for_complete()
+        await pilot.pause()
+
+
+async def _wait_until(
+    pilot: Pilot[Any], condition: Callable[[], bool], timeout: float = 10.0
+) -> None:
+    """Pause until `condition` holds, failing after `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        await pilot.pause(delay=0.01)
 
 
 # ===========================================================================
@@ -361,7 +388,8 @@ class TestTUISchemaStalenessModal:
                 assert isinstance(pilot.app.screen, SchemaStaleModal)
 
         asyncio.run(_run())
-        assert get_current_revision(patched_engine) is None
+        with stale_schema_allowed():
+            assert get_current_revision(patched_engine) is None
 
     def test_quit_action_declines_upgrade_and_exits(
         self, patched_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -377,7 +405,8 @@ class TestTUISchemaStalenessModal:
                 await pilot.press("q")
 
         asyncio.run(_run())
-        assert get_current_revision(patched_engine) is None
+        with stale_schema_allowed():
+            assert get_current_revision(patched_engine) is None
 
         asyncio.run(_run())
 
@@ -399,7 +428,7 @@ class TestTUIWithData:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
 
         asyncio.run(_run())
 
@@ -416,7 +445,7 @@ class TestTUIWithData:
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event.id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 table = pilot.app.query_one("#seismogram-table", DataTable)
                 assert table.row_count > 0
 
@@ -430,7 +459,7 @@ class TestTUIWithData:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 table = pilot.app.query_one("#snapshot-table", DataTable)
                 assert table.row_count == 0
 
@@ -473,11 +502,11 @@ class TestSeismogramPlotDebounce:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 await pilot.press("L")  # Project -> Live data
                 await pilot.pause()
                 table = pilot.app.query_one("#seismogram-table", DataTable)
@@ -496,7 +525,8 @@ class TestSeismogramPlotDebounce:
                 table.move_cursor(row=0)
                 # No "nothing rendered yet" assertion: a slow runner can exceed
                 # the 0.1s debounce window before the first pause returns.
-                await pilot.pause(delay=0.2)  # past the 0.1s debounce window
+                await _wait_until(pilot, lambda: bool(calls))
+                await pilot.pause()
                 assert len(calls) == 1, (
                     "three quick highlights should coalesce into one render"
                 )
@@ -635,7 +665,8 @@ class TestICCSStalenessRetry:
 
                 # Further polls must not retry again — no infinite loop.
                 app._check_iccs_staleness()
-                await pilot.pause(delay=0.5)
+                await pilot.pause()
+                assert not _running_workers(app)
                 assert call_count == 2
 
         asyncio.run(_run())
@@ -754,13 +785,7 @@ class TestICCSEmptyEvent:
         _patch_engine(monkeypatch, loaded_engine_from_file)
 
         with Session(loaded_engine_from_file) as session:
-            empty = AimbatEvent(
-                time=Timestamp("2011-03-11T05:46:24", tz="UTC"),
-                latitude=38.30,
-                longitude=142.37,
-                depth=29.0,
-            )
-            session.add(empty)
+            empty = make_event(session)
             session.commit()
             empty_id = empty.id
 
@@ -780,7 +805,8 @@ class TestICCSEmptyEvent:
                 app._check_iccs_staleness()
                 await _wait_for_iccs_worker(app)
                 app._check_iccs_staleness()
-                await pilot.pause(delay=0.3)
+                await pilot.pause()
+                assert not _running_workers(app)
 
                 assert app._iccs_lifecycle.bound is None
                 assert app.is_running
@@ -1019,7 +1045,8 @@ class TestIccsAssignmentRace:
                 app._current_event_id = None
 
                 app._assign_iccs(stale_bound)
-                await pilot.pause(delay=0.2)
+                await pilot.pause()
+                assert not _running_workers(app)
 
                 assert app._iccs_lifecycle.bound is None
                 assert app._iccs_lifecycle.retry_pending is False
@@ -1617,11 +1644,7 @@ class TestAlignGuard:
                 assert app._iccs_lifecycle.aligning is True
 
                 release.set()
-                for _ in range(100):
-                    if not app._iccs_lifecycle.aligning:
-                        break
-                    await pilot.pause(delay=0.05)
-                assert app._iccs_lifecycle.aligning is False
+                await _wait_until(pilot, lambda: not app._iccs_lifecycle.aligning)
 
         asyncio.run(_run())
 
@@ -1726,7 +1749,7 @@ class TestRowActionMenuWiring:
 
         async def _run() -> uuid.UUID:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 table = pilot.app.query_one("#project-event-table", DataTable)
                 table.focus()
                 await pilot.pause()
@@ -1736,7 +1759,7 @@ class TestRowActionMenuWiring:
                 await pilot.pause()
                 await pilot.press("j")  # "Select event" -> "Toggle completed"
                 await pilot.press("enter")
-                await pilot.pause(delay=0.3)
+                await _settle(pilot)
                 return uuid.UUID(row_id)
 
         event_id = asyncio.run(_run())
@@ -1758,11 +1781,11 @@ class TestRowActionMenuWiring:
 
         async def _run() -> uuid.UUID:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 await pilot.press("L")  # Project -> Live data
                 await pilot.pause()
                 table = pilot.app.query_one("#seismogram-table", DataTable)
@@ -1773,7 +1796,7 @@ class TestRowActionMenuWiring:
                 await pilot.press("enter")  # open the row's action menu
                 await pilot.pause()
                 await pilot.press("enter")  # first action: "Toggle select"
-                await pilot.pause(delay=0.3)
+                await _settle(pilot)
                 return uuid.UUID(row_id)
 
         seismogram_id = asyncio.run(_run())
@@ -1797,11 +1820,11 @@ class TestRowActionMenuWiring:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 await pilot.press("L")  # Project -> Live data
                 await pilot.press("L")  # Live data -> Snapshots
                 await pilot.pause()
@@ -1811,7 +1834,7 @@ class TestRowActionMenuWiring:
                 await pilot.press("enter")  # open the row's action menu
                 await pilot.pause()
                 await pilot.press("enter")  # first action: "Show details"
-                await pilot.pause(delay=0.3)
+                await _settle(pilot)
                 assert isinstance(pilot.app.screen, SnapshotDetailsModal)
 
         asyncio.run(_run())
@@ -1844,11 +1867,11 @@ class TestRowActionFooterHotkeys:
 
         async def _run() -> uuid.UUID:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 await pilot.press("L")  # Project -> Live data
                 await pilot.pause()
                 table = pilot.app.query_one("#seismogram-table", DataTable)
@@ -1857,7 +1880,7 @@ class TestRowActionFooterHotkeys:
                 row_id = table.ordered_rows[0].key.value
                 assert row_id is not None
                 await pilot.press("s")  # direct hotkey, no menu
-                await pilot.pause(delay=0.3)
+                await _settle(pilot)
                 return uuid.UUID(row_id)
 
         seismogram_id = asyncio.run(_run())
@@ -1877,7 +1900,7 @@ class TestRowActionFooterHotkeys:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 event_table = pilot.app.query_one("#project-event-table", DataTable)
                 event_table.focus()
                 await pilot.pause()
@@ -1958,11 +1981,11 @@ class TestHotkeyScoping:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 assert app.check_action("new_snapshot", ()) is False  # tab-project
 
                 await pilot.press("L")  # -> tab-seismograms
@@ -1986,11 +2009,11 @@ class TestHotkeyScoping:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 for action in ("open_interactive_tools", "open_align"):
                     assert app.check_action(action, ()) is False  # tab-project
 
@@ -2019,11 +2042,11 @@ class TestHotkeyScoping:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
 
                 event_table = pilot.app.query_one("#project-event-table", DataTable)
                 event_table.focus()
@@ -2050,11 +2073,11 @@ class TestHotkeyScoping:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
 
                 # Leave focus on the stations table (where 'P' is hidden),
                 # then switch tabs — the seismograms-tab branch must not
@@ -2080,11 +2103,11 @@ class TestHotkeyScoping:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 await pilot.press("L")  # -> tab-seismograms
                 await pilot.press("L")  # -> tab-snapshots
                 await pilot.pause()
@@ -2139,11 +2162,11 @@ class TestEventSwitcherRetirement:
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app = cast(AimbatTUI, pilot.app)
                 app._current_event_id = event_id
                 app.refresh_all()
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 bar = pilot.app.query_one("#event-bar", Static)
                 text = str(bar.render())
                 assert "e = switch event" not in text
@@ -2476,7 +2499,7 @@ class TestToggleSeismogramBoolRefresh:
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
                 app = cast(AimbatTUI, pilot.app)
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 app._current_event_id = event_id
                 monkeypatch.setattr(
                     AimbatTUI,
@@ -2525,7 +2548,7 @@ class TestRefreshAllSharesOneSession:
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
                 app = cast(AimbatTUI, pilot.app)
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
                 for panel in (ProjectPanel, SeismogramPanel, SnapshotPanel):
                     _record(panel)
                 app.refresh_all()
@@ -2598,7 +2621,7 @@ class TestAddData:
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
                 app = cast(AimbatTUI, pilot.app)
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
 
                 # The real FileOpen picker browses the filesystem interactively,
                 # which nothing here needs to exercise; short-circuit just that
@@ -2623,7 +2646,7 @@ class TestAddData:
                 await pilot.press("i")  # open the "Add Data" menu
                 await pilot.pause()
                 await pilot.press("enter")  # first data type: SAC
-                await pilot.pause(delay=0.5)
+                await _settle(pilot)
 
         asyncio.run(_run())
 

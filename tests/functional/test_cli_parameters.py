@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from cli_support import error_text
 from sqlalchemy import Engine
 
 from aimbat import settings
@@ -145,7 +146,7 @@ class TestPhaseParameters:
         assert exc_info.value.code == 1
         assert (
             f"bandpass_fmax must be below the Nyquist frequency ({nyquist} Hz)."
-            in " ".join(capsys.readouterr().err.split())
+            in error_text(capsys.readouterr().err)
         )
         assert _phase_parameters(cli_json, event_id)["bandpass_apply"] is False
 

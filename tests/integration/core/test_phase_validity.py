@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pandas import Timedelta
-from phase_db import T0, db, make_event, make_pick, make_seismogram, session
+from project_db import T0, make_event, make_pick, make_seismogram
 from sqlmodel import Session
 
 from aimbat.core import add_phase
@@ -16,8 +16,6 @@ from aimbat.models import (
     AimbatSeismogramParametersRead,
     AimbatSeismogramQuality,
 )
-
-__all__ = ["db", "session"]
 
 type TwoMembers = tuple[AimbatPhase, UUID, UUID]
 

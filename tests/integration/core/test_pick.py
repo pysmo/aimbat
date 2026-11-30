@@ -5,6 +5,7 @@ from collections import Counter
 from uuid import UUID
 
 import pytest
+from project_db import first
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
@@ -19,8 +20,7 @@ from aimbat.models import (
 
 
 def test_dump_by_event(loaded_session: Session) -> None:
-    event = loaded_session.exec(select(AimbatEvent)).first()
-    assert event is not None
+    event = first(loaded_session, AimbatEvent)
     expected = {
         str(p.id)
         for p in loaded_session.exec(
@@ -64,8 +64,7 @@ def test_sorted_by_station_channel_phase_and_time(loaded_session: Session) -> No
 
 def test_delete_removes_only_the_pick(phased_engine: Engine) -> None:
     with Session(phased_engine) as session:
-        pick = session.exec(select(AimbatPick)).first()
-        assert pick is not None
+        pick = first(session, AimbatPick)
         pick_id, seismogram_id = pick.id, pick.seismogram_id
         members = session.exec(select(AimbatSeismogramParameters)).all()
         before = [m.model_dump() for m in members]
@@ -114,8 +113,7 @@ class TestPickSummary:
         assert _summary(loaded_session) == expected
 
     def test_a_deleted_pick_lowers_the_count(self, loaded_session: Session) -> None:
-        pick = loaded_session.exec(select(AimbatPick)).first()
-        assert pick is not None
+        pick = first(loaded_session, AimbatPick)
         seismogram = pick.seismogram
         key = (seismogram.event_id, pick.phase_name, seismogram.station.component)
         picked, total = _summary(loaded_session)[key]

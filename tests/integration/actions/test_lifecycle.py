@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from project_db import count
 from sqlalchemy import Engine
 from sqlmodel import Session, SQLModel, col, select
 
@@ -41,10 +42,6 @@ def _rows(engine: Engine, model: type[SQLModel], **where: object) -> list[SQLMod
         statement = statement.where(col(getattr(model, name)) == value)
     with Session(engine) as session:
         return list(session.exec(statement).all())
-
-
-def _count(engine: Engine, model: type[SQLModel], **where: object) -> int:
-    return len(_rows(engine, model, **where))
 
 
 @pytest.fixture
@@ -83,7 +80,7 @@ def _quality_ids(engine: Engine, seismogram_id: uuid.UUID) -> list[uuid.UUID]:
 
 def _assert_seismogram_gone(engine: Engine, seismogram_id: uuid.UUID) -> None:
     for model in (AimbatPick, AimbatSeismogramParameters, AimbatDataSource):
-        assert not _count(engine, model, seismogram_id=seismogram_id), model
+        assert not count(engine, model, seismogram_id=seismogram_id), model
     with Session(engine) as session:
         assert session.get(AimbatSeismogram, seismogram_id) is None
 
@@ -93,11 +90,11 @@ class TestDeleteSeismogram:
         self, loaded_engine: Engine, phases: list[uuid.UUID], victim: uuid.UUID
     ) -> None:
         members = {
-            p: _count(loaded_engine, AimbatSeismogramParameters, phase_id=p)
+            p: count(loaded_engine, AimbatSeismogramParameters, phase_id=p)
             for p in phases
         }
-        picks = _count(loaded_engine, AimbatPick)
-        victim_picks = _count(loaded_engine, AimbatPick, seismogram_id=victim)
+        picks = count(loaded_engine, AimbatPick)
+        victim_picks = count(loaded_engine, AimbatPick, seismogram_id=victim)
         quality = _quality_ids(loaded_engine, victim)
         assert quality
 
@@ -106,13 +103,13 @@ class TestDeleteSeismogram:
         _assert_seismogram_gone(loaded_engine, victim)
         with Session(loaded_engine) as session:
             assert all(session.get(AimbatSeismogramQuality, q) is None for q in quality)
-        assert _count(loaded_engine, AimbatPick) == picks - victim_picks
+        assert count(loaded_engine, AimbatPick) == picks - victim_picks
         for phase_id in phases:
             assert (
-                _count(loaded_engine, AimbatSeismogramParameters, phase_id=phase_id)
+                count(loaded_engine, AimbatSeismogramParameters, phase_id=phase_id)
                 == members[phase_id] - 1
             )
-        assert _count(loaded_engine, AimbatPhase) == len(phases)
+        assert count(loaded_engine, AimbatPhase) == len(phases)
 
     def test_frozen_snapshot_copies_stay(
         self, loaded_engine: Engine, phases: list[uuid.UUID], victim: uuid.UUID
@@ -126,7 +123,7 @@ class TestDeleteSeismogram:
             AimbatSeismogramParametersSnapshot,
             AimbatSeismogramQualitySnapshot,
         ):
-            assert _count(
+            assert count(
                 loaded_engine, model, snapshot_id=snapshot.id, seismogram_id=victim
             ), model
 
@@ -169,14 +166,14 @@ class TestDeleteStationAndEvent:
                     )
                 ).all()
             )
-        seismograms = _count(loaded_engine, AimbatSeismogram)
+        seismograms = count(loaded_engine, AimbatSeismogram)
 
         actions.delete_stations([station_id])
 
         for seismogram_id in doomed:
             _assert_seismogram_gone(loaded_engine, seismogram_id)
-        assert _count(loaded_engine, AimbatSeismogram) == seismograms - len(doomed)
-        assert _count(loaded_engine, AimbatPhase) == len(phases)
+        assert count(loaded_engine, AimbatSeismogram) == seismograms - len(doomed)
+        assert count(loaded_engine, AimbatPhase) == len(phases)
 
     def test_deleting_an_event_deletes_its_phases_and_seismograms(
         self, loaded_engine: Engine, phases: list[uuid.UUID]
@@ -191,18 +188,18 @@ class TestDeleteStationAndEvent:
                     )
                 ).all()
             )
-        other_seismograms = _count(loaded_engine, AimbatSeismogram, event_id=other_id)
+        other_seismograms = count(loaded_engine, AimbatSeismogram, event_id=other_id)
 
         actions.delete_events([event_id])
 
         for seismogram_id in doomed:
             _assert_seismogram_gone(loaded_engine, seismogram_id)
         for phase_id in phases:
-            assert not _count(loaded_engine, AimbatPhaseParameters, phase_id=phase_id)
-            assert not _count(loaded_engine, AimbatSnapshot, phase_id=phase_id)
+            assert not count(loaded_engine, AimbatPhaseParameters, phase_id=phase_id)
+            assert not count(loaded_engine, AimbatSnapshot, phase_id=phase_id)
         assert [p.id for p in _rows(loaded_engine, AimbatPhase)] == [other_phase]  # type: ignore[attr-defined]
         assert (
-            _count(loaded_engine, AimbatSeismogram, event_id=other_id)
+            count(loaded_engine, AimbatSeismogram, event_id=other_id)
             == other_seismograms
         )
 
@@ -214,14 +211,14 @@ class TestPrune:
         (source,) = _rows(loaded_engine, AimbatDataSource, seismogram_id=victim)
         assert isinstance(source, AimbatDataSource)
         Path(source.sourcename).unlink()
-        snapshots = _count(loaded_engine, AimbatSnapshot)
-        seismograms = _count(loaded_engine, AimbatSeismogram)
+        snapshots = count(loaded_engine, AimbatSnapshot)
+        seismograms = count(loaded_engine, AimbatSeismogram)
 
         result = actions.prune_data("all", confirm=lambda _: True)
 
         assert result.pruned
         assert [o.seismogram_id for o in result.orphans] == [victim]
         _assert_seismogram_gone(loaded_engine, victim)
-        assert _count(loaded_engine, AimbatSeismogram) == seismograms - 1
-        assert _count(loaded_engine, AimbatSnapshot) == snapshots
-        assert _count(loaded_engine, AimbatPhase) == len(phases)
+        assert count(loaded_engine, AimbatSeismogram) == seismograms - 1
+        assert count(loaded_engine, AimbatSnapshot) == snapshots
+        assert count(loaded_engine, AimbatPhase) == len(phases)

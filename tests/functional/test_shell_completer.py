@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 from cyclopts import App, Argument
+from project_db import first
 from prompt_toolkit.completion import CompleteEvent, Completion
 from prompt_toolkit.document import Document
 from sqlalchemy import Engine
@@ -207,8 +208,7 @@ class TestIdCompletion:
             monkeypatch: The pytest monkeypatch fixture.
         """
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             event_id = event.id
             expected = set(
                 session.exec(
@@ -471,8 +471,7 @@ class TestCaching:
         """
         before = _ids(completer, "seismogram delete ")
         with Session(loaded_engine) as session:
-            seismogram = session.exec(select(AimbatSeismogram)).first()
-            assert seismogram is not None
+            seismogram = first(session, AimbatSeismogram)
             session.delete(seismogram)
             session.commit()
 

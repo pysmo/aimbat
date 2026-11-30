@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 from cyclopts import App
+from project_db import first
 from sqlalchemy import Engine
 from sqlmodel import Session, select
 
@@ -117,8 +118,7 @@ def test_every_command_runs_or_is_excluded() -> None:
 def ids(phased_engine: Engine) -> dict[str, str]:
     """IDs to fill the templates with, after an ICCS and an MCCC run."""
     with Session(phased_engine) as session:
-        event = session.exec(select(AimbatEvent)).first()
-        assert event is not None
+        event = first(session, AimbatEvent)
         phase_id = session.exec(
             select(AimbatPhase.id).where(AimbatPhase.event_id == event.id)
         ).one()

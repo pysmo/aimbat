@@ -11,6 +11,7 @@ from uuid import UUID
 import pytest
 from loguru import logger
 from pandas import Timedelta, Timestamp
+from project_db import count, first
 from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlmodel import Session, select
@@ -63,11 +64,6 @@ def _picks(engine: Engine) -> dict[tuple[UUID, str], Any]:
         }
 
 
-def _count(engine: Engine, model: type[Any]) -> int:
-    with Session(engine) as session:
-        return len(session.exec(select(model)).all())
-
-
 @pytest.fixture
 def fiji(tmp_path: Path) -> list[Path]:
     """Four seismograms of one event, with labelled P and pP picks."""
@@ -108,7 +104,7 @@ class TestPicks:
         result = actions.add_data(fiji, DataType.SAC, dry_run=True, engine=engine)
         assert result.pick_changes
         assert not _picks(engine)
-        assert _count(engine, AimbatSeismogram) == 0
+        assert count(engine, AimbatSeismogram) == 0
 
     def test_phases_selects_the_picks_to_store(
         self, engine: Engine, fiji: list[Path]
@@ -116,13 +112,13 @@ class TestPicks:
         _edit(fiji[0], kt0=None)
         actions.add_data(fiji, DataType.SAC, phases=["pP"], engine=engine)
         assert {name for _, name in _picks(engine)} == {"pP"}
-        assert _count(engine, AimbatSeismogram) == len(fiji)
+        assert count(engine, AimbatSeismogram) == len(fiji)
 
     def test_unnamed_pick_is_refused(self, engine: Engine, fiji: list[Path]) -> None:
         _edit(fiji[1], kt0=None)
         with pytest.raises(ValueError, match="without a phase name in t0"):
             actions.add_data(fiji, DataType.SAC, engine=engine)
-        assert _count(engine, AimbatSeismogram) == 0
+        assert count(engine, AimbatSeismogram) == 0
 
     def test_unlabelled_a_is_p(self, engine: Engine, fiji: list[Path]) -> None:
         (path,) = fiji[:1]
@@ -161,7 +157,7 @@ class TestPhases:
         with Session(engine) as session:
             phase = session.get_one(AimbatPhase, phase_id)
             assert len(phase.seismogram_parameters) == 4
-        assert _count(engine, AimbatSnapshot) == 1
+        assert count(engine, AimbatSnapshot) == 1
 
     def test_changed_pick_makes_quality_invalid(
         self, engine: Engine, fiji: list[Path]
@@ -220,7 +216,7 @@ class TestStationCoordinates:
                 before.longitude,
                 before.elevation,
             )
-            assert _count(engine, AimbatSeismogram) == 2
+            assert count(engine, AimbatSeismogram) == 2
         assert any("Keeping the stored coordinates" in m for m in messages)
 
     @pytest.mark.parametrize(
@@ -240,7 +236,7 @@ class TestStationCoordinates:
             match=rf"{re.escape(str(first))}, beyond the tolerance of 100 m",
         ):
             actions.add_data([second], DataType.SAC, engine=engine)
-        assert _count(engine, AimbatSeismogram) == 1
+        assert count(engine, AimbatSeismogram) == 1
 
     def test_the_tolerance_is_a_setting(
         self, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -260,7 +256,7 @@ class TestRefusals:
         _edit(fiji[1], evdp=depth + 1)
         with pytest.raises(ValueError, match=rf"{re.escape(str(fiji[0]))}: depth"):
             actions.add_data(fiji, DataType.SAC, engine=engine)
-        assert _count(engine, AimbatEvent) == 0
+        assert count(engine, AimbatEvent) == 0
 
     def test_re_add_with_another_event(
         self, engine: Engine, fiji: list[Path], tmp_path: Path
@@ -298,7 +294,7 @@ class TestRefusals:
         paths = [_copy([s], tmp_path / str(i))[0] for i, s in enumerate(sources)]
         with pytest.raises(ValueError, match="one seismogram per event"):
             actions.add_data(paths, DataType.SAC, engine=engine)
-        assert _count(engine, AimbatSeismogram) == 0
+        assert count(engine, AimbatSeismogram) == 0
 
     def test_channel_without_a_component(
         self, engine: Engine, fiji: list[Path]
@@ -306,7 +302,7 @@ class TestRefusals:
         _edit(fiji[0], kcmpnm="BH")
         with pytest.raises(ValidationError):
             actions.add_data(fiji, DataType.SAC, engine=engine)
-        assert _count(engine, AimbatSeismogram) == 0
+        assert count(engine, AimbatSeismogram) == 0
 
 
 def _pick_entries(
@@ -344,7 +340,7 @@ class TestJsonPicks:
         self, loaded: Engine, tmp_path: Path
     ) -> None:
         entries = _pick_entries(loaded, "S", Timedelta(seconds=5))
-        sources = _count(loaded, AimbatDataSource)
+        sources = count(loaded, AimbatDataSource)
         result = actions.add_data(
             [_pick_file(tmp_path / "picks.json", entries)],
             DataType.JSON_PICKS,
@@ -356,7 +352,7 @@ class TestJsonPicks:
         for change in result.pick_changes:
             assert picks[(change.seismogram_id, "S")] == change.time
             assert change.channel.endswith(".BHZ")
-        assert _count(loaded, AimbatDataSource) == sources
+        assert count(loaded, AimbatDataSource) == sources
 
     def test_later_command_moves_a_pick(self, loaded: Engine, tmp_path: Path) -> None:
         entries = _pick_entries(loaded, "P", Timedelta(seconds=1))[:1]
@@ -535,8 +531,7 @@ class TestJsonPicks:
     ) -> None:
         path = _pick_file(tmp_path / "picks.json", _pick_entries(loaded, "S"))
         with Session(loaded) as session:
-            seismogram = session.exec(select(AimbatSeismogram)).first()
-            assert seismogram is not None
+            seismogram = first(session, AimbatSeismogram)
             record_id = getattr(seismogram, record)
         with pytest.raises(ValueError, match="does not apply"):
             actions.add_data(
