@@ -24,6 +24,7 @@ from aimbat.core._snapshot import (
     dump_phase_quality_snapshot_table,
     dump_seismogram_parameter_snapshot_table,
     dump_seismogram_quality_snapshot_table,
+    dump_snapshot_quality_table,
     dump_snapshot_results,
     dump_snapshot_table,
     get_snapshot_quality,
@@ -138,6 +139,32 @@ class TestTables:
         stats = get_snapshot_quality(loaded_session, after_mccc.id)
         assert stats.snapshot_id == after_mccc.id
         assert stats.mccc_rmse is not None
+
+    def test_snapshot_quality_unknown_snapshot_raises(
+        self, loaded_session: Session
+    ) -> None:
+        with pytest.raises(NoResultFound):
+            get_snapshot_quality(loaded_session, uuid.uuid4())
+
+    def test_snapshot_quality_table(
+        self, loaded_session: Session, phase: AimbatPhase, after_mccc: AimbatSnapshot
+    ) -> None:
+        other_event_id = loaded_session.exec(
+            select(AimbatEvent.id).where(AimbatEvent.id != phase.event_id)
+        ).first()
+        assert other_event_id is not None
+        other = add_phase(loaded_session, other_event_id, "P", "Z")
+
+        rows = dump_snapshot_quality_table(loaded_session, phase_id=phase.id)
+
+        by_id = {row["snapshot_id"]: row for row in rows}
+        assert set(by_id) == {
+            str(s.id) for s in get_snapshots(loaded_session, phase.id)
+        }
+        assert by_id[str(after_mccc.id)]["mccc_rmse"] is not None
+        assert all("station_id" not in row for row in rows)
+        everything = dump_snapshot_quality_table(loaded_session)
+        assert {row["phase_id"] for row in everything} == {str(phase.id), str(other.id)}
 
 
 class TestSnapshotResults:
