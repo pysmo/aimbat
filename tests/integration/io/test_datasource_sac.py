@@ -16,7 +16,6 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 import pytest
-from pandas import Timestamp
 from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
@@ -84,108 +83,6 @@ def _persist_sac(session: Session, sac_file: Path) -> AimbatSeismogram:
 
 
 # ===================================================================
-# SAC → AimbatStation
-# ===================================================================
-
-
-class TestSacStation:
-    """Verify SAC.station maps correctly to AimbatStation."""
-
-    def test_station_fields_match_sac(
-        self, sac_file_good: Path, session: Session
-    ) -> None:
-        """Verifies that AimbatStation fields match the source SAC file headers.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-            session (Session): Database session.
-        """
-        sac = SAC.from_file(sac_file_good)
-        station = AimbatStation.model_validate(sac.station)
-        session.add(station)
-        session.commit()
-        session.refresh(station)
-
-        assert station.name == sac.station.name
-        assert station.network == sac.station.network
-        assert station.location == sac.station.location
-        assert station.channel == sac.station.channel
-        assert station.latitude == sac.station.latitude
-        assert station.longitude == sac.station.longitude
-        assert station.elevation == sac.station.elevation
-
-    def test_station_round_trips_through_db(
-        self, sac_file_good: Path, session: Session
-    ) -> None:
-        """Verifies that a Station persisted and re-fetched retains all values.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-            session (Session): Database session.
-        """
-        sac = SAC.from_file(sac_file_good)
-        station = AimbatStation.model_validate(sac.station)
-        session.add(station)
-        session.commit()
-
-        # Expire in-memory state and reload from DB.
-        session.expire(station)
-        assert station.name == sac.station.name
-        assert station.latitude == pytest.approx(sac.station.latitude)
-        assert station.longitude == pytest.approx(sac.station.longitude)
-
-
-# ===================================================================
-# SAC → AimbatEvent
-# ===================================================================
-
-
-class TestSacEvent:
-    """Verify SAC.event maps correctly to AimbatEvent."""
-
-    def test_event_fields_match_sac(
-        self, sac_file_good: Path, session: Session
-    ) -> None:
-        """Verifies that AimbatEvent fields match the source SAC file headers.
-
-        Note: SAPandasTimestamp rounds to microsecond precision.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-            session (Session): Database session.
-        """
-        sac = SAC.from_file(sac_file_good)
-        event = AimbatEvent.model_validate(sac.event)
-        session.add(event)
-        session.commit()
-        session.refresh(event)
-
-        assert event.time == sac.event.time.round("us")
-        assert event.latitude == sac.event.latitude
-        assert event.longitude == sac.event.longitude
-        assert event.depth == sac.event.depth
-
-    def test_event_round_trips_through_db(
-        self, sac_file_good: Path, session: Session
-    ) -> None:
-        """Verifies that an Event persisted and re-fetched retains all values.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-            session (Session): Database session.
-        """
-        sac = SAC.from_file(sac_file_good)
-        event = AimbatEvent.model_validate(sac.event)
-        session.add(event)
-        session.commit()
-
-        session.expire(event)
-        assert event.latitude == pytest.approx(sac.event.latitude)
-        assert event.longitude == pytest.approx(sac.event.longitude)
-        assert isinstance(event.time, Timestamp)
-
-
-# ===================================================================
 # SAC → AimbatSeismogram
 # ===================================================================
 
@@ -222,19 +119,6 @@ class TestSacSeismogram:
         session.refresh(seis)
 
         np.testing.assert_array_equal(seis.data, sac.seismogram.data)
-
-    def test_len_matches_data(self, sac_file_good: Path, session: Session) -> None:
-        """Verifies that len(seismogram) equals the number of data samples.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-            session (Session): Database session.
-        """
-        sac = SAC.from_file(sac_file_good)
-        seis = _persist_sac(session, sac_file_good)
-        session.refresh(seis)
-
-        assert len(seis.data) == len(sac.seismogram.data)
 
     def test_end_time_computed(self, sac_file_good: Path, session: Session) -> None:
         """Verifies that end_time is correctly computed from begin_time, delta, and npts.

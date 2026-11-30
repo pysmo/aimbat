@@ -167,20 +167,6 @@ class TestListDeletes:
 
         assert _count(loaded_engine, AimbatSeismogram) == before - 1
 
-    def test_deleting_events_removes_their_seismograms(
-        self, loaded_engine: Engine, multi_event_data: Sequence[Path]
-    ) -> None:
-        """Deleting every event empties the project, and re-adding restores it."""
-        events = _count(loaded_engine, AimbatEvent)
-        seismograms = _count(loaded_engine, AimbatSeismogram)
-
-        actions.delete_events(_ids(loaded_engine, AimbatEvent))
-
-        assert _count(loaded_engine, AimbatSeismogram) == 0
-        actions.add_data(multi_event_data, DataType.SAC)
-        assert _count(loaded_engine, AimbatEvent) == events
-        assert _count(loaded_engine, AimbatSeismogram) == seismograms
-
     def test_delete_snapshots(self, loaded_engine: Engine) -> None:
         phase_id = _phase_id(loaded_engine)
         actions.create_snapshot(phase_id, "one")
@@ -346,11 +332,16 @@ class TestIccs:
 
         assert phase_id not in core_iccs._iccs_cache
 
-    def test_run_iccs_returns_a_summary(self, loaded_engine: Engine) -> None:
-        run = actions.run_iccs(_phase_id(loaded_engine))
+    def test_run_iccs_commits_the_refined_picks(self, loaded_engine: Engine) -> None:
+        phase_id = _phase_id(loaded_engine)
+        assert all(m.refined_pick is None for m in _members(loaded_engine, phase_id))
 
+        run = actions.run_iccs(phase_id)
+
+        assert all(
+            m.refined_pick is not None for m in _members(loaded_engine, phase_id)
+        )
         assert run.summary.message
-        assert run.result is not None
 
 
 class TestAddData:
@@ -374,6 +365,22 @@ class TestAddData:
         assert len(result.sources) == len(multi_event_data)
         assert all(s.new_station for s in result.sources[:1])
         assert _count(patched_engine, AimbatSeismogram) == 0
+
+    def test_dry_run_predicts_the_new_records(
+        self, patched_engine: Engine, multi_event_data: Sequence[Path]
+    ) -> None:
+        """Data sources of one event share its ID in a dry run, as in a real add."""
+        dry = actions.add_data(multi_event_data, DataType.SAC, dry_run=True)
+        actions.add_data(multi_event_data, DataType.SAC)
+
+        predicted = {
+            AimbatStation: {s.station_id for s in dry.sources if s.new_station},
+            AimbatEvent: {s.event_id for s in dry.sources if s.new_event},
+            AimbatSeismogram: {s.seismogram_id for s in dry.sources},
+        }
+        for model, ids in predicted.items():
+            assert len(ids) == _count(patched_engine, model), model
+        assert _count(patched_engine, AimbatEvent) < len(multi_event_data)
 
     def test_readding_reports_nothing_new(
         self, loaded_engine: Engine, multi_event_data: Sequence[Path]

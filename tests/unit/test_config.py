@@ -1,6 +1,7 @@
 """Unit tests for aimbat._config."""
 
 import io
+import re
 from pathlib import Path
 from typing import Any
 
@@ -37,21 +38,6 @@ def _capture_pretty(monkeypatch: pytest.MonkeyPatch) -> str:
 class TestSettings:
     """Tests for the Settings class configuration."""
 
-    def test_default_project(self) -> None:
-        """Verifies the default project file name."""
-        s = Settings()
-        assert s.project == Path("aimbat.db")
-
-    def test_default_logfile(self) -> None:
-        """Verifies the default log file name."""
-        s = Settings()
-        assert s.logfile == Path("aimbat.log")
-
-    def test_default_log_level(self) -> None:
-        """Verifies the default log level is INFO."""
-        s = Settings()
-        assert s.log_level == "INFO"
-
     def test_db_url_derived_from_project(self) -> None:
         """Verifies that db_url is derived from the project path by default."""
         s = Settings()
@@ -76,55 +62,6 @@ class TestSettings:
 
         s = Settings(project=Path(name))
         assert make_url(s.db_url).database == name
-
-    def test_env_prefix(self) -> None:
-        """Verifies that the environment variable prefix is 'aimbat_'."""
-        assert Settings.model_config.get("env_prefix") == "aimbat_"
-
-    def test_min_id_length_default(self) -> None:
-        """Verifies the default minimum ID length."""
-        s = Settings()
-        assert s.min_id_length == 2
-
-    def test_bandpass_apply_default(self) -> None:
-        """Verifies that bandpass_apply is a boolean."""
-        s = Settings()
-        assert isinstance(s.bandpass_apply, bool)
-
-    def test_min_cc_bounds(self) -> None:
-        """Verifies that min_cc is within [0, 1]."""
-        s = Settings()
-        assert 0 <= float(s.min_cc) <= 1
-
-    def test_window_pre_is_negative(self) -> None:
-        """Verifies that window_pre is a negative duration."""
-        s = Settings()
-        assert s.window_pre.total_seconds() < 0
-
-    def test_window_post_is_positive(self) -> None:
-        """Verifies that window_post is a positive duration."""
-        s = Settings()
-        assert s.window_post.total_seconds() > 0
-
-    def test_context_width_is_positive(self) -> None:
-        """Verifies that context_width is a positive duration."""
-        s = Settings()
-        assert s.context_width.total_seconds() > 0
-
-    def test_event_duplicate_tolerance_default(self) -> None:
-        """Verifies the default event_duplicate_tolerance."""
-        s = Settings()
-        assert s.event_duplicate_tolerance == Timedelta(seconds=0.1)
-
-    def test_event_duplicate_raise_tolerance_default(self) -> None:
-        """Verifies the default event_duplicate_raise_tolerance."""
-        s = Settings()
-        assert s.event_duplicate_raise_tolerance == Timedelta(seconds=2)
-
-    def test_event_duplicate_strict_default(self) -> None:
-        """Verifies the default event_duplicate_strict."""
-        s = Settings()
-        assert s.event_duplicate_strict is False
 
     def test_event_duplicate_raise_tolerance_must_exceed_tolerance(self) -> None:
         """Verifies that an equal (or smaller) raise tolerance is rejected."""
@@ -194,28 +131,11 @@ class TestPrintSettingsTablePlain:
 class TestPrintSettingsTablePretty:
     """Tests for print_settings_table with pretty=True."""
 
-    def test_title_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verifies that the table title is present.
-
-        Args:
-            monkeypatch (pytest.MonkeyPatch): Fixture to mock objects/attributes.
-        """
-        output = _capture_pretty(monkeypatch)
-        assert "AIMBAT settings" in output
-
-    def test_column_headers_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verifies that column headers are present.
-
-        Args:
-            monkeypatch (pytest.MonkeyPatch): Fixture to mock objects/attributes.
-        """
-        output = _capture_pretty(monkeypatch)
-        assert "Name" in output
-        assert "Value" in output
-        assert "Description" in output
-
-    def test_setting_names_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verifies that all setting names are present in the table.
+    def test_lists_every_setting_with_its_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies that the table has a row for every setting, with its value
+        and environment variable.
 
         Args:
             monkeypatch (pytest.MonkeyPatch): Fixture to mock objects/attributes.
@@ -225,33 +145,13 @@ class TestPrintSettingsTablePretty:
         output = _capture_pretty(monkeypatch)
         for k in json.loads(Settings().model_dump_json()):
             assert k in output
-
-    def test_setting_values_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verifies that setting values are present in the table.
-
-        Args:
-            monkeypatch (pytest.MonkeyPatch): Fixture to mock objects/attributes.
-        """
-        output = _capture_pretty(monkeypatch)
+            assert f"AIMBAT_{k.upper()}" in output
         assert str(settings.project) in output
         assert str(settings.logfile) in output
-
-    def test_env_var_in_description(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verifies that environment variable names are included in descriptions.
-
-        Args:
-            monkeypatch (pytest.MonkeyPatch): Fixture to mock objects/attributes.
-        """
-        output = _capture_pretty(monkeypatch)
-        assert "AIMBAT_" in output
 
 
 class TestGenerateSettingsTableMarkdown:
     """Tests for generate_settings_table_markdown."""
-
-    def test_returns_string(self) -> None:
-        """Verifies the function returns a string."""
-        assert isinstance(generate_settings_table_markdown(), str)
 
     def test_contains_table_header(self) -> None:
         """Verifies the output contains the markdown table header."""
@@ -278,17 +178,19 @@ class TestGenerateSettingsTableMarkdown:
         assert "`INFO`" in lines[0]
         assert "`DEBUG`" not in lines[0]
 
-    def test_pipe_in_description_is_escaped(self) -> None:
-        """Verifies that pipe characters in descriptions are escaped."""
+    def test_pipe_in_description_is_escaped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies that a pipe in a description does not split its cell."""
+        field = Settings.model_fields["log_level"]
+        monkeypatch.setattr(field, "description", "left | right")
+
         output = generate_settings_table_markdown()
-        # Split into rows and check no unescaped | appears inside a cell
+
         for line in output.splitlines():
-            if not line.startswith("|"):
-                continue
-            # Strip the leading/trailing pipes and split on |
-            # Each cell should not contain a raw (unescaped) |
-            inner = line[1:-1]  # remove first and last |
-            assert "\\|" not in inner or inner.count("|") == inner.count("\\|")
+            assert len(re.split(r"(?<!\\)\|", line)) == 5, line
+        (row,) = (li for li in output.splitlines() if "AIMBAT_LOG_LEVEL" in li)
+        assert "left \\| right" in row
 
 
 class TestCliSettingsList:

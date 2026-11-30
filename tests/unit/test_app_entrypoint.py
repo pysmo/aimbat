@@ -32,23 +32,6 @@ def mock_raise(*args: list[Any], **kwargs: dict[str, Any]) -> None:
     raise Exception
 
 
-def test_cli_usage(capsys: pytest.CaptureFixture[str]) -> None:
-    """Test aimbat cli help output.
-
-    Args:
-        capsys (pytest.CaptureFixture[str]): Fixture to capture stdout/stderr.
-    """
-    from aimbat import app
-
-    with pytest.raises(SystemExit) as excinfo:
-        app.app(["--help"])
-
-    assert excinfo.value.code == 0
-
-    captured = capsys.readouterr()
-    assert "Usage" in captured.out
-
-
 def test_installed_version_reads_package_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

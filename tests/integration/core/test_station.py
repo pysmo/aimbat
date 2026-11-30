@@ -89,60 +89,9 @@ class TestDeleteStation:
 class TestGetStationsInEvent:
     """Tests for retrieving stations in a specific event."""
 
-    def test_returns_stations_for_event(self, loaded_session: Session) -> None:
-        """Verifies that stations for the given event are returned.
-
-        Args:
-            loaded_session: The database session.
-        """
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        stations = get_stations_in_event(loaded_session, event.id)
-        assert len(stations) > 0, "Expected at least one station for the given event"
-
-    def test_returns_aimbat_station_instances(self, loaded_session: Session) -> None:
-        """Verifies that all returned items are AimbatStation instances.
-
-        Args:
-            loaded_session: The database session.
-        """
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        stations = get_stations_in_event(loaded_session, event.id)
-        assert all(isinstance(s, AimbatStation) for s in stations), (
-            "All returned items should be AimbatStation instances"
-        )
-
-    def test_as_json_returns_list_of_dicts(self, loaded_session: Session) -> None:
-        """Verifies that as_json=True returns a list of dicts.
-
-        Args:
-            loaded_session: The database session.
-        """
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        result = get_stations_in_event(loaded_session, event.id, as_json=True)
-        assert isinstance(result, list), "Expected a list when as_json=True"
-        assert all(isinstance(item, dict) for item in result), (
-            "Each element should be a dict when as_json=True"
-        )
-
-    def test_as_json_count_matches_objects(self, loaded_session: Session) -> None:
-        """Verifies that as_json=True and as_json=False return the same number of stations.
-
-        Args:
-            loaded_session: The database session.
-        """
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        objects = get_stations_in_event(loaded_session, event.id, as_json=False)
-        json_list = get_stations_in_event(loaded_session, event.id, as_json=True)
-        assert len(objects) == len(json_list), (
-            "Object and JSON representations should have the same length"
-        )
-
     def test_stations_belong_to_event(self, loaded_session: Session) -> None:
-        """Verifies that the returned stations are associated with the event.
+        """Verifies that exactly the stations of the event are returned, as
+        records and as JSON.
 
         Args:
             loaded_session: The database session.
@@ -151,10 +100,9 @@ class TestGetStationsInEvent:
         assert event is not None
         station_ids = {s.station_id for s in event.seismograms}
         stations = get_stations_in_event(loaded_session, event.id, as_json=False)
-        returned_ids = {s.id for s in stations}
-        assert returned_ids == station_ids, (
-            "Returned station IDs should match those linked to the event"
-        )
+        assert {s.id for s in stations} == station_ids
+        dumped = get_stations_in_event(loaded_session, event.id, as_json=True)
+        assert {uuid.UUID(d["id"]) for d in dumped} == station_ids
 
 
 class TestDumpStationTableToJson:

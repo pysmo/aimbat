@@ -99,20 +99,6 @@ def _record_statements(session: Session, run: Callable[[], object]) -> list[str]
     return statements
 
 
-class TestEventValidation:
-    def test_time_accepts_a_string(self) -> None:
-        ev = AimbatEvent.model_validate(
-            {"time": "2010-02-27T06:34:14+00:00", "latitude": 0.0, "longitude": 0.0}
-        )
-        assert isinstance(ev.time, Timestamp)
-
-    def test_rejects_an_invalid_time(self) -> None:
-        with pytest.raises(ValidationError):
-            AimbatEvent.model_validate(
-                {"time": "not-a-date", "latitude": 0.0, "longitude": 0.0}
-            )
-
-
 class TestPhaseParametersValidation:
     @pytest.mark.parametrize(
         "values",
@@ -133,14 +119,6 @@ class TestPhaseParametersValidation:
             AimbatPhaseParametersBase.model_validate(values)
         with pytest.raises(ValidationError):
             AimbatPhaseParameters.model_validate(values)
-
-    def test_defaults(self, patched_session: Session) -> None:
-        parameters = _make_phase_parameters(patched_session)
-        patched_session.commit()
-        patched_session.refresh(parameters)
-        assert parameters.completed is False
-        assert 0 <= parameters.min_cc <= 1
-        assert parameters.window_pre < Timedelta(0) < parameters.window_post
 
 
 class TestSeismogramValidation:

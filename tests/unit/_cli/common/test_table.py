@@ -1,11 +1,13 @@
 """Unit tests for aimbat._cli.common._table."""
 
+import io
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pandas import Timedelta
 from pydantic import BaseModel, Field
+from rich.console import Console
 
 from aimbat._cli.common._table import json_to_table
 from aimbat.models._format import RichColSpec
@@ -87,22 +89,26 @@ class TestJsonToTable:
         assert "Is Active" in headers
         assert table.row_count == 2
 
-    def test_raw_mode_ignores_specs(self, mock_console_cls: MagicMock) -> None:
-        """Verifies that raw=True ignores RichColSpec and formatters."""
-        mock_console = mock_console_cls.return_value
-        data = {"id": 1, "name": "Alice", "score": 95.5}
+    @pytest.mark.parametrize(
+        ("raw", "header", "score"),
+        [(False, "User ID", "95.5 pts"), (True, "id", "95.5")],
+    )
+    def test_raw_mode_ignores_specs(
+        self, mock_console_cls: MagicMock, raw: bool, header: str, score: str
+    ) -> None:
+        """Verifies that raw=True ignores the titles and formatters of RichColSpec."""
+        json_to_table(
+            [{"id": 1, "name": "Alice", "score": 95.5}], RichMockModel, raw=raw
+        )
 
-        # RichMockModel has score formatter returning "95.5 pts"
-        # In raw mode it should just be "95.5" (str(val))
-        json_to_table(data, RichMockModel, raw=True)
-
-        table = mock_console.print.call_args[0][0]
-        # In vertical table, values are in second column
-        # We need to find the "score" row.
-        # Row data are not easily accessible from rich.table.Table without private access
-        # but we can check column headers aren't overridden by RichColSpec
-        headers = [col.header for col in table.columns]
-        assert "User ID" not in headers  # RichColSpec.display_title ignored
+        table = mock_console_cls.return_value.print.call_args[0][0]
+        buffer = io.StringIO()
+        Console(file=buffer, width=200).print(table)
+        rendered = buffer.getvalue()
+        assert header in rendered
+        assert f" {score} " in rendered
+        if raw:
+            assert "pts" not in rendered and "User ID" not in rendered
 
     def test_column_order(self, mock_console_cls: MagicMock) -> None:
         """Verifies that column_order is respected."""

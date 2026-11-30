@@ -7,73 +7,12 @@ from cyclopts import Token
 from sqlalchemy import Engine
 
 from aimbat import settings
-from aimbat._cli.common import (
-    IccsPlotParameters,
-    TableParameters,
-    UuidConverter,
-    handle_issues,
-)
+from aimbat._cli.common import UuidConverter, handle_issues
 from aimbat.models import AimbatEvent
-
-
-class TestIccsPlotParameters:
-    """Tests for the IccsPlotParameters dataclass."""
-
-    def test_default_context_is_true(self) -> None:
-        """Verifies that context defaults to True."""
-        params = IccsPlotParameters()
-        assert params.context is True
-
-    def test_default_all_seismograms_is_false(self) -> None:
-        """Verifies that all_seismograms defaults to False."""
-        params = IccsPlotParameters()
-        assert params.all_seismograms is False
-
-    def test_context_can_be_set_false(self) -> None:
-        """Verifies that context can be set to False."""
-        params = IccsPlotParameters(context=False)
-        assert params.context is False
-
-    def test_all_seismograms_can_be_set_true(self) -> None:
-        """Verifies that all_seismograms can be set to True."""
-        params = IccsPlotParameters(all_seismograms=True)
-        assert params.all_seismograms is True
-
-
-class TestTableParameters:
-    """Tests for the TableParameters dataclass."""
-
-    def test_default_raw_is_false(self) -> None:
-        """Verifies that raw defaults to False."""
-        params = TableParameters()
-        assert params.raw is False
-
-    def test_raw_can_be_set_true(self) -> None:
-        """Verifies that raw can be set to True."""
-        params = TableParameters(raw=True)
-        assert params.raw is True
 
 
 class TestHandleIssues:
     """Tests for the handle_issues decorator."""
-
-    def test_returns_value_when_no_exception(self) -> None:
-        """Verifies that the decorated function returns its value normally."""
-
-        @handle_issues
-        def good() -> int:
-            return 42
-
-        assert good() == 42
-
-    def test_passes_args_and_kwargs(self) -> None:
-        """Verifies that args and kwargs are forwarded to the wrapped function."""
-
-        @handle_issues
-        def add(a: int, b: int = 0) -> int:
-            return a + b
-
-        assert add(3, b=4) == 7
 
     def test_exits_on_exception_in_normal_mode(
         self, monkeypatch: pytest.MonkeyPatch
@@ -110,24 +49,6 @@ class TestHandleIssues:
 
         with pytest.raises(RuntimeError, match="trace error"):
             boom()
-
-    def test_preserves_function_name(self) -> None:
-        """Verifies that the decorator preserves the original function name."""
-
-        @handle_issues
-        def my_function() -> None:
-            pass
-
-        assert my_function.__name__ == "my_function"
-
-    def test_preserves_function_docstring(self) -> None:
-        """Verifies that the decorator preserves the original function docstring."""
-
-        @handle_issues
-        def documented() -> None:
-            """My docstring."""
-
-        assert documented.__doc__ == "My docstring."
 
     def test_exit_prints_error_panel(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch

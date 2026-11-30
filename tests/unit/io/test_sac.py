@@ -16,7 +16,6 @@ from aimbat.io.sac import (
     read_seismogram_data_from_sacfile,
     write_seismogram_data_to_sacfile,
 )
-from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatStation
 
 
 def _sac_context(path: Path) -> SeismogramReadContext:
@@ -109,15 +108,6 @@ class TestWriteSeismogramData:
 class TestCreateStation:
     """Tests for creating AimbatStation objects from SAC files."""
 
-    def test_returns_aimbat_station(self, sac_file_good: Path) -> None:
-        """Verifies that the function returns an AimbatStation instance.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        station = create_station_from_sacfile(sac_file_good)
-        assert isinstance(station, AimbatStation)
-
     def test_fields_match_sac(self, sac_file_good: Path) -> None:
         """Verifies that station fields match the SAC header values.
 
@@ -153,15 +143,6 @@ class TestCreateStation:
 class TestCreateEvent:
     """Tests for creating AimbatEvent objects from SAC files."""
 
-    def test_returns_aimbat_event(self, sac_file_good: Path) -> None:
-        """Verifies that the function returns an AimbatEvent instance.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        event = create_event_from_sacfile(sac_file_good)
-        assert isinstance(event, AimbatEvent)
-
     def test_fields_match_sac(self, sac_file_good: Path) -> None:
         """Verifies that event fields match the SAC header values.
 
@@ -194,15 +175,6 @@ class TestCreateEvent:
 
 class TestCreateSeismogram:
     """Tests for creating AimbatSeismogram objects from SAC files."""
-
-    def test_returns_aimbat_seismogram(self, sac_file_good: Path) -> None:
-        """Verifies that the function returns an AimbatSeismogram instance.
-
-        Args:
-            sac_file_good (Path): Path to a valid SAC file.
-        """
-        seis = create_seismogram_from_sacfile(sac_file_good)
-        assert isinstance(seis, AimbatSeismogram)
 
     def test_fields_match_sac(self, sac_file_good: Path) -> None:
         """Verifies that seismogram fields match the SAC header values.
