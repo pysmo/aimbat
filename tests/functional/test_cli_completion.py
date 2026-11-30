@@ -432,6 +432,20 @@ class TestCompletionInstall:
         assert (zdotdir / ".zshrc").is_file()
         assert not (home / ".zshrc").exists()
 
+    def test_install_default_location_honours_zdotdir(
+        self,
+        home: Path,
+        tmp_path: Path,
+        cli: Callable[[str | list[str]], None],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Regression test: the script went to `~/.zsh` despite `$ZDOTDIR`."""
+        zdotdir = tmp_path / "zdot"
+        monkeypatch.setenv("ZDOTDIR", str(zdotdir))
+        cli("utils completion install --yes --shell zsh")
+        assert (zdotdir / "completions" / "_aimbat").is_file()
+        assert not (home / ".zsh").exists()
+
     def test_oh_my_zsh_needs_no_startup_change(
         self,
         home: Path,

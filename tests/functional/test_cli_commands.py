@@ -71,7 +71,7 @@ _RUNS = {
     "station dump": "station dump",
     "station list": "station list --event {event}",
     "station note read": "station note read --id {station}",
-    "utils completion show": "utils completion show",
+    "utils completion show": "utils completion show --shell bash",
     "utils lookup": "utils lookup --id {event}",
     "utils settings": "utils settings",
 }

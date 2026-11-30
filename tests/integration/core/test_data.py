@@ -66,11 +66,25 @@ class TestAddSac:
     ) -> None:
         report = add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         (source,) = report.sources
-        assert source.sourcename == str(sac_file_good)
+        assert source.sourcename == str(sac_file_good.resolve())
         seismogram = patched_session.get_one(AimbatSeismogram, source.seismogram_id)
         assert seismogram.station_id == source.station_id
         assert seismogram.event_id == source.event_id
-        assert seismogram.datasource.sourcename == str(sac_file_good)
+        assert seismogram.datasource.sourcename == str(sac_file_good.resolve())
+
+    def test_relative_path_is_stored_resolved(
+        self,
+        sac_file_good: Path,
+        patched_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Regression test: a relative path was stored as given."""
+        monkeypatch.chdir(sac_file_good.parent)
+        report = add_data_to_project(
+            patched_session, [Path(sac_file_good.name)], DataType.SAC
+        )
+        (source,) = report.sources
+        assert source.sourcename == str(sac_file_good.resolve())
 
     def test_several_files(
         self, multi_event_data: list[Path], patched_session: Session

@@ -24,7 +24,8 @@ class Settings(BaseSettings):
 
     Values are populated, in order of precedence, from keyword arguments
     passed to `Settings()`, environment variables prefixed with `AIMBAT_`,
-    and an `.env` file in the current working directory.
+    and an `.env` file in the current working directory. Keys in `.env` that
+    name no setting are ignored, so the file may hold those of other tools.
 
     The module-level `settings` object is built once at import time.
     Changing an environment variable or `.env` file afterwards has no effect
@@ -32,7 +33,9 @@ class Settings(BaseSettings):
     engine, `aimbat.logger`'s sink) - construct a fresh `Settings()` instead.
     """
 
-    model_config = SettingsConfigDict(env_prefix="aimbat_", env_file=".env")
+    model_config = SettingsConfigDict(
+        env_prefix="aimbat_", env_file=".env", extra="ignore"
+    )
 
     bandpass_apply: bool = Field(
         default=False,

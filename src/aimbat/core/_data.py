@@ -648,7 +648,9 @@ def add_data_to_project(
 
     A station is reused by its codes, an event by its time (see
     `settings.event_duplicate_tolerance`), and a seismogram by its data
-    source. Initial picks are written by seismogram and phase name. A new
+    source. A data source is stored by its resolved absolute path, so a
+    relative path names the same data source from any working directory.
+    Initial picks are written by seismogram and phase name. A new
     seismogram gets seismogram parameters in each existing phase it is a
     member of. Nothing is deleted. A pick that is new or changes time, with
     a phase name not in the IASPEI standard phase list, is stored with a
@@ -725,7 +727,7 @@ def add_data_to_project(
         with session.begin_nested() as nested:
             total = len(data_sources)
             for done, datasource in enumerate(data_sources, start=1):
-                sourcename = str(datasource)
+                sourcename = str(Path(datasource).resolve())
                 try:
                     if picks_only:
                         added = None
