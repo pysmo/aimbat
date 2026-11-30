@@ -4,6 +4,7 @@ import uuid
 
 import pytest
 from pandas import Timedelta
+from project_db import first
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
@@ -20,9 +21,7 @@ from aimbat.types import SeismogramParameter
 
 def _first_pick(engine: Engine) -> AimbatPick:
     with Session(engine) as session:
-        pick = session.exec(select(AimbatPick)).first()
-        assert pick is not None
-        return pick
+        return first(session, AimbatPick)
 
 
 def _pick_keys(engine: Engine) -> set[tuple[uuid.UUID, str]]:

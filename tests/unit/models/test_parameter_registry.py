@@ -81,3 +81,13 @@ class TestEnumsFollowTheModels:
         assert {str(member) for member in SeismogramParameter} == set(
             AimbatSeismogramParametersBase.model_fields
         )
+
+
+def test_phase_parameters_have_titles() -> None:
+    """Every phase parameter has the title the TUI shows."""
+    missing = [
+        name
+        for name, field_info in AimbatPhaseParametersBase.model_fields.items()
+        if not field_info.title
+    ]
+    assert not missing, f"Fields missing title in AimbatPhaseParametersBase: {missing}"

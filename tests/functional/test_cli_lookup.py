@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable
 
 import pytest
+from project_db import first
 from sqlalchemy import Engine
 from sqlmodel import Session, select
 
@@ -40,8 +41,7 @@ class TestLookup:
             capsys: The pytest capsys fixture.
         """
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             (row,) = _lookup(cli, capsys, str(event.id))
             assert "Event" in row
             assert f"{event.time:%Y-%m-%d %H:%M:%S}" in row
@@ -60,8 +60,7 @@ class TestLookup:
             capsys: The pytest capsys fixture.
         """
         with Session(loaded_engine) as session:
-            station = session.exec(select(AimbatStation)).first()
-            assert station is not None
+            station = first(session, AimbatStation)
             (row,) = _lookup(cli, capsys, str(station.id))
             assert "Station" in row
             assert f"{station.network}.{station.name}" in row
@@ -80,8 +79,7 @@ class TestLookup:
             capsys: The pytest capsys fixture.
         """
         with Session(loaded_engine) as session:
-            seismogram = session.exec(select(AimbatSeismogram)).first()
-            assert seismogram is not None
+            seismogram = first(session, AimbatSeismogram)
             station, event = seismogram.station, seismogram.event
             (row,) = _lookup(cli, capsys, str(seismogram.id))
             assert "Seismogram" in row
@@ -102,8 +100,7 @@ class TestLookup:
             capsys: The pytest capsys fixture.
         """
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             phase = add_phase(session, event.id, "P", "Z")
             snapshot = create_snapshot(session, phase, comment="before ICCS")
             (row,) = _lookup(cli, capsys, str(snapshot.id))
@@ -124,8 +121,7 @@ class TestLookup:
             capsys: The pytest capsys fixture.
         """
         with Session(loaded_engine) as session:
-            station = session.exec(select(AimbatStation)).first()
-            assert station is not None
+            station = first(session, AimbatStation)
             prefix = str(station.id).replace("-", "")[:12]
             rows = _lookup(cli, capsys, prefix)
             assert any(f"{station.network}.{station.name}" in row for row in rows)
@@ -167,8 +163,7 @@ class TestLookup:
         """
         comment = "before [/red] ICCS [pre]"
         with Session(loaded_engine) as session:
-            event = session.exec(select(AimbatEvent)).first()
-            assert event is not None
+            event = first(session, AimbatEvent)
             phase = add_phase(session, event.id, "P", "Z")
             snapshot = create_snapshot(session, phase, comment=comment)
             (row,) = _lookup(cli, capsys, str(snapshot.id))

@@ -61,6 +61,7 @@ print(any("from the host" in str(r) for r in records))
     assert output.strip() == "True", "The host's own handler should still be there"
 
 
+@pytest.mark.slow
 def test_import_writes_no_log_file(tmp_path: Path) -> None:
     """Importing AIMBAT must not create `aimbat.log` in the current directory."""
     _run(_USE_AIMBAT, tmp_path)
@@ -69,6 +70,7 @@ def test_import_writes_no_log_file(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.slow
 def test_aimbat_records_are_silent_until_asked_for(tmp_path: Path) -> None:
     """AIMBAT emits nothing into a host's handlers until it is enabled.
 

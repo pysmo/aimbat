@@ -2,20 +2,12 @@
 
 import pytest
 from pandas import Timedelta, Timestamp
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from pysmo.tools.iccs import ICCS, McccResult
 
-from aimbat.core import add_phase, create_iccs_instance, run_mccc
-from aimbat.models import AimbatEvent, AimbatPhase, AimbatSeismogramParameters
-
-
-@pytest.fixture
-def phase(loaded_session: Session) -> AimbatPhase:
-    """The phase P on Z of the first loaded event."""
-    event_id = loaded_session.exec(select(AimbatEvent.id)).first()
-    assert event_id is not None
-    return add_phase(loaded_session, event_id, "P", "Z")
+from aimbat.core import create_iccs_instance, run_mccc
+from aimbat.models import AimbatPhase, AimbatSeismogramParameters
 
 
 def _member(phase: AimbatPhase, seismogram_id: object) -> AimbatSeismogramParameters:
@@ -26,16 +18,16 @@ def _member(phase: AimbatPhase, seismogram_id: object) -> AimbatSeismogramParame
 
 class TestMccc:
     def test_populates_quality(
-        self, loaded_session: Session, phase: AimbatPhase
+        self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
-        bound = create_iccs_instance(loaded_session, phase)
-        run_mccc(loaded_session, phase, bound.iccs, all_seismograms=False)
+        bound = create_iccs_instance(loaded_session, loaded_phase)
+        run_mccc(loaded_session, loaded_phase, bound.iccs, all_seismograms=False)
 
-        assert phase.quality is not None
-        assert isinstance(phase.quality.mccc_rmse, Timedelta)
+        assert loaded_phase.quality is not None
+        assert isinstance(loaded_phase.quality.mccc_rmse, Timedelta)
         stamped = [
             m.quality
-            for m in phase.seismogram_parameters
+            for m in loaded_phase.seismogram_parameters
             if m.quality is not None and m.quality.mccc_cc_mean is not None
         ]
         assert stamped
@@ -43,14 +35,16 @@ class TestMccc:
 
     @pytest.mark.parametrize("all_seismograms", [True, False])
     def test_deselected_member_by_all_seismograms(
-        self, loaded_session: Session, phase: AimbatPhase, all_seismograms: bool
+        self, loaded_session: Session, loaded_phase: AimbatPhase, all_seismograms: bool
     ) -> None:
-        deselected = phase.seismogram_parameters[0]
+        deselected = loaded_phase.seismogram_parameters[0]
         deselected.select = False
         loaded_session.commit()
 
-        bound = create_iccs_instance(loaded_session, phase)
-        run_mccc(loaded_session, phase, bound.iccs, all_seismograms=all_seismograms)
+        bound = create_iccs_instance(loaded_session, loaded_phase)
+        run_mccc(
+            loaded_session, loaded_phase, bound.iccs, all_seismograms=all_seismograms
+        )
 
         assert deselected.quality is not None
         assert (deselected.quality.mccc_cc_mean is not None) is all_seismograms
@@ -85,11 +79,11 @@ class TestWriteMcccQualityGuards:
     def test_clamps_out_of_range_cc_values(
         self,
         loaded_session: Session,
-        phase: AimbatPhase,
+        loaded_phase: AimbatPhase,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """CC mean is clamped to [0, 1] and CC std to >= 0 before storage."""
-        iccs = create_iccs_instance(loaded_session, phase).iccs
+        iccs = create_iccs_instance(loaded_session, loaded_phase).iccs
         indices = _selected_indices(iccs)
         n = len(indices)
         assert n >= 2
@@ -101,11 +95,11 @@ class TestWriteMcccQualityGuards:
             "run_mccc",
             lambda self, **kw: _fake_mccc_result(indices, cc_means, cc_stds),
         )
-        run_mccc(loaded_session, phase, iccs, all_seismograms=False)
+        run_mccc(loaded_session, loaded_phase, iccs, all_seismograms=False)
 
         stored = [
             m.quality
-            for m in phase.seismogram_parameters
+            for m in loaded_phase.seismogram_parameters
             if m.quality is not None and m.quality.mccc_cc_mean is not None
         ]
         assert stored
@@ -116,11 +110,11 @@ class TestWriteMcccQualityGuards:
     def test_metrics_follow_result_indices(
         self,
         loaded_session: Session,
-        phase: AimbatPhase,
+        loaded_phase: AimbatPhase,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Metrics go to `ICCS.seismograms[indices[i]]`, not to position `i`."""
-        iccs = create_iccs_instance(loaded_session, phase).iccs
+        iccs = create_iccs_instance(loaded_session, loaded_phase).iccs
         indices = _selected_indices(iccs)[::-1]
         n = len(indices)
         cc_means = [round(0.5 + i / (2 * n), 3) for i in range(n)]
@@ -129,21 +123,21 @@ class TestWriteMcccQualityGuards:
             "run_mccc",
             lambda self, **kw: _fake_mccc_result(indices, cc_means, [0.05] * n),
         )
-        run_mccc(loaded_session, phase, iccs, all_seismograms=False)
+        run_mccc(loaded_session, loaded_phase, iccs, all_seismograms=False)
 
         for index, cc_mean in zip(indices, cc_means, strict=True):
-            sq = _member(phase, iccs.seismograms[index].extra["id"]).quality
+            sq = _member(loaded_phase, iccs.seismograms[index].extra["id"]).quality
             assert sq is not None
             assert sq.mccc_cc_mean == pytest.approx(cc_mean)
 
     def test_refused_seismogram_has_no_error(
         self,
         loaded_session: Session,
-        phase: AimbatPhase,
+        loaded_phase: AimbatPhase,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A refused pick stores no error, but keeps its CC metrics."""
-        iccs = create_iccs_instance(loaded_session, phase).iccs
+        iccs = create_iccs_instance(loaded_session, loaded_phase).iccs
         indices = _selected_indices(iccs)
         n = len(indices)
         refused = indices[0]
@@ -154,10 +148,10 @@ class TestWriteMcccQualityGuards:
                 indices, [0.8] * n, [0.05] * n, frozenset({refused})
             ),
         )
-        run_mccc(loaded_session, phase, iccs, all_seismograms=False)
+        run_mccc(loaded_session, loaded_phase, iccs, all_seismograms=False)
 
         for index in indices:
-            sq = _member(phase, iccs.seismograms[index].extra["id"]).quality
+            sq = _member(loaded_phase, iccs.seismograms[index].extra["id"]).quality
             assert sq is not None
             assert sq.mccc_cc_mean == pytest.approx(0.8)
             if index == refused:

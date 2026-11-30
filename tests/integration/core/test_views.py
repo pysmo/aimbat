@@ -2,7 +2,7 @@
 
 import pandas as pd
 import pytest
-from phase_db import db, make_event, make_pick, make_seismogram, session
+from project_db import make_event, make_pick, make_seismogram
 from sqlmodel import Session
 
 from aimbat.core import add_phase
@@ -14,8 +14,6 @@ from aimbat.models import (
     AimbatSeismogramQuality,
     SeismogramQualityStats,
 )
-
-__all__ = ["db", "session"]
 
 _MEMBERS = 4
 

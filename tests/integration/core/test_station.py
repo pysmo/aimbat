@@ -3,6 +3,7 @@
 import uuid
 
 import pytest
+from project_db import first
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
@@ -24,9 +25,7 @@ def station(loaded_session: Session) -> AimbatStation:
     Returns:
         The first AimbatStation in the database.
     """
-    station = loaded_session.exec(select(AimbatStation)).first()
-    assert station is not None
-    return station
+    return first(loaded_session, AimbatStation)
 
 
 class TestDeleteStation:
@@ -65,8 +64,7 @@ class TestDeleteStation:
         from aimbat.core._validity import Validity
         from aimbat.models import AimbatSeismogram
 
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
+        event = first(loaded_session, AimbatEvent)
         phase = add_phase(loaded_session, event.id, "P", "Z")
         create_iccs_instance(loaded_session, phase)  # writes live iccs_cc
 
@@ -96,8 +94,7 @@ class TestGetStationsInEvent:
         Args:
             loaded_session: The database session.
         """
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
+        event = first(loaded_session, AimbatEvent)
         station_ids = {s.station_id for s in event.seismograms}
         stations = get_stations_in_event(loaded_session, event.id, as_json=False)
         assert {s.id for s in stations} == station_ids
@@ -135,8 +132,7 @@ class TestDumpStationTableToJson:
             assert "id" in entry, "Each station entry should have an 'id' field"
 
     def test_event_filter(self, loaded_session: Session) -> None:
-        event = loaded_session.exec(select(AimbatEvent)).first()
-        assert event is not None
+        event = first(loaded_session, AimbatEvent)
         station_ids = {s.station_id for s in event.seismograms}
         all_ids = set(loaded_session.exec(select(AimbatStation.id)).all())
         assert station_ids < all_ids

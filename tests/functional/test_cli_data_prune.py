@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from project_db import first
 from sqlalchemy import Engine
 from sqlmodel import Session, select
 
@@ -86,8 +87,7 @@ class TestDataPrune:
         tmp_path: Path,
     ) -> None:
         with Session(loaded_engine) as session:
-            datasource = session.exec(select(AimbatDataSource)).first()
-            assert datasource is not None
+            datasource = first(session, AimbatDataSource)
             datasource.sourcename = str(tmp_path / "vanished" / "x.sac")
             session.add(datasource)
             session.commit()

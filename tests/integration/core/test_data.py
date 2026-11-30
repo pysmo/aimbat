@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from pandas import Timedelta, Timestamp
+from project_db import count, first
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
@@ -59,10 +60,6 @@ def event_json(tmp_path: Path) -> Path:
     return path
 
 
-def _count(session: Session, model: type[object]) -> int:
-    return len(session.exec(select(model)).all())
-
-
 class TestAddSac:
     def test_creates_station_event_seismogram_and_data_source(
         self, sac_file_good: Path, patched_session: Session
@@ -79,8 +76,8 @@ class TestAddSac:
         self, multi_event_data: list[Path], patched_session: Session
     ) -> None:
         add_data_to_project(patched_session, multi_event_data, DataType.SAC)
-        assert _count(patched_session, AimbatDataSource) == len(multi_event_data)
-        assert _count(patched_session, AimbatEvent) == 3
+        assert count(patched_session, AimbatDataSource) == len(multi_event_data)
+        assert count(patched_session, AimbatEvent) == 3
 
     def test_re_add_creates_nothing(
         self, sac_file_good: Path, patched_session: Session
@@ -89,7 +86,7 @@ class TestAddSac:
         report = add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         assert report.existing_seismogram_ids == {report.sources[0].seismogram_id}
         for model in (AimbatStation, AimbatEvent, AimbatSeismogram, AimbatDataSource):
-            assert _count(patched_session, model) == 1
+            assert count(patched_session, model) == 1
 
     def test_dry_run_reports_and_stores_nothing(
         self, multi_event_data: list[Path], patched_session: Session
@@ -100,7 +97,7 @@ class TestAddSac:
         assert len(report.sources) == len(multi_event_data)
         assert not report.existing_seismogram_ids
         assert report.pick_changes
-        assert _count(patched_session, AimbatSeismogram) == 0
+        assert count(patched_session, AimbatSeismogram) == 0
 
     def test_progress_is_reported_per_source(
         self, multi_event_data: list[Path], patched_session: Session
@@ -125,7 +122,7 @@ class TestMissingAndInvalidSources:
                 patched_session, [sac_file_good, *missing], DataType.SAC
             )
         assert all(str(path) in str(excinfo.value) for path in missing)
-        assert _count(patched_session, AimbatSeismogram) == 0
+        assert count(patched_session, AimbatSeismogram) == 0
 
     def test_a_bad_source_names_itself_and_stores_nothing(
         self, sac_file_good: Path, patched_session: Session, tmp_path: Path
@@ -135,7 +132,7 @@ class TestMissingAndInvalidSources:
         with pytest.raises(Exception) as excinfo:
             add_data_to_project(patched_session, [sac_file_good, bad], DataType.SAC)
         assert f"Data source: {bad}" in exception_message(excinfo.value)
-        assert _count(patched_session, AimbatSeismogram) == 0
+        assert count(patched_session, AimbatSeismogram) == 0
 
     @pytest.mark.parametrize("override", ["station_id", "event_id"])
     def test_unknown_override_raises(
@@ -148,7 +145,7 @@ class TestMissingAndInvalidSources:
                 DataType.SAC,
                 **{override: uuid.uuid4()},  # type: ignore[arg-type]
             )
-        assert _count(patched_session, AimbatSeismogram) == 0
+        assert count(patched_session, AimbatSeismogram) == 0
 
 
 class TestJsonSources:
@@ -159,14 +156,14 @@ class TestJsonSources:
         assert not report.sources
         station = patched_session.exec(select(AimbatStation)).one()
         assert {k: getattr(station, k) for k in _STATION_DATA} == _STATION_DATA
-        assert _count(patched_session, AimbatEvent) == 0
+        assert count(patched_session, AimbatEvent) == 0
 
     def test_event_only(self, event_json: Path, patched_session: Session) -> None:
         add_data_to_project(patched_session, [event_json], DataType.JSON_EVENT)
         event = patched_session.exec(select(AimbatEvent)).one()
         assert event.time == Timestamp(_EVENT_DATA["time"])
         assert event.depth == _EVENT_DATA["depth"]
-        assert _count(patched_session, AimbatStation) == 0
+        assert count(patched_session, AimbatStation) == 0
 
     def test_sac_linked_to_a_json_station(
         self, station_json: Path, sac_file_good: Path, patched_session: Session
@@ -177,7 +174,7 @@ class TestJsonSources:
             patched_session, [sac_file_good], DataType.SAC, station_id=station.id
         )
         assert report.sources[0].station_id == station.id
-        assert _count(patched_session, AimbatStation) == 1
+        assert count(patched_session, AimbatStation) == 1
 
     def test_sac_linked_to_a_json_event(
         self, event_json: Path, sac_file_good: Path, patched_session: Session
@@ -188,7 +185,7 @@ class TestJsonSources:
             patched_session, [sac_file_good], DataType.SAC, event_id=event.id
         )
         assert report.sources[0].event_id == event.id
-        assert _count(patched_session, AimbatEvent) == 1
+        assert count(patched_session, AimbatEvent) == 1
 
 
 class TestNearDuplicateEvents:
@@ -230,7 +227,7 @@ class TestNearDuplicateEvents:
         near = self._shifted_copy(sac_file_good, tmp_path, 0.02, "near.sac")
         report = add_data_to_project(patched_session, [near], DataType.SAC)
         assert report.sources[0].event_id == stored.id
-        assert _count(patched_session, AimbatEvent) == 1
+        assert count(patched_session, AimbatEvent) == 1
 
     def test_within_tolerance_in_one_batch(
         self, sac_file_good: Path, patched_session: Session, tmp_path: Path
@@ -262,7 +259,7 @@ class TestNearDuplicateEvents:
         add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         other = self._shifted_copy(sac_file_good, tmp_path, 3.0, "other.sac")
         add_data_to_project(patched_session, [other], DataType.SAC)
-        assert _count(patched_session, AimbatEvent) == 2
+        assert count(patched_session, AimbatEvent) == 2
 
     def test_gap_exactly_at_raise_tolerance_is_another_event(
         self, event_json: Path, patched_session: Session
@@ -273,7 +270,7 @@ class TestNearDuplicateEvents:
             patched_session, time + aimbat.settings.event_duplicate_raise_tolerance
         )
         add_data_to_project(patched_session, [event_json], DataType.JSON_EVENT)
-        assert _count(patched_session, AimbatEvent) == 2
+        assert count(patched_session, AimbatEvent) == 2
 
     def test_closest_event_decides(
         self, sac_file_good: Path, patched_session: Session
@@ -299,7 +296,7 @@ class TestNearDuplicateEvents:
         add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         other = self._shifted_copy(sac_file_good, tmp_path, shift, "other.sac")
         add_data_to_project(patched_session, [other], DataType.SAC)
-        assert _count(patched_session, AimbatEvent) == 2
+        assert count(patched_session, AimbatEvent) == 2
 
 
 class TestDataSources:
@@ -307,8 +304,7 @@ class TestDataSources:
         self, multi_event_data: list[Path], patched_session: Session
     ) -> None:
         add_data_to_project(patched_session, multi_event_data, DataType.SAC)
-        event = patched_session.exec(select(AimbatEvent)).first()
-        assert event is not None
+        event = first(patched_session, AimbatEvent)
         sources = get_data_for_event(patched_session, event.id)
         assert {s.seismogram.event_id for s in sources} == {event.id}
         assert len(dump_data_table(patched_session)) == len(multi_event_data)

@@ -1,7 +1,7 @@
 """Functional tests for the AIMBAT interactive shell.
 
-Helper functions are tested directly (no subprocess).  The REPL itself is
-exercised via subprocess with piped stdin.
+`_check_iccs` is tested in-process. The REPL itself is exercised via
+subprocess with piped stdin.
 """
 
 import io
@@ -12,25 +12,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from cli_support import worker_logfile
 from rich.console import Console
 from sqlalchemy import Engine
 
-from aimbat._cli.shell import _build_completion_dict, _check_iccs, _extract_event_flag
-from aimbat.app import app as aimbat_app
-
-_LOG_DIR = Path(__file__).parents[1] / ".logs"
-
-
-def _worker_logfile() -> str:
-    """Log file path unique per xdist worker (``"master"`` off a non-parallel run).
-
-    Written to the gitignored ``tests/.logs/`` directory to keep logs out of the
-    project root.
-    """
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    _LOG_DIR.mkdir(exist_ok=True)
-    return str(_LOG_DIR / f"aimbat_test_{worker}.log")
-
+from aimbat._cli.shell import _check_iccs
 
 # ---------------------------------------------------------------------------
 # Local fixture — subprocess with stdin support
@@ -53,7 +39,7 @@ def shell_subprocess(
     def _run(stdin: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["AIMBAT_DB_URL"] = f"sqlite+pysqlite:///{db_path}"
-        env["AIMBAT_LOGFILE"] = _worker_logfile()
+        env["AIMBAT_LOGFILE"] = worker_logfile()
         env["COLUMNS"] = "1000"
         return subprocess.run(
             ["uv", "run", "aimbat", "shell"],
@@ -67,44 +53,7 @@ def shell_subprocess(
 
 
 # ===========================================================================
-# _extract_event_flag
-# ===========================================================================
-
-
-class TestExtractEventFlag:
-    """Tests for the ``_extract_event_flag`` helper."""
-
-    def test_no_flag_returns_none(self) -> None:
-        assert _extract_event_flag(["event", "list"]) is None
-
-    def test_empty_tokens_returns_none(self) -> None:
-        assert _extract_event_flag([]) is None
-
-    def test_space_separated_event(self) -> None:
-        assert _extract_event_flag(["--event", "abc123"]) == "abc123"
-
-    def test_space_separated_event_id(self) -> None:
-        assert _extract_event_flag(["--event-id", "abc123"]) == "abc123"
-
-    def test_equals_event(self) -> None:
-        assert _extract_event_flag(["--event=abc123"]) == "abc123"
-
-    def test_equals_event_id(self) -> None:
-        assert _extract_event_flag(["--event-id=abc123"]) == "abc123"
-
-    def test_flag_buried_in_token_list(self) -> None:
-        assert _extract_event_flag(["event", "dump", "--event", "myid"]) == "myid"
-
-    def test_flag_at_end_without_value_returns_none(self) -> None:
-        # --event is the last token with no following value
-        assert _extract_event_flag(["event", "list", "--event"]) is None
-
-    def test_other_flags_ignored(self) -> None:
-        assert _extract_event_flag(["--all", "--json", "--verbose"]) is None
-
-
-# ===========================================================================
-# _build_completion_dict
+# _check_iccs
 # ===========================================================================
 
 
@@ -127,27 +76,6 @@ class TestCheckIccs:
         bound = _check_iccs(console, None, startup=True, event_id=uuid.UUID(event_id))
 
         assert bound is not None
-
-
-class TestBuildCompletionDict:
-    """Tests for the ``_build_completion_dict`` helper."""
-
-    def test_contains_top_level_commands(self) -> None:
-        result = _build_completion_dict(aimbat_app)
-        for key in ("event", "data", "station", "seismogram", "snapshot"):
-            assert key in result, f"'{key}' missing from completion dict"
-
-    def test_event_subcommands_present(self) -> None:
-        result = _build_completion_dict(aimbat_app)
-        event_cmds = result.get("event")
-        assert isinstance(event_cmds, dict)
-        for sub in ("list", "dump", "delete"):
-            assert sub in event_cmds, f"'event {sub}' missing from completion dict"
-
-    def test_help_flags_excluded(self) -> None:
-        result = _build_completion_dict(aimbat_app)
-        assert "--help" not in result
-        assert "-h" not in result
 
 
 # ===========================================================================

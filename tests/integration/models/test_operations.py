@@ -1,23 +1,16 @@
 """The count properties of events, phases and snapshots."""
 
 import pytest
+from project_db import first
 from sqlmodel import Session, select
 
-from aimbat.core import add_phase
 from aimbat.core._snapshot import create_snapshot
 from aimbat.models import AimbatEvent, AimbatPhase, AimbatPick
 
 
 @pytest.fixture
 def event(loaded_session: Session) -> AimbatEvent:
-    ev = loaded_session.exec(select(AimbatEvent)).first()
-    assert ev is not None
-    return ev
-
-
-@pytest.fixture
-def phase(loaded_session: Session, event: AimbatEvent) -> AimbatPhase:
-    return add_phase(loaded_session, event.id, "P", "Z")
+    return first(loaded_session, AimbatEvent)
 
 
 def _refreshed[T](session: Session, record: T) -> T:
@@ -28,7 +21,7 @@ def _refreshed[T](session: Session, record: T) -> T:
 
 class TestEventCounts:
     def test_seismograms_stations_and_phases(
-        self, loaded_session: Session, event: AimbatEvent, phase: AimbatPhase
+        self, loaded_session: Session, event: AimbatEvent, loaded_phase: AimbatPhase
     ) -> None:
         event = _refreshed(loaded_session, event)
         assert event.seismogram_count == len(event.seismograms)
@@ -39,32 +32,38 @@ class TestEventCounts:
 
 class TestPhaseCounts:
     def test_members_with_and_without_a_pick(
-        self, loaded_session: Session, phase: AimbatPhase
+        self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
-        unpicked = phase.seismogram_parameters[0].seismogram_id
+        unpicked = loaded_phase.seismogram_parameters[0].seismogram_id
         loaded_session.delete(
             loaded_session.exec(
                 select(AimbatPick)
                 .where(AimbatPick.seismogram_id == unpicked)
-                .where(AimbatPick.phase_name == phase.name)
+                .where(AimbatPick.phase_name == loaded_phase.name)
             ).one()
         )
-        create_snapshot(loaded_session, phase)
-        phase = _refreshed(loaded_session, phase)
-        assert phase.member_count == len(phase.seismogram_parameters)
-        assert phase.picked_member_count == phase.member_count - 1
-        assert phase.snapshot_count == 2
+        create_snapshot(loaded_session, loaded_phase)
+        loaded_phase = _refreshed(loaded_session, loaded_phase)
+        assert loaded_phase.member_count == len(loaded_phase.seismogram_parameters)
+        assert loaded_phase.picked_member_count == loaded_phase.member_count - 1
+        assert loaded_phase.snapshot_count == 2
 
 
 class TestSnapshotCounts:
     def test_reflect_flip_and_select(
-        self, loaded_session: Session, phase: AimbatPhase
+        self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
-        to_flip, to_deselect = phase.seismogram_parameters[:2]
+        to_flip, to_deselect = loaded_phase.seismogram_parameters[:2]
         to_flip.flip = True
         to_deselect.select = False
-        snapshot = _refreshed(loaded_session, create_snapshot(loaded_session, phase))
+        snapshot = _refreshed(
+            loaded_session, create_snapshot(loaded_session, loaded_phase)
+        )
         total = len(snapshot.seismogram_parameters_snapshots)
-        assert snapshot.seismogram_count == total == len(phase.seismogram_parameters)
+        assert (
+            snapshot.seismogram_count
+            == total
+            == len(loaded_phase.seismogram_parameters)
+        )
         assert snapshot.flipped_seismogram_count == 1
         assert snapshot.selected_seismogram_count == total - 1

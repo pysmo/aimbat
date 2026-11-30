@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from project_db import first
 from sqlalchemy import Engine
 from sqlmodel import Session, select
 
@@ -14,9 +15,7 @@ from aimbat.models import AimbatEvent, AimbatPhase
 
 def _first_event(engine: Engine) -> AimbatEvent:
     with Session(engine) as session:
-        event = session.exec(select(AimbatEvent)).first()
-        assert event is not None
-        return event
+        return first(session, AimbatEvent)
 
 
 @pytest.mark.parametrize("command", ["stack", "matrix"])

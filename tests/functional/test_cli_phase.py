@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from cli_support import error_text
 from sqlalchemy import Engine
 
 from aimbat import settings
@@ -53,7 +54,7 @@ class TestPhaseAdd:
     ) -> None:
         capsys.readouterr()
         cli(f"phase add {name} Z --event-id {event_id}")
-        assert ("IASPEI" in capsys.readouterr().err) is warned
+        assert ("IASPEI" in error_text(capsys.readouterr().err)) is warned
         assert _phases(cli_json, event_id) == [(name, "Z")]
 
     def test_refused_without_members(
@@ -69,7 +70,7 @@ class TestPhaseAdd:
         with pytest.raises(SystemExit) as exc_info:
             cli(f"phase add P T --event-id {event_id}")
         assert exc_info.value.code == 1
-        assert "Its components: Z" in " ".join(capsys.readouterr().err.split())
+        assert "Its components: Z" in error_text(capsys.readouterr().err)
         assert _phases(cli_json, event_id) == []
 
 

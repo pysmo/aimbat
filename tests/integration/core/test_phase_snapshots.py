@@ -2,7 +2,7 @@
 
 import pytest
 from pandas import Timedelta
-from phase_db import T0, db, make_event, make_pick, make_seismogram, session
+from project_db import T0, make_event, make_pick, make_seismogram
 from sqlmodel import Session
 
 from aimbat.core import add_phase, create_member_parameters
@@ -13,8 +13,6 @@ from aimbat.models import (
     AimbatSeismogramParameters,
     AimbatSeismogramQuality,
 )
-
-__all__ = ["db", "session"]
 
 
 def _member(phase: AimbatPhase, seismogram_id: object) -> AimbatSeismogramParameters:

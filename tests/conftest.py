@@ -15,19 +15,22 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import pytest
+from cli_support import LOG_DIR, worker_logfile
 from loguru import logger
 from pandas import Timedelta
-from sqlalchemy import Connection, Engine, event, text
-from sqlmodel import Session, create_engine
+from project_db import first, make_engine
+from sqlalchemy import Connection, Engine, text
+from sqlmodel import Session
 from testkit.fixtures import ICCS_EVENTS_DIR
 
 from pysmo.classes import SAC
 
 import aimbat.db
 from aimbat.app import app
-from aimbat.core import add_data_to_project, create_project
+from aimbat.core import add_data_to_project, add_phase, create_project
 from aimbat.io import DataType
 from aimbat.logger import configure_logging
+from aimbat.models import AimbatEvent, AimbatPhase
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -40,24 +43,6 @@ _AIMBAT_LOG_LEVEL: Literal["DEBUG"] = "DEBUG"
 _AIMBAT_SCRIPT = shutil.which("aimbat", path=Path(sys.executable).parent) or "aimbat"
 
 
-_LOG_DIR = Path(__file__).parent / ".logs"
-
-
-def _worker_logfile() -> str:
-    """Log file path for the current test session, unique per xdist worker.
-
-    Under ``pytest-xdist`` every worker runs in its own process but shares the
-    working directory, so a fixed name would have all workers appending to one
-    file. ``PYTEST_XDIST_WORKER`` is unset on a non-parallel run (``"master"``).
-
-    Logs are written to the gitignored ``tests/.logs/`` directory to keep them
-    out of the project root.
-    """
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    _LOG_DIR.mkdir(exist_ok=True)
-    return str(_LOG_DIR / f"aimbat_test_{worker}.log")
-
-
 def pytest_configure(config: pytest.Config) -> None:
     """Wipe the test log directory at the start of each session.
 
@@ -67,8 +52,8 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     if hasattr(config, "workerinput"):
         return
-    if _LOG_DIR.is_dir():
-        shutil.rmtree(_LOG_DIR)
+    if LOG_DIR.is_dir():
+        shutil.rmtree(LOG_DIR)
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +71,7 @@ def patch_debug_setting(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     Yields:
         None
     """
-    monkeypatch.setattr(aimbat.settings, "logfile", _worker_logfile())
+    monkeypatch.setattr(aimbat.settings, "logfile", worker_logfile())
     monkeypatch.setattr(aimbat.settings, "log_level", _AIMBAT_LOG_LEVEL)
     configure_logging()
 
@@ -240,18 +225,7 @@ def engine_from_file(
     Yields:
         A SQLAlchemy Engine connected to the file database.
     """
-    db_url: str = rf"sqlite+pysqlite:///{db_path}"
-    engine: Engine = create_engine(
-        db_url,
-        connect_args={"check_same_thread": False},
-    )
-
-    @event.listens_for(engine, "connect")
-    def set_sqlite_pragma(dbapi_connection: Any, connection_record: Any) -> None:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
+    engine = make_engine(f"sqlite+pysqlite:///{db_path}")
     monkeypatch.setattr(aimbat.db, "engine", engine)
 
     yield engine
@@ -265,17 +239,7 @@ def engine() -> Generator[Engine]:
     Yields:
         A SQLAlchemy Engine connected to the in-memory database with project.
     """
-    engine: Engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-    )
-
-    @event.listens_for(engine, "connect")
-    def set_sqlite_pragma(dbapi_connection: Any, connection_record: Any) -> None:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
+    engine = make_engine()
     create_project(engine)
 
     yield engine
@@ -297,6 +261,22 @@ def patched_engine(
     """
     monkeypatch.setattr(aimbat.db, "engine", engine)
     yield engine
+
+
+@pytest.fixture
+def db() -> Generator[Engine]:
+    """An empty in-memory project for the record builders of `project_db`."""
+    engine = make_engine()
+    create_project(engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def session(db: Engine) -> Generator[Session]:
+    """A session on the empty project of `db`."""
+    with Session(db) as session:
+        yield session
 
 
 @dataclass(frozen=True)
@@ -327,9 +307,7 @@ def _build_loaded_project_template(data_dir: Path) -> _LoadedProjectTemplate:
                 shutil.copy(orgfile, data_dir / orgfile.name)
     datasources = sorted(data_dir.glob("*.bhz", case_sensitive=False))
 
-    template_engine = create_engine(
-        "sqlite:///:memory:", connect_args={"check_same_thread": False}
-    )
+    template_engine = make_engine()
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setattr(aimbat.db, "engine", template_engine)
@@ -412,6 +390,12 @@ def loaded_engine(
         _sqlite_connection(connection).deserialize(loaded_project_template.image)
     _point_datasources_at(patched_engine, loaded_project_template, multi_event_data)
     return patched_engine
+
+
+@pytest.fixture
+def loaded_phase(loaded_session: Session) -> AimbatPhase:
+    """The phase P on Z of the first loaded event."""
+    return add_phase(loaded_session, first(loaded_session, AimbatEvent).id, "P", "Z")
 
 
 @pytest.fixture()
@@ -581,7 +565,7 @@ def aimbat_subprocess(
     def _run(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["AIMBAT_DB_URL"] = f"sqlite+pysqlite:///{db_path}"
-        env["AIMBAT_LOGFILE"] = _worker_logfile()
+        env["AIMBAT_LOGFILE"] = worker_logfile()
         env["AIMBAT_LOG_LEVEL"] = _AIMBAT_LOG_LEVEL
         env["COLUMNS"] = "1000"
         return subprocess.run(

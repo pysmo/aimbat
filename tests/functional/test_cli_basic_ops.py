@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_support import error_text
 from sqlalchemy import Engine
 
 from aimbat import actions
@@ -69,8 +70,7 @@ class TestDataAdd:
         cli_json: _CliJson,
     ) -> None:
         """Verifies that data are added, with no phase and no snapshot."""
-        files = " ".join(f.as_posix() for f in multi_event_data)
-        cli(f"data add {files} --no-progress")
+        cli(["data", "add", *map(str, multi_event_data), "--no-progress"])
 
         assert len(cli_json("seismogram dump")) == len(multi_event_data)
         assert cli_json("phase dump") == []
@@ -109,7 +109,7 @@ class TestDataAdd:
         tmp_path: Path,
     ) -> None:
         """Verifies that `--type json_picks` reaches the import and lists picks."""
-        cli(f"data add {sac_file_good.as_posix()} --no-progress")
+        cli(["data", "add", str(sac_file_good), "--no-progress"])
         station, event, seismogram = (
             _only(cli_json(f"{name} dump"))
             for name in ("station", "event", "seismogram")
@@ -131,7 +131,17 @@ class TestDataAdd:
             )
         )
         capsys.readouterr()
-        cli(f"data add {picks.as_posix()} --type json_picks --no-progress --dry-run")
+        cli(
+            [
+                "data",
+                "add",
+                str(picks),
+                "--type",
+                "json_picks",
+                "--no-progress",
+                "--dry-run",
+            ]
+        )
         output = capsys.readouterr().out
         channel = ".".join(
             station[k] for k in ("network", "name", "location", "channel")
@@ -141,8 +151,8 @@ class TestDataAdd:
         assert "added" not in output
 
         picks.write_text(picks.read_text().replace('"S"', '"Sfoo"'))
-        cli(f"data add {picks.as_posix()} --type json_picks --no-progress")
-        assert "IASPEI" in capsys.readouterr().err
+        cli(["data", "add", str(picks), "--type", "json_picks", "--no-progress"])
+        assert "IASPEI" in error_text(capsys.readouterr().err)
 
     def test_use_station_and_event(
         self,
@@ -163,8 +173,17 @@ class TestDataAdd:
             '{"time": "2020-01-01T00:00:00Z", "latitude": 30.0, '
             '"longitude": 40.0, "depth": 50.0}'
         )
-        cli(f"data add {station_json.as_posix()} --type json_station --no-progress")
-        cli(f"data add {event_json.as_posix()} --type json_event --no-progress")
+        cli(
+            [
+                "data",
+                "add",
+                str(station_json),
+                "--type",
+                "json_station",
+                "--no-progress",
+            ]
+        )
+        cli(["data", "add", str(event_json), "--type", "json_event", "--no-progress"])
         stations = cli_json("station dump")
         events = cli_json("event dump")
         assert isinstance(stations, list) and isinstance(events, list)
@@ -172,8 +191,16 @@ class TestDataAdd:
         assert events[0]["latitude"] == 30.0
 
         cli(
-            f"data add {sac_file_good.as_posix()} --no-progress "
-            f"--use-station {stations[0]['id']} --use-event {events[0]['id']}"
+            [
+                "data",
+                "add",
+                str(sac_file_good),
+                "--no-progress",
+                "--use-station",
+                stations[0]["id"],
+                "--use-event",
+                events[0]["id"],
+            ]
         )
 
         (seismogram,) = cli_json("seismogram dump")

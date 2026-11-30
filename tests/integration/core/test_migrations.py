@@ -19,6 +19,7 @@ from aimbat.core import (
     upgrade_project,
 )
 from aimbat.core._migrations import SchemaMismatchError
+from aimbat.db import stale_schema_allowed
 
 
 def _tables(engine: Engine) -> set[str]:
@@ -210,7 +211,10 @@ class TestUpgradeProject:
         with engine_from_file.begin() as connection:
             connection.exec_driver_sql("DROP TABLE alembic_version")
 
-        with pytest.raises(SchemaMismatchError, match="earlier development version"):
+        with (
+            stale_schema_allowed(),
+            pytest.raises(SchemaMismatchError, match="earlier development version"),
+        ):
             upgrade_project(engine_from_file)
 
     def test_upgrade_backs_up_database_file_first(
@@ -315,9 +319,10 @@ class TestUpgradeProject:
         with engine_from_file.begin() as connection:
             connection.execute(text("CREATE TABLE aimbatevent (id TEXT)"))
 
-        assert get_current_revision(engine_from_file) is None
-        with pytest.raises(SchemaMismatchError):
-            upgrade_project(engine_from_file)
+        with stale_schema_allowed():
+            assert get_current_revision(engine_from_file) is None
+            with pytest.raises(SchemaMismatchError):
+                upgrade_project(engine_from_file)
 
     def test_upgrade_rejects_stamped_database_with_unrecognised_revision(
         self, engine_from_file: Engine
@@ -334,7 +339,10 @@ class TestUpgradeProject:
                 text("UPDATE alembic_version SET version_num = 'not_a_real_revision'")
             )
 
-        with pytest.raises(SchemaMismatchError, match="different version of AIMBAT"):
+        with (
+            stale_schema_allowed(),
+            pytest.raises(SchemaMismatchError, match="different version of AIMBAT"),
+        ):
             upgrade_project(engine_from_file)
 
 
