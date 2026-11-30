@@ -130,6 +130,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - **(cli)** Add `utils lookup` to identify records by ID
 - **(core)** [**breaking**] Check quality values by parameter fingerprint
 - **(actions)** [**breaking**] Add a layer for whole user actions
+- [**breaking**] Model phases as event, name and component
 
 ### 🧪 Testing
 
