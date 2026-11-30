@@ -2,6 +2,8 @@
 
 import warnings
 from collections.abc import Callable
+from typing import Any
+from uuid import UUID
 
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ from sqlmodel import Session, select
 
 from pysmo.tools.iccs import ICCS, IccsResult, IccsStatus, McccResult
 
+from aimbat import actions
 from aimbat.models import AimbatEvent
 
 
@@ -145,3 +148,33 @@ class TestAlign:
         _run(cli, f"align mccc {_event_id(phased_engine)}")
         captured = capsys.readouterr()
         assert message in getattr(captured, stream)
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ("", {"autoflip": False, "autoselect": False}),
+        (" --autoflip", {"autoflip": True, "autoselect": False}),
+        (" --autoselect", {"autoflip": False, "autoselect": True}),
+        (" --autoflip --autoselect", {"autoflip": True, "autoselect": True}),
+    ],
+)
+def test_iccs_flags_reach_the_action(
+    phased_engine: Engine,
+    cli: Callable[[str], None],
+    monkeypatch: pytest.MonkeyPatch,
+    flags: str,
+    expected: dict[str, bool],
+) -> None:
+    calls: list[dict[str, bool]] = []
+    real_run_iccs = actions.run_iccs
+
+    def _record(phase_id: UUID, **kwargs: Any) -> Any:
+        calls.append({name: kwargs[name] for name in expected})
+        return real_run_iccs(phase_id, **kwargs)
+
+    monkeypatch.setattr(actions, "run_iccs", _record)
+
+    _run(cli, f"align iccs {_event_id(phased_engine)}{flags}")
+
+    assert calls == [expected]

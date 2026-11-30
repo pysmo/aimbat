@@ -7,10 +7,12 @@ from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
 from aimbat.core import (
+    PruneReport,
     add_phase,
     create_iccs_instance,
     prune_project,
     run_mccc,
+    save_note,
 )
 from aimbat.core._iccs import current_instance_digest
 from aimbat.core._snapshot import create_snapshot
@@ -20,6 +22,7 @@ from aimbat.io._base import _source_probes
 from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
+    AimbatNote,
     AimbatPhase,
     AimbatSeismogram,
     AimbatSeismogramParameters,
@@ -176,6 +179,50 @@ class TestPruneProject:
         assert loaded_session.get(AimbatEvent, event_id) is None
         assert report.deleted_snapshots.get(event_id, 0) >= 1
         assert loaded_session.exec(select(AimbatSnapshot)).first() is None
+
+    def test_declined_confirm_deletes_nothing(self, loaded_session: Session) -> None:
+        seismogram = _first_event(loaded_session).seismograms[0]
+        seismogram_id = seismogram.id
+        _unlink_seismogram_source(loaded_session, seismogram)
+        seen: list[PruneReport] = []
+
+        def decline(report: PruneReport) -> bool:
+            seen.append(report)
+            return False
+
+        report = prune_project(loaded_session, "all", confirm=decline)
+
+        assert seen == [report]
+        assert not report.pruned
+        assert loaded_session.get(AimbatSeismogram, seismogram_id) is not None
+
+    @pytest.mark.parametrize(
+        ("prune_empty", "counted"),
+        [
+            (False, {"seismogram": 1}),
+            (True, {"seismogram": 1, "station": 1, "event": 1}),
+        ],
+    )
+    def test_cascaded_notes_are_counted(
+        self, loaded_session: Session, prune_empty: bool, counted: dict[str, int]
+    ) -> None:
+        seismogram = _first_event(loaded_session).seismograms[0]
+        save_note(loaded_session, "seismogram", seismogram.id, "seismogram")
+        save_note(loaded_session, "station", seismogram.station_id, "station")
+        save_note(loaded_session, "event", seismogram.event_id, "event")
+        for each in loaded_session.exec(select(AimbatSeismogram)).all():
+            _unlink_seismogram_source(loaded_session, each)
+
+        report = prune_project(
+            loaded_session,
+            "all",
+            prune_empty_stations=prune_empty,
+            prune_empty_events=prune_empty,
+        )
+
+        assert report.cascaded_notes == counted
+        remaining = len(loaded_session.exec(select(AimbatNote)).all())
+        assert remaining == 3 - report.total_notes
 
     def test_unprobeable_datatype_warns_and_keeps_rows(
         self, loaded_session: Session, monkeypatch: pytest.MonkeyPatch

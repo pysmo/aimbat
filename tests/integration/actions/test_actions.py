@@ -158,6 +158,32 @@ class TestListDeletes:
 
         assert phase_id not in core_iccs._iccs_cache
 
+    @pytest.mark.parametrize("what", ["seismogram", "station"])
+    def test_deleting_a_member_rebuilds_cached_iccs(
+        self, loaded_engine: Engine, what: str
+    ) -> None:
+        """The phase survives, so its next instance no longer has the member."""
+        phase_id = _phase_id(loaded_engine)
+        before = actions.prepare_iccs(phase_id)
+        with Session(loaded_engine) as session:
+            member = session.exec(
+                select(AimbatSeismogramParameters).where(
+                    AimbatSeismogramParameters.phase_id == phase_id
+                )
+            ).first()
+            assert member is not None
+            seismogram_id = member.seismogram_id
+            station_id = member.seismogram.station_id
+
+        if what == "seismogram":
+            actions.delete_seismograms([seismogram_id])
+        else:
+            actions.delete_stations([station_id])
+
+        after = actions.prepare_iccs(phase_id)
+        assert after is not before
+        assert seismogram_id not in {s.extra["id"] for s in after.iccs.seismograms}
+
     def test_duplicates_and_empty_list(self, loaded_engine: Engine) -> None:
         seismogram_id = _ids(loaded_engine, AimbatSeismogram)[0]
         before = _count(loaded_engine, AimbatSeismogram)

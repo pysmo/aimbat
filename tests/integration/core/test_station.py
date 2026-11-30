@@ -104,6 +104,10 @@ class TestGetStationsInEvent:
         dumped = get_stations_in_event(loaded_session, event.id, as_json=True)
         assert {uuid.UUID(d["id"]) for d in dumped} == station_ids
 
+    def test_unknown_event_raises(self, loaded_session: Session) -> None:
+        with pytest.raises(NoResultFound):
+            get_stations_in_event(loaded_session, uuid.uuid4())
+
 
 class TestDumpStationTableToJson:
     """Tests for dumping the full station table to JSON."""
@@ -129,3 +133,15 @@ class TestDumpStationTableToJson:
         result = dump_station_table(loaded_session)
         for entry in result:
             assert "id" in entry, "Each station entry should have an 'id' field"
+
+    def test_event_filter(self, loaded_session: Session) -> None:
+        event = loaded_session.exec(select(AimbatEvent)).first()
+        assert event is not None
+        station_ids = {s.station_id for s in event.seismograms}
+        all_ids = set(loaded_session.exec(select(AimbatStation.id)).all())
+        assert station_ids < all_ids
+
+        result = dump_station_table(loaded_session, event_id=event.id)
+
+        assert len(result) == len(station_ids)
+        assert {uuid.UUID(d["id"]) for d in result} == station_ids
