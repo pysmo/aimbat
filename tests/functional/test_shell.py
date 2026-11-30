@@ -132,9 +132,6 @@ class TestCheckIccs:
 class TestBuildCompletionDict:
     """Tests for the ``_build_completion_dict`` helper."""
 
-    def test_returns_dict(self) -> None:
-        assert isinstance(_build_completion_dict(aimbat_app), dict)
-
     def test_contains_top_level_commands(self) -> None:
         result = _build_completion_dict(aimbat_app)
         for key in ("event", "data", "station", "seismogram", "snapshot"):

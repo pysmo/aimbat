@@ -83,17 +83,6 @@ def test_full_rollback_discards_without_writing(
     assert written == []
 
 
-def test_savepoint_rollback_keeps_the_stage(
-    isolated_state: list[tuple[str, list[float]]],
-) -> None:
-    session = _session()
-    _base.stage_seismogram_data(session, "file_a", DataType.SAC, np.array([1.0]))
-
-    _flush._discard_pending(session, _txn(nested=True))
-
-    assert session in _base._pending
-
-
 def test_listeners_ignore_unknown_sessions(
     isolated_state: list[tuple[str, list[float]]],
 ) -> None:

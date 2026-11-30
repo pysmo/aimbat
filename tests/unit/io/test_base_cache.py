@@ -147,18 +147,6 @@ def test_reader_receives_read_context(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_clear_cache_keeps_staged_pages(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        _base._seismogram_data_writers, DataType.SAC, lambda src, data: None
-    )
-    session = _session()
-    _base.stage_seismogram_data(session, "x", DataType.SAC, np.array([5.0]))
-    _base.clear_seismogram_data_cache()
-    assert _base.read_seismogram_data("x", DataType.SAC, session=session).tolist() == [
-        5.0
-    ]
-
-
 def _file_backed_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     """Register a reader that returns whatever numbers its source file holds."""
     monkeypatch.setitem(

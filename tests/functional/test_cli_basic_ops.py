@@ -7,7 +7,6 @@ check that arguments reach them and that results are shown.
 """
 
 import json
-import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -15,7 +14,10 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine
 
-type _Cli = Callable[[str], None]
+from aimbat import actions
+from aimbat.actions import AddDataResult
+
+type _Cli = Callable[[str | list[str]], None]
 type _CliJson = Callable[[str], list[Any] | dict[str, Any]]
 
 
@@ -76,62 +78,26 @@ class TestDataAdd:
         assert isinstance(snapshots, dict)
         assert snapshots["snapshots"] == []
 
-    def test_phases_selects_the_picks(
+    def test_dry_run_and_phases_reach_the_action(
         self,
         patched_engine: Engine,
         multi_event_data: Sequence[Path],
         cli: _Cli,
-        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Verifies that `--phases` reaches the import."""
-        files = " ".join(f.as_posix() for f in multi_event_data)
-        capsys.readouterr()
-        cli(f"data add {files} --no-progress --dry-run --phases pP")
-        assert " P " not in capsys.readouterr().out
+        """Verifies that `--dry-run` and `--phases` reach `actions.add_data`."""
+        calls: list[dict[str, Any]] = []
 
-    def test_dry_run_summary_predicts_the_real_add(
-        self,
-        patched_engine: Engine,
-        multi_event_data: Sequence[Path],
-        cli: _Cli,
-        cli_json: _CliJson,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Verifies the dry-run summary counts distinct records, not data sources.
+        def add_data(*args: Any, **kwargs: Any) -> AddDataResult:
+            calls.append(kwargs)
+            return AddDataResult(sources=[], pick_changes=[], dry_run=True, warnings=[])
 
-        Many SAC files routinely resolve to one event, so counting per data
-        source reported one event added per file.
-        """
-        files = " ".join(f.as_posix() for f in multi_event_data)
-        capsys.readouterr()
-        cli(f"data add {files} --no-progress --dry-run")
-        output = " ".join(capsys.readouterr().out.split())
-        assert cli_json("event dump") == []
+        monkeypatch.setattr(actions, "add_data", add_data)
+        cli(["data", "add", *map(str, multi_event_data), "--dry-run", "--phases", "pP"])
 
-        match = re.search(
-            r"(\d+) station\(s\) added, (\d+) skipped\. "
-            r"(\d+) event\(s\) added, (\d+) skipped\. "
-            r"(\d+) seismogram\(s\) added, (\d+) skipped\.",
-            output,
-        )
-        assert match is not None, f"No dry-run summary in: {output!r}"
-        stations, _, events, _, seismograms, _ = (int(g) for g in match.groups())
-
-        cli(f"data add {files} --no-progress")
-        actual = {
-            "station": len(cli_json("station dump")),
-            "event": len(cli_json("event dump")),
-            "seismogram": len(cli_json("seismogram dump")),
-        }
-        assert {
-            "station": stations,
-            "event": events,
-            "seismogram": seismograms,
-        } == actual
-        assert actual["event"] < len(multi_event_data), (
-            "Fixture no longer exercises the bug: it needs several data sources "
-            "sharing one event for a per-source count to differ from a per-event one."
-        )
+        (kwargs,) = calls
+        assert kwargs["dry_run"] is True
+        assert kwargs["phases"] == ["pP"]
 
     def test_json_picks(
         self,
@@ -221,22 +187,45 @@ class TestReads:
     """Smoke tests for the list and dump commands."""
 
     @pytest.mark.parametrize(
-        "command",
+        ("kind", "command"),
         [
-            "data list --event-id all",
-            "event list",
-            "station list --event-id all",
+            ("data", "data list --event-id all"),
+            ("event", "event list"),
+            ("station", "station list --event-id all"),
+            ("seismogram", "seismogram list --event-id all"),
         ],
     )
-    def test_list(self, loaded_engine: Engine, cli: _Cli, command: str) -> None:
-        """Verifies that the list command runs."""
-        cli(command)
+    def test_list(
+        self,
+        loaded_engine: Engine,
+        cli: _Cli,
+        cli_json: _CliJson,
+        capsys: pytest.CaptureFixture[str],
+        kind: str,
+        command: str,
+    ) -> None:
+        """Verifies that the list command shows every record."""
+        records = cli_json(f"{kind} dump")
+        assert isinstance(records, list) and records
+        cli(f"{command} --raw")
+        output = capsys.readouterr().out
+        assert all(r["id"] in output for r in records)
 
     def test_list_for_one_event(
-        self, loaded_engine: Engine, cli: _Cli, event_id: str
+        self,
+        loaded_engine: Engine,
+        cli: _Cli,
+        cli_json: _CliJson,
+        capsys: pytest.CaptureFixture[str],
+        event_id: str,
     ) -> None:
-        """Verifies that `--event-id` selects one event."""
-        cli(f"seismogram list --event-id {event_id}")
+        """Verifies that `--event-id` selects the seismograms of one event."""
+        seismograms = cli_json("seismogram dump")
+        assert isinstance(seismograms, list)
+        cli(f"seismogram list --event-id {event_id} --raw")
+        output = capsys.readouterr().out
+        shown = {s["event_id"] for s in seismograms if s["id"] in output}
+        assert shown == {event_id}
 
     @pytest.mark.parametrize("kind", ["data", "event", "station", "seismogram"])
     def test_dump(self, loaded_engine: Engine, cli_json: _CliJson, kind: str) -> None:

@@ -62,15 +62,6 @@ class TestMeanAndSem:
         assert mean == pytest.approx(2.0)
         assert isinstance(mean, float)
 
-    def test_caching_behaviour(self) -> None:
-        """Verifies that the same input returns exactly the same result (caching)."""
-        data = [1.1, 2.2, 3.3]
-        res1 = mean_and_sem(data)
-        res2 = mean_and_sem(data)
-        assert res1 == res2
-        # Since it's a tuple of floats, they should be identical
-        assert res1[0] is res2[0] or res1[0] == res2[0]
-
 
 class TestMeanAndSemTimedelta:
     """Tests for the mean_and_sem_timedelta function."""
