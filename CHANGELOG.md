@@ -69,6 +69,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - **(core)** Round picks to microseconds before hashing
 - Reject zero bandpass_fmin
 - Small usability bugs
+- Harden quality validity
 
 ### 📚 Documentation
 
