@@ -186,12 +186,12 @@ class ShellCompleter(Completer):
         if model_class not in self._cache:
             try:
                 self._cache[model_class] = _read_choices(model_class)
-            except Exception as e:
+            except Exception as exc:
                 # No project, or one the shell can't read: offer no IDs rather
                 # than break the prompt. Cached, so it is logged once per command.
                 from aimbat.logger import logger
 
-                logger.debug(f"No {model_class.__name__} IDs to complete: {e}")
+                logger.debug(f"No {model_class.__name__} IDs to complete: {exc}")
                 self._cache[model_class] = []
         return self._cache[model_class]
 
@@ -200,11 +200,11 @@ class ShellCompleter(Completer):
         if key not in self._value_cache:
             try:
                 self._value_cache[key] = _read_values(source, context)
-            except Exception as e:
+            except Exception as exc:
                 # As for IDs: no values rather than a broken prompt.
                 from aimbat.logger import logger
 
-                logger.debug(f"No {source} to complete: {e}")
+                logger.debug(f"No {source} to complete: {exc}")
                 self._value_cache[key] = []
         return self._value_cache[key]
 

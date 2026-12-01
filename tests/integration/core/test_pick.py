@@ -1,8 +1,7 @@
 """Dumping and deleting initial picks with `aimbat.core`."""
 
-import uuid
 from collections import Counter
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from project_db import first
@@ -81,7 +80,7 @@ def test_delete_removes_only_the_pick(phased_engine: Engine) -> None:
 def test_delete_unknown_id(loaded_session: Session) -> None:
     before = len(loaded_session.exec(select(AimbatPick)).all())
     with pytest.raises(NoResultFound):
-        delete_pick(loaded_session, uuid.uuid4())
+        delete_pick(loaded_session, uuid4())
     assert len(loaded_session.exec(select(AimbatPick)).all()) == before
 
 

@@ -135,10 +135,11 @@ def run_migrations_online() -> None:
 
     if isinstance(connectable, Connection):
         do_run_migrations(connectable)
-    else:
-        assert isinstance(connectable, Engine)
+    elif isinstance(connectable, Engine):
         with connectable.connect() as connection:
             do_run_migrations(connection)
+    else:
+        raise TypeError(f"Cannot run migrations on {type(connectable).__name__}.")
 
 
 if context.is_offline_mode():

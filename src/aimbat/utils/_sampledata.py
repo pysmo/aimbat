@@ -1,6 +1,5 @@
 """Download and remove the bundled AIMBAT sample dataset."""
 
-import os
 import shutil
 import stat
 import tempfile
@@ -110,10 +109,7 @@ def download_sampledata(force: bool = False) -> None:
         f"Downloading sample data from {_SAMPLEDATA_SRC} to {settings.sampledata_dir}."
     )
 
-    if (
-        settings.sampledata_dir.exists()
-        and len(os.listdir(settings.sampledata_dir)) != 0
-    ):
+    if settings.sampledata_dir.exists() and any(settings.sampledata_dir.iterdir()):
         if force is True:
             delete_sampledata()
         else:
@@ -122,13 +118,15 @@ def download_sampledata(force: bool = False) -> None:
                 + "non-empty."
             )
 
-    with urlopen(_SAMPLEDATA_SRC, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as zipresp:
-        with tempfile.NamedTemporaryFile() as tmpfile:
-            shutil.copyfileobj(zipresp, tmpfile)
-            tmpfile.flush()
-            tmpfile.seek(0)
-            logger.debug(f"Extracting sample data to {settings.sampledata_dir}.")
-            with ZipFile(tmpfile) as zfile:
-                _extract_regular_files(zfile, settings.sampledata_dir)
+    with (
+        urlopen(_SAMPLEDATA_SRC, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as zipresp,
+        tempfile.NamedTemporaryFile() as tmpfile,
+    ):
+        shutil.copyfileobj(zipresp, tmpfile)
+        tmpfile.flush()
+        tmpfile.seek(0)
+        logger.debug(f"Extracting sample data to {settings.sampledata_dir}.")
+        with ZipFile(tmpfile) as zfile:
+            _extract_regular_files(zfile, settings.sampledata_dir)
 
     logger.info("Sample data downloaded and extracted successfully.")

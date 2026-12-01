@@ -14,7 +14,6 @@ import pytest
 from sqlalchemy import Engine, QueuePool
 from sqlmodel import Session, select
 
-import aimbat.plot
 from aimbat import actions
 from aimbat.models import AimbatEvent, AimbatStation
 from aimbat.plot import _iccs as plot_iccs
@@ -59,7 +58,7 @@ class TestInteractiveCommandsHoldNoConnection:
 
         monkeypatch.setattr(plot_iccs, "_update_min_cc", _record)
         monkeypatch.setattr(plot_iccs, "_plot_stack", _record)
-        monkeypatch.setattr(aimbat.plot, "show_figure", _record)
+        monkeypatch.setattr("aimbat.plot.show_figure", _record)
         return counts
 
     @pytest.mark.parametrize(

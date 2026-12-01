@@ -31,7 +31,7 @@ def _draw_picks(ax: plt.Axes, picks: list[tuple[float, float, float]]) -> None:
     """
     if not picks:
         return
-    x, ymin, ymax = zip(*picks)
+    x, ymin, ymax = zip(*picks, strict=True)
     handle = ax.vlines(
         x,
         ymin,

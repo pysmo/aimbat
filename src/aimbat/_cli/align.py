@@ -5,7 +5,7 @@ commands update the refined pick (`refined_pick`). Where it is not yet set,
 the initial pick is the starting point.
 """
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Annotated
 from uuid import UUID
@@ -31,7 +31,7 @@ app = App(name="align", help=__doc__, help_format="markdown")
 
 
 @contextmanager
-def _summarised_warnings() -> Iterator[None]:
+def _summarised_warnings() -> Generator[None]:
     """Silence the pysmo warnings that the printed run summary already covers."""
     import warnings
 

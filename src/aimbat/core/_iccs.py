@@ -282,7 +282,9 @@ def cc_stats(iccs: ICCS) -> CcStats:
         CcStats summarising the live CC values.
     """
     ccs = [float(cc) for cc in iccs.ccs]
-    selected_ccs = [cc for cc, seis in zip(ccs, iccs.seismograms) if seis.select]
+    selected_ccs = [
+        cc for cc, seis in zip(ccs, iccs.seismograms, strict=True) if seis.select
+    ]
     mean_all, sem_all = mean_and_sem(ccs)
     mean_selected, sem_selected = mean_and_sem(selected_ccs)
     return CcStats(

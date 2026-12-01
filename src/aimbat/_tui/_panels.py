@@ -718,7 +718,7 @@ class SeismogramPanel(Widget):
         if bound_iccs is not None:
             with suppress(AttributeError, ValueError):
                 for iccs_seis, cc in zip(
-                    bound_iccs.iccs.seismograms, bound_iccs.iccs.ccs
+                    bound_iccs.iccs.seismograms, bound_iccs.iccs.ccs, strict=True
                 ):
                     live_cc_map[str(iccs_seis.extra["id"])] = float(cc)
 

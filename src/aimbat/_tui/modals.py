@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -474,12 +475,12 @@ class ActionMenuModal(ModalScreen[str | None]):
         Binding("escape", "cancel", show=False),
     ]
 
-    def __init__(self, title: str, actions: list[tuple[str, str]]) -> None:
+    def __init__(self, title: str, actions: Sequence[tuple[str, str]]) -> None:
         """Initialise the modal.
 
         Args:
             title: Heading displayed at the top of the menu.
-            actions: List of `(action_key, display_label)` pairs shown as rows.
+            actions: `(action_key, display_label)` pairs shown as rows.
         """
         super().__init__()
         self._title = title

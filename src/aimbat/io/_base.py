@@ -12,12 +12,12 @@ automatically when imported.
 
 from __future__ import annotations
 
-import os
 import stat as stat_module
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from os import PathLike
+from os import PathLike, fspath
+from os.path import isdir
 from pathlib import Path
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -657,21 +657,22 @@ def file_source_present(sourcename: str | PathLike[str]) -> bool:
     """
     path = Path(sourcename)
     try:
-        mode = os.stat(path).st_mode
+        mode = path.stat().st_mode
     except FileNotFoundError as exc:
         # The file is gone. Only trust that as a real deletion if the parent
         # directory is still reachable; an unmounted volume whose mountpoint
         # lingers would otherwise look like a clean absence.
-        if os.path.isdir(path.parent):
+        # Path.is_dir() raises on a permission error on 3.13.
+        if isdir(path.parent):  # noqa: PTH112
             return False
         raise SourceUnavailableError(
-            f"Neither {os.fspath(path)!r} nor its parent directory could be "
+            f"Neither {fspath(path)!r} nor its parent directory could be "
             + "reached; this looks like a moved or unmounted data tree, not a "
             + "deletion."
         ) from exc
     except OSError as exc:
         raise SourceUnavailableError(
-            f"Could not determine whether {os.fspath(path)!r} is present: {exc}"
+            f"Could not determine whether {fspath(path)!r} is present: {exc}"
         ) from exc
     return stat_module.S_ISREG(mode)
 
@@ -809,7 +810,7 @@ def read_pick_records(
     reader = _pick_records_readers.get(datatype)
     if reader is None:
         raise NotImplementedError(f"{datatype} does not support reading picks.")
-    return reader(os.fspath(datasource))
+    return reader(fspath(datasource))
 
 
 def _source_stamp(sourcename: str) -> tuple[int, int] | None:
@@ -821,7 +822,7 @@ def _source_stamp(sourcename: str) -> tuple[int, int] | None:
     a reachable file, which then caches exactly as it did before.
     """
     try:
-        st = os.stat(sourcename)
+        st = Path(sourcename).stat()
     except OSError:
         return None
     # Coarse filesystem mtime granularity can still hide a same-size rewrite

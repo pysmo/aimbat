@@ -72,15 +72,15 @@ class _PandasBaseAnnotation[T: Timestamp | Timedelta]:
                 # been serialised to seconds round-trips unchanged.
                 try:
                     result = cast(T, coerce_to_timedelta(value))
-                except Exception as e:
-                    raise ValueError(f"Could not parse Timedelta: {e}") from e
+                except Exception as exc:
+                    raise ValueError(f"Could not parse Timedelta: {exc}") from exc
             else:
                 try:
                     result = cast(T, cls.target_type(value))
-                except Exception as e:
+                except Exception as exc:
                     raise ValueError(
-                        f"Could not parse {cls.target_type.__name__}: {e}"
-                    ) from e
+                        f"Could not parse {cls.target_type.__name__}: {exc}"
+                    ) from exc
             if isna(result):
                 # `NaT` slips past the numeric comparisons in the constrained
                 # validators below (every `NaT >= 0` etc. is False), so reject

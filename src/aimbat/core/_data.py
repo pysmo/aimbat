@@ -738,8 +738,8 @@ def add_data_to_project(
                         added, changes = _process_datasource(
                             session, sourcename, data_type, station_id, event_id, batch
                         )
-                except Exception as e:
-                    e.add_note(f"Data source: {sourcename}")
+                except Exception as exc:
+                    exc.add_note(f"Data source: {sourcename}")
                     raise
                 if added is not None:
                     report.sources.append(added)
@@ -756,8 +756,8 @@ def add_data_to_project(
                 nested.rollback()
                 logger.info("Dry run complete. Rolling back changes.")
                 return report
-    except Exception as e:
-        logger.error("Failed to add data. Error: " + exception_message(e))
+    except Exception as exc:
+        logger.error("Failed to add data. Error: " + exception_message(exc))
         raise
 
     logger.info("Data added successfully.")

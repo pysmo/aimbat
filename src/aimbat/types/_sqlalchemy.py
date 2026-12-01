@@ -8,8 +8,7 @@ of SQLModel `Field()` definitions that hold `pandas.Timestamp` or
 from datetime import UTC, datetime
 from typing import Any
 
-import pandas as pd
-from pandas import Timedelta, Timestamp
+from pandas import Timedelta, Timestamp, isnull
 from sqlalchemy.engine import Dialect
 from sqlalchemy.types import BigInteger, DateTime, TypeDecorator
 
@@ -49,7 +48,7 @@ class SAPandasTimestamp(TypeDecorator[Timestamp]):
         Returns:
             A UTC-aware `datetime`, or `None` if `value` is null.
         """
-        if pd.isnull(value):
+        if isnull(value):
             return None
 
         ts = value if isinstance(value, Timestamp) else Timestamp(value)
@@ -112,11 +111,11 @@ class SAPandasTimedelta(TypeDecorator[Timedelta]):
             ValueError: If `value` is a non-null input that coerces to `NaT`
                 (e.g. the string `"NaT"`), matching `PydanticTimedelta`.
         """
-        if pd.isnull(value):
+        if isnull(value):
             return None
 
         result = coerce_to_timedelta(value)
-        if pd.isnull(result):
+        if isnull(result):
             # A string like "NaT" slips past the null check above, but pandas
             # parses it to a Timedelta NaT that would otherwise be stored as
             # the iNaT sentinel integer.
@@ -137,5 +136,5 @@ class SAPandasTimedelta(TypeDecorator[Timedelta]):
         """
         if value is None:
             return None
-        # Construct pd.Timedelta from the nanosecond integer
+        # Construct Timedelta from the nanosecond integer
         return Timedelta(value).as_unit("ns")
