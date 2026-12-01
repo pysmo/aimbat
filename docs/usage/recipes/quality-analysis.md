@@ -6,67 +6,38 @@ members of each phase (`AimbatSeismogramParameters.quality`) and on each phase
 soon as the phase has been opened), and, once MCCC has run, `mccc_cc_mean`
 (mean pairwise correlation, a proxy for signal-to-noise), `mccc_error` (formal
 timing standard error, `pd.Timedelta`), and the phase-level `mccc_rmse` (global
-array fit, `pd.Timedelta`). Querying the members directly and building a
-DataFrame from them supports aggregation and plotting with pandas and
+array fit, `pd.Timedelta`). The dump functions below return them as rows for
+a pandas DataFrame, which supports aggregation and plotting with pandas and
 matplotlib. See [Quality Assessment](../quality.md) for how to interpret these
 values.
 
 A stored value stays in the database after a parameter or initial pick it was
-computed from changes, but it no longer applies.
-[`Validity`][aimbat.core.Validity] tells which values still match the current
-parameters. It is built once per session, after any changes, and used to skip
-the values that do not.
+computed from changes, but it no longer applies. The dump functions return
+only the values that still apply, and leave the others empty.
 
 #### Build a per-member DataFrame across all phases
 
-The most flexible starting point is a flat DataFrame with one row per member of
-a phase:
+[`dump_seismogram_parameter_table`][aimbat.core.dump_seismogram_parameter_table]
+returns one row per member of a phase, labelled with the event time, phase name
+and component. Without a phase or an event, it covers every phase:
 
 ```python
-from sqlalchemy.orm import selectinload
-from sqlmodel import Session, select
 import pandas as pd
+from sqlmodel import Session
 
-from aimbat.core import Validity
+from aimbat.core import dump_seismogram_parameter_table
 from aimbat.db import engine
-from aimbat.models import AimbatPhase, AimbatSeismogram, AimbatSeismogramParameters
-from aimbat.utils import rel
 
 with Session(engine) as session:
-    validity = Validity.read(session)
-    members = session.exec(
-        select(AimbatSeismogramParameters).options(
-            selectinload(rel(AimbatSeismogramParameters.phase)).selectinload(
-                rel(AimbatPhase.event)
-            ),
-            selectinload(rel(AimbatSeismogramParameters.seismogram)).selectinload(
-                rel(AimbatSeismogram.station)
-            ),
-            selectinload(rel(AimbatSeismogramParameters.quality)),
-        )
-    ).all()
-
-    rows = []
-    for member in members:
-        q = member.quality
-        iccs_ok = q is not None and validity.iccs_cc(member.phase_id, member.seismogram_id)
-        mccc_ok = q is not None and validity.mccc(member.phase_id)
-        station = member.seismogram.station
-        rows.append({
-            "station": f"{station.network}.{station.name}",
-            "event_time": member.phase.event.time,
-            "phase": member.phase.name,
-            "component": member.phase.component,
-            "iccs_cc": q.iccs_cc if iccs_ok else None,
-            "mccc_cc_mean": q.mccc_cc_mean if mccc_ok else None,
-            "mccc_error_s": q.mccc_error.total_seconds() if (mccc_ok and q.mccc_error) else None,
-        })
+    rows = dump_seismogram_parameter_table(session, from_read_model=True)
 
 df = pd.DataFrame(rows)
 ```
 
-From here, the frame supports grouping by station, phase or event, pivoting on
-event, filtering by a quality threshold, or plotting directly with matplotlib.
+Times are ISO strings and time differences are seconds, as in the JSON dumps of
+the CLI. The `name` column holds the network and station name. From here, the
+frame supports grouping by station, phase or event, pivoting on event,
+filtering by a quality threshold, or plotting directly with matplotlib.
 
 #### Station-level quality summary
 
@@ -74,33 +45,27 @@ Grouping the frame by station and phase aggregates the metrics across every
 event recorded at a station:
 
 ```python
-summary = df.groupby(["station", "phase"])[["iccs_cc", "mccc_cc_mean", "mccc_error_s"]].agg(
-    ["mean", "sem", "count"]
-)
+summary = df.groupby(["name", "phase_name"])[
+    ["iccs_cc", "mccc_cc_mean", "mccc_error"]
+].agg(["mean", "sem", "count"])
 ```
 
 #### Phase-level quality summary
 
-[`SeismogramQualityStats.from_phase`][aimbat.models.SeismogramQualityStats.from_phase]
-aggregates the valid metrics of the members of a phase and also carries the
-global `mccc_rmse` array-fit value:
+[`dump_phase_quality_table`][aimbat.core.dump_phase_quality_table] aggregates
+the valid metrics of the members of each phase and also carries the global
+`mccc_rmse` array-fit value:
 
 ```python
-from aimbat.models import SeismogramQualityStats
+from aimbat.core import dump_phase_quality_table
 
 with Session(engine) as session:
-    validity = Validity.read(session)
-    phases = session.exec(
-        select(AimbatPhase).options(
-            selectinload(rel(AimbatPhase.seismogram_parameters)).selectinload(
-                rel(AimbatSeismogramParameters.quality)
-            ),
-            selectinload(rel(AimbatPhase.quality)),
-        )
-    ).all()
-    stats = [SeismogramQualityStats.from_phase(p, validity) for p in phases]
+    phases = pd.DataFrame(dump_phase_quality_table(session))
+
+labels = df[["phase_id", "event_time", "phase_name", "component"]].drop_duplicates()
+phases = phases.merge(labels, on="phase_id")
 ```
 
-Each `stats` item exposes `cc_mean`, `mccc_cc_mean` and `mccc_error` with their
-standard errors (`cc_mean_sem`, ...), and `mccc_rmse`, the global array fit of
-that phase, useful for comparing event difficulty across a dataset.
+Each row holds `cc_mean`, `mccc_cc_mean` and `mccc_error` with their standard
+errors (`cc_mean_sem`, ...), and `mccc_rmse`, the global array fit of the
+phase, useful for comparing event difficulty across a dataset.

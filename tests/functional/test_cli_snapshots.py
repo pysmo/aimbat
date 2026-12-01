@@ -9,6 +9,7 @@ are shown.
 """
 
 import json
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,8 +17,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import Engine
+from sqlmodel import Session, select
 
-from aimbat import settings
+from aimbat import actions, settings
+from aimbat.models import AimbatPhase
 
 type _Cli = Callable[[str | list[str]], None]
 type _CliJson = Callable[[str], list[Any] | dict[str, Any]]
@@ -149,13 +152,28 @@ class TestSnapshotReads:
         data = _dump(cli_json)
         ids = {s["id"] for s in data["snapshots"]}
         assert snapshot_id in ids
-        for name in (
-            "phase_parameters",
-            "seismogram_parameters",
-            "phase_quality",
-            "seismogram_quality",
-        ):
+        for name in ("phase_parameters", "seismogram_parameters"):
             assert {entry["snapshot_id"] for entry in data[name]} == ids
+        # Only valid quality is frozen, so a snapshot may have none.
+        for name in ("phase_quality", "seismogram_quality"):
+            assert {entry["snapshot_id"] for entry in data[name]} <= ids
+
+    def test_dump_includes_frozen_quality(
+        self, phased_engine: Engine, cli: _Cli, cli_json: _CliJson, event_id: str
+    ) -> None:
+        """Verifies that valid CC values frozen in a snapshot are dumped."""
+        with Session(phased_engine) as session:
+            phase_id = session.exec(
+                select(AimbatPhase.id).where(
+                    AimbatPhase.event_id == uuid.UUID(event_id)
+                )
+            ).one()
+        actions.prepare_iccs(phase_id)
+        cli(f"snapshot create --event-id {event_id}")
+
+        (snapshot,) = _created(cli_json)
+        frozen = _dump(cli_json)["seismogram_quality"]
+        assert snapshot["id"] in {entry["snapshot_id"] for entry in frozen}
 
     @pytest.mark.parametrize(
         ("flags", "expected"),

@@ -12,6 +12,7 @@ from sqlmodel import Session, col, select
 from aimbat.logger import logger
 from aimbat.models import (
     AimbatPhase,
+    AimbatPick,
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramParametersBase,
@@ -21,7 +22,6 @@ from aimbat.models import (
 from aimbat.types import SeismogramParameter
 from aimbat.utils import check_field_name_flags, dump_models, rel
 
-from ._phase import initial_picks
 from ._session import flush_deletes
 from ._validity import Validity
 
@@ -251,13 +251,17 @@ def reset_seismogram_parameters(
 
 def dump_seismogram_parameter_table(
     session: Session,
-    phase_id: UUID,
+    phase_id: UUID | None = None,
     from_read_model: bool = False,
     by_alias: bool = False,
     by_title: bool = False,
     exclude: set[str] | None = None,
+    event_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
-    """Dump the members of a phase to a json serialisable list of dicts.
+    """Dump the members of one phase, of an event's phases, or of every phase.
+
+    From the read model, quality values are included only while they are
+    valid for the current parameters.
 
     Args:
         session: Database session.
@@ -267,44 +271,70 @@ def dump_seismogram_parameter_table(
         by_title: Whether to use titles for the field names in the output (only
             applicable when from_read_model is True). Mutually exclusive with by_alias.
         exclude: Set of field names to exclude from the output.
+        event_id: Event whose phases' members to dump.
 
     Returns:
-        List of dicts, one per member.
+        List of dicts, one per member of a phase.
 
     Raises:
-        NoResultFound: If the phase does not exist.
+        NoResultFound: If `phase_id` is given and the phase does not exist.
         ValueError: If both `by_alias` and `by_title` are True.
         ValueError: If `by_title` is True but `from_read_model` is False.
     """
-    logger.debug(f"Dumping the members of phase {phase_id} to json.")
+    logger.debug(f"Dumping the members of {phase_id=} and {event_id=} to json.")
 
     check_field_name_flags(by_alias, by_title, from_read_model)
 
-    phase = session.get(AimbatPhase, phase_id)
-    if phase is None:
+    if phase_id is not None and session.get(AimbatPhase, phase_id) is None:
         raise NoResultFound(f"No AimbatPhase found with {phase_id=}")
 
-    members = session.exec(
-        select(AimbatSeismogramParameters)
-        .where(AimbatSeismogramParameters.phase_id == phase_id)
-        .options(
-            selectinload(rel(AimbatSeismogramParameters.seismogram)).selectinload(
-                rel(AimbatSeismogram.station)
-            ),
-            selectinload(rel(AimbatSeismogramParameters.quality)),
+    statement = select(AimbatSeismogramParameters).options(
+        selectinload(rel(AimbatSeismogramParameters.seismogram)).selectinload(
+            rel(AimbatSeismogram.station)
+        ),
+        selectinload(rel(AimbatSeismogramParameters.phase)).selectinload(
+            rel(AimbatPhase.event)
+        ),
+        selectinload(rel(AimbatSeismogramParameters.quality)),
+    )
+    if phase_id is not None:
+        statement = statement.where(AimbatSeismogramParameters.phase_id == phase_id)
+    if event_id is not None:
+        statement = statement.join(AimbatPhase).where(
+            col(AimbatPhase.event_id) == event_id
         )
-    ).all()
+    members = session.exec(statement).all()
 
     if not from_read_model:
         return dump_models(
             members, AimbatSeismogramParameters, by_alias=by_alias, exclude=exclude
         )
 
-    validity = Validity.read(session, phase_id)
-    picks = initial_picks(session, phase)
+    phases = {member.phase_id: member.phase for member in members}
+    validity = Validity.read(session, list(phases))
+    picks = {
+        (phase_id, pick.seismogram_id): pick.time
+        for phase_id, pick in session.exec(
+            select(AimbatSeismogramParameters.phase_id, AimbatPick)
+            .join(
+                AimbatPick,
+                col(AimbatPick.seismogram_id)
+                == col(AimbatSeismogramParameters.seismogram_id),
+            )
+            .join(
+                AimbatPhase,
+                (col(AimbatPhase.id) == col(AimbatSeismogramParameters.phase_id))
+                & (col(AimbatPhase.name) == col(AimbatPick.phase_name)),
+            )
+            .where(col(AimbatSeismogramParameters.phase_id).in_(list(phases)))
+        ).all()
+    }
     reads = [
         AimbatSeismogramParametersRead.from_parameters(
-            member, picks.get(member.seismogram_id), validity, session=session
+            member,
+            picks.get((member.phase_id, member.seismogram_id)),
+            validity,
+            session=session,
         )
         for member in members
     ]

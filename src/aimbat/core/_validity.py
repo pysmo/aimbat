@@ -9,17 +9,20 @@ Five digests are kept per phase:
 
 | Digest | Covers |
 |---|---|
-| stack | phase parameters that are inputs to the stack, and the stack inputs of each selected member with an initial pick |
+| stack | phase parameters that are inputs to the stack, the stack inputs of each selected member with an initial pick, and which members have an initial pick |
 | seismogram CC | the stack digest, and that member's own stack inputs |
-| MCCC | phase parameters that are inputs to MCCC, and the MCCC inputs of each member in the run |
+| MCCC | phase parameters that are inputs to MCCC, the MCCC inputs of each member in the run, and which members have an initial pick |
 | instance | every seismogram CC digest of the phase |
-| tracked | every parameter of the phase and its members that is not bookkeeping, and each member's initial pick |
+| tracked | every parameter of the phase and its members, and each member's initial pick |
 
 Which parameter belongs to which digest is read from the parameter specs. A
 member's pick enters the stack and MCCC digests as its effective pick: the
 refined pick if it is set, otherwise the initial pick. A member without an
 initial pick is not processed, so it has no seismogram CC digest and its
-stored `iccs_cc` is never valid.
+stored `iccs_cc` is never valid. Every member with an initial pick is part of
+an ICCS instance, selected or not, and the instance resamples all of them to
+the finest sampling interval among them, so the stack and MCCC digests list
+those members.
 
 ## Encoding
 
@@ -57,10 +60,12 @@ from aimbat.models._parameters import (
 
 __all__ = ["Validity"]
 
-ENCODING_VERSION = 2
+ENCODING_VERSION = 3
 """Version of the payload encoding. Part of every digest."""
 
 _REFINED_PICK = "refined_pick"
+if _REFINED_PICK not in SEISMOGRAM_PARAMETER_SPECS:
+    raise RuntimeError(f"No seismogram parameter named {_REFINED_PICK!r}.")
 _INITIAL_PICK = "initial_pick"
 _EFFECTIVE_PICK = "pick"
 
@@ -69,9 +74,6 @@ _STACK_PHASE_FIELDS = sorted(
 )
 _MCCC_PHASE_FIELDS = sorted(
     name for name, spec in PHASE_PARAMETER_SPECS.items() if spec.mccc is Reach.PHASE
-)
-_TRACKED_PHASE_FIELDS = sorted(
-    name for name, spec in PHASE_PARAMETER_SPECS.items() if not spec.bookkeeping
 )
 _STACK_SEISMOGRAM_FIELDS = sorted(
     name
@@ -82,9 +84,6 @@ _MCCC_SEISMOGRAM_FIELDS = sorted(
     name
     for name, spec in SEISMOGRAM_PARAMETER_SPECS.items()
     if spec.mccc is Reach.CONDITIONAL
-)
-_TRACKED_SEISMOGRAM_FIELDS = sorted(
-    name for name, spec in SEISMOGRAM_PARAMETER_SPECS.items() if not spec.bookkeeping
 )
 # A seismogram parameter that is an input to the stack for the whole phase
 # decides whether the member is part of the stack.
@@ -143,6 +142,8 @@ class PhaseDigests:
     """
 
     inputs: PhaseInputs = field(repr=False)
+    picked: tuple[str, ...] = field(repr=False)
+    """Stored IDs of the members with an initial pick, in ascending order."""
     stack: str
     seismogram_cc: Mapping[uuid.UUID, str]
     """Seismogram CC digest by seismogram ID, for members with an initial pick."""
@@ -158,11 +159,13 @@ class PhaseDigests:
             for seismogram_id, values in members
             if values[_INITIAL_PICK] is not None
         ]
+        picked_ids = tuple(seismogram_id for seismogram_id, _ in picked)
         stack = _digest(
             "stack",
             {
                 "phase": inputs.phase_id,
                 "parameters": _pick(inputs.parameters, _STACK_PHASE_FIELDS),
+                "picked": picked_ids,
                 "members": [
                     [
                         seismogram_id,
@@ -189,11 +192,11 @@ class PhaseDigests:
             "tracked",
             {
                 "phase": inputs.phase_id,
-                "parameters": _pick(inputs.parameters, _TRACKED_PHASE_FIELDS),
+                "parameters": _pick(inputs.parameters, _PHASE_FIELDS),
                 "members": [
                     [
                         seismogram_id,
-                        _pick(values, [*_TRACKED_SEISMOGRAM_FIELDS, _INITIAL_PICK]),
+                        _pick(values, [*_SEISMOGRAM_FIELDS, _INITIAL_PICK]),
                     ]
                     for seismogram_id, values in members
                 ],
@@ -201,6 +204,7 @@ class PhaseDigests:
         )
         return cls(
             inputs=inputs,
+            picked=picked_ids,
             stack=stack,
             seismogram_cc={
                 uuid.UUID(hex=seismogram_id): digest
@@ -222,6 +226,7 @@ class PhaseDigests:
             {
                 "phase": self.inputs.phase_id,
                 "parameters": _pick(self.inputs.parameters, _MCCC_PHASE_FIELDS),
+                "picked": self.picked,
                 "members": [
                     [
                         member,
@@ -236,20 +241,34 @@ class PhaseDigests:
         )
 
 
+type PhaseScope = uuid.UUID | Collection[uuid.UUID] | None
+"""One phase, several phases, or every phase (`None`)."""
+
+
+def _scope_hexes(phases: PhaseScope) -> list[str] | None:
+    """The stored IDs of the phases in scope, or `None` for every phase."""
+    if phases is None:
+        return None
+    if isinstance(phases, uuid.UUID):
+        return [phases.hex]
+    return [phase_id.hex for phase_id in phases]
+
+
 def read_inputs(
-    session: Session, phase_id: uuid.UUID | None = None
+    session: Session, phases: PhaseScope = None
 ) -> dict[uuid.UUID, PhaseInputs]:
-    """Read the stored parameters of one phase, or of every phase.
+    """Read the stored parameters of one phase, several, or every phase.
 
     Pending changes in the session are flushed first, so they are included.
 
     Args:
         session: Database session.
-        phase_id: Phase to read. All phases if `None`.
+        phases: Phases to read. All phases if `None`.
 
     Returns:
         The parameters of each phase, keyed by phase ID.
     """
+    # `session.connection().execute` does not autoflush.
     session.flush()
 
     # Untyped columns, so the values come back as stored.
@@ -286,20 +305,19 @@ def read_inputs(
             ),
         )
     )
-    if phase_id is not None:
-        phase_query = phase_query.where(phase_parameters.c.phase_id == phase_id.hex)
-        member_query = member_query.where(
-            seismogram_parameters.c.phase_id == phase_id.hex
-        )
+    hexes = _scope_hexes(phases)
+    if hexes is not None:
+        phase_query = phase_query.where(phase_parameters.c.phase_id.in_(hexes))
+        member_query = member_query.where(seismogram_parameters.c.phase_id.in_(hexes))
 
     members: dict[str, dict[str, Mapping[str, Any]]] = {}
-    for row in session.execute(member_query).mappings():
+    for row in session.connection().execute(member_query).mappings():
         members.setdefault(row["phase_id"], {})[row["seismogram_id"]] = {
             name: row[name] for name in [*_SEISMOGRAM_FIELDS, _INITIAL_PICK]
         }
 
     inputs: dict[uuid.UUID, PhaseInputs] = {}
-    for row in session.execute(phase_query).mappings():
+    for row in session.connection().execute(phase_query).mappings():
         stored_id = row["phase_id"]
         inputs[uuid.UUID(hex=stored_id)] = PhaseInputs(
             phase_id=stored_id,
@@ -310,20 +328,20 @@ def read_inputs(
 
 
 def compute_digests(
-    session: Session, phase_id: uuid.UUID | None = None
+    session: Session, phases: PhaseScope = None
 ) -> dict[uuid.UUID, PhaseDigests]:
-    """Compute the digests of one phase, or of every phase, in one pass.
+    """Compute the digests of one phase, several, or every phase, in one pass.
 
     Args:
         session: Database session.
-        phase_id: Phase to compute. All phases if `None`.
+        phases: Phases to compute. All phases if `None`.
 
     Returns:
         The digests of each phase, keyed by phase ID.
     """
     return {
         key: PhaseDigests.of(inputs)
-        for key, inputs in read_inputs(session, phase_id).items()
+        for key, inputs in read_inputs(session, phases).items()
     }
 
 
@@ -333,18 +351,20 @@ def encode_members(members: Collection[uuid.UUID]) -> list[str]:
 
 
 def _read_fingerprints(
-    session: Session, phase_id: uuid.UUID | None
+    session: Session, phases: PhaseScope
 ) -> tuple[
     dict[tuple[uuid.UUID, uuid.UUID], str | None],
     dict[uuid.UUID, tuple[str | None, Any]],
 ]:
-    """Read the stored fingerprints of one phase, or of every phase.
+    """Read the stored fingerprints of one phase, several, or every phase.
 
     Returns:
         The `iccs_fingerprint` of each member's quality, keyed by phase and
         seismogram ID, and the `mccc_fingerprint` and `mccc_members` of each
         phase's quality.
     """
+    # `session.connection().execute` does not autoflush.
+    session.flush()
     seismogram_parameters = table(
         "aimbatseismogramparameters",
         column("id"),
@@ -371,21 +391,39 @@ def _read_fingerprints(
         seismogram_parameters.c.id == seismogram_quality.c.seismogram_parameters_id,
     )
     mccc_query = select(phase_quality)
-    if phase_id is not None:
-        iccs_query = iccs_query.where(seismogram_parameters.c.phase_id == phase_id.hex)
-        mccc_query = mccc_query.where(phase_quality.c.phase_id == phase_id.hex)
+    hexes = _scope_hexes(phases)
+    if hexes is not None:
+        iccs_query = iccs_query.where(seismogram_parameters.c.phase_id.in_(hexes))
+        mccc_query = mccc_query.where(phase_quality.c.phase_id.in_(hexes))
     iccs = {
         (uuid.UUID(hex=stored_phase), uuid.UUID(hex=seismogram_id)): fingerprint
-        for stored_phase, seismogram_id, fingerprint in session.execute(iccs_query)
+        for stored_phase, seismogram_id, fingerprint in session.connection().execute(
+            iccs_query
+        )
     }
     mccc = {
         uuid.UUID(hex=stored_id): (
             fingerprint,
             None if members is None else json.loads(members),
         )
-        for stored_id, fingerprint, members in session.execute(mccc_query)
+        for stored_id, fingerprint, members in session.connection().execute(mccc_query)
     }
     return iccs, mccc
+
+
+def iccs_cc_current(session: Session, digests: PhaseDigests) -> bool:
+    """Whether every member with an initial pick has a valid stored `iccs_cc`.
+
+    Args:
+        session: Database session.
+        digests: Current digests of the phase.
+    """
+    phase_id = uuid.UUID(hex=digests.inputs.phase_id)
+    stored, _ = _read_fingerprints(session, phase_id)
+    return all(
+        stored.get((phase_id, seismogram_id)) == digest
+        for seismogram_id, digest in digests.seismogram_cc.items()
+    )
 
 
 class Validity:
@@ -411,6 +449,7 @@ class Validity:
         self._digests = dict(digests)
         self._mccc: dict[uuid.UUID, bool] = {}
         self._iccs: dict[tuple[uuid.UUID, uuid.UUID], bool] = {}
+        self._mccc_members: dict[uuid.UUID, frozenset[str]] = {}
         for phase_id, phase in digests.items():
             for seismogram_id in phase.inputs.members:
                 key = (phase_id, uuid.UUID(hex=seismogram_id))
@@ -424,19 +463,22 @@ class Validity:
                 and fingerprint
                 == phase.mccc([uuid.UUID(hex=member) for member in members])
             )
+            self._mccc_members[phase_id] = (
+                frozenset(members) if self._mccc[phase_id] and members else frozenset()
+            )
 
     @classmethod
-    def read(cls, session: Session, phase_id: uuid.UUID | None = None) -> Self:
-        """Compare the stored fingerprints of one phase, or of every phase.
+    def read(cls, session: Session, phases: PhaseScope = None) -> Self:
+        """Compare the stored fingerprints of one phase, several, or every phase.
 
         Pending changes in the session are flushed first.
 
         Args:
             session: Database session.
-            phase_id: Phase to cover. All phases if `None`.
+            phases: Phases to cover. All phases if `None`.
         """
-        digests = compute_digests(session, phase_id)
-        return cls(digests, *_read_fingerprints(session, phase_id))
+        digests = compute_digests(session, phases)
+        return cls(digests, *_read_fingerprints(session, phases))
 
     def digests(self, phase_id: uuid.UUID) -> PhaseDigests:
         """The current digests of a phase.
@@ -464,3 +506,16 @@ class Validity:
             KeyError: If the phase is not covered.
         """
         return self._mccc[phase_id]
+
+    def mccc_member(self, phase_id: uuid.UUID, seismogram_id: uuid.UUID) -> bool:
+        """Whether a member's stored MCCC results are valid.
+
+        They are valid while the phase's MCCC results are, and the member took
+        part in that run.
+
+        Raises:
+            KeyError: If the seismogram is not a member of a covered phase.
+        """
+        if (phase_id, seismogram_id) not in self._iccs:
+            raise KeyError((phase_id, seismogram_id))
+        return seismogram_id.hex in self._mccc_members[phase_id]

@@ -192,6 +192,37 @@ class TestTables:
         assert len(rows) == len(loaded_phase.seismogram_parameters)
         assert all(row["initial_pick"] is not None for row in rows)
 
+    def test_member_table_of_several_phases(
+        self, loaded_session: Session, loaded_phase: AimbatPhase
+    ) -> None:
+        """Rows name their phase, and quality is checked per phase."""
+        other_event = loaded_session.exec(
+            select(AimbatEvent).where(AimbatEvent.id != loaded_phase.event_id)
+        ).first()
+        assert other_event is not None
+        add_phase(loaded_session, loaded_phase.event_id, "pP", "Z")
+        add_phase(loaded_session, other_event.id, "P", "Z")
+        create_iccs_instance(loaded_session, loaded_phase)
+        loaded_phase.parameters.window_post += Timedelta(seconds=1)
+        loaded_session.flush()
+
+        def labels(rows: list[dict[str, object]]) -> set[tuple[object, ...]]:
+            return {(r["event_time"], r["phase_name"], r["component"]) for r in rows}
+
+        rows = dump_seismogram_parameter_table(
+            loaded_session, event_id=loaded_phase.event_id, from_read_model=True
+        )
+        assert len({t for t, _, _ in labels(rows)}) == 1
+        assert {(p, c) for _, p, c in labels(rows)} == {("P", "Z"), ("pP", "Z")}
+        every = dump_seismogram_parameter_table(loaded_session, from_read_model=True)
+        assert len(labels(every)) == 3
+        assert all(r["iccs_cc"] is None for r in every)
+
+        create_iccs_instance(loaded_session, loaded_phase)
+        every = dump_seismogram_parameter_table(loaded_session, from_read_model=True)
+        valid = {r["phase_id"] for r in every if r["iccs_cc"] is not None}
+        assert valid == {str(loaded_phase.id)}
+
     def test_member_without_an_initial_pick_is_listed(
         self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:

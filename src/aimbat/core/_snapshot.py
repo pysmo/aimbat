@@ -1,9 +1,10 @@
 """Create, restore, and query snapshots of the processing state of a phase.
 
 A snapshot freezes a copy of a phase's parameters and quality, and of the
-parameters and quality of each of its members. Quality is frozen as it is,
-valid or not, together with its fingerprints. Initial picks are observations
-and are not frozen.
+parameters and quality of each of its members. Only quality that is valid
+when the snapshot is taken is frozen, together with its fingerprints, so the
+frozen quality can be read as it is. Initial picks are observations and are
+not frozen.
 
 A rollback copies the frozen values back into the live records, so a frozen
 empty value clears the live one. Validity then judges the restored quality
@@ -50,6 +51,7 @@ from aimbat.models._quality import (
 from aimbat.utils import check_field_name_flags, dump_models, rel
 
 from ._session import flush_deletes
+from ._validity import Validity
 
 __all__ = [
     "create_snapshot",
@@ -81,6 +83,39 @@ def _copy_into(target: SQLModel, source: SQLModel | None, base: type[SQLModel]) 
         setattr(target, name, getattr(values, name))
 
 
+_ICCS_QUALITY_FIELDS = frozenset(
+    name
+    for name in AimbatSeismogramQualityBase.model_fields
+    if name.startswith("iccs_")
+)
+_MCCC_QUALITY_FIELDS = frozenset(
+    name
+    for name in AimbatSeismogramQualityBase.model_fields
+    if name.startswith("mccc_")
+)
+if _ICCS_QUALITY_FIELDS | _MCCC_QUALITY_FIELDS != set(
+    AimbatSeismogramQualityBase.model_fields
+):
+    raise RuntimeError("Every seismogram quality field must start with iccs_ or mccc_.")
+
+
+def _valid_quality(
+    member: AimbatSeismogramParameters, validity: Validity
+) -> dict[str, Any] | None:
+    """The valid values of a member's quality, or `None` if none is valid."""
+    if member.quality is None:
+        return None
+    valid: set[str] = set()
+    if validity.iccs_cc(member.phase_id, member.seismogram_id):
+        valid |= _ICCS_QUALITY_FIELDS
+    if validity.mccc_member(member.phase_id, member.seismogram_id):
+        valid |= _MCCC_QUALITY_FIELDS
+    values = _values(member.quality, AimbatSeismogramQualityBase)
+    if all(values[name] is None for name in valid):
+        return None
+    return {name: values[name] if name in valid else None for name in values}
+
+
 def create_snapshot(
     session: Session,
     phase: AimbatPhase,
@@ -89,9 +124,12 @@ def create_snapshot(
 ) -> AimbatSnapshot:
     """Freeze the processing state of a phase.
 
-    The phase's parameters and quality, and the parameters and quality of
-    each member, are copied. A record without a live counterpart is frozen
-    empty. Flushes, the caller commits.
+    The phase's parameters, and the parameters of each member, are copied.
+    So is the quality of the phase and of each member, but only the values
+    that are valid at the time. Rolling back to a snapshot taken while values
+    were out of date therefore clears them, and setting the parameters back
+    later does not bring them back. A record without a live counterpart, or
+    without a valid value, is frozen empty. Flushes, the caller commits.
 
     Args:
         session: Database session.
@@ -121,6 +159,7 @@ def create_snapshot(
         )
     ).one()
 
+    validity = Validity.read(session, phase.id)
     highest_sequence = session.exec(
         select(func.max(col(AimbatSnapshot.sequence))).where(
             col(AimbatSnapshot.phase_id) == phase.id
@@ -139,9 +178,10 @@ def create_snapshot(
     snapshot.phase_parameters_snapshot = AimbatPhaseParametersSnapshot.model_validate(
         _values(phase.parameters, AimbatPhaseParametersBase)
     )
-    snapshot.phase_quality_snapshot = AimbatPhaseQualitySnapshot.model_validate(
-        _values(phase.quality, AimbatPhaseQualityBase)
-    )
+    if phase.quality is not None and validity.mccc(phase.id):
+        snapshot.phase_quality_snapshot = AimbatPhaseQualitySnapshot.model_validate(
+            _values(phase.quality, AimbatPhaseQualityBase)
+        )
     for member in phase.seismogram_parameters:
         snapshot.seismogram_parameters_snapshots.append(
             AimbatSeismogramParametersSnapshot.model_validate(
@@ -151,14 +191,13 @@ def create_snapshot(
                 }
             )
         )
-        snapshot.seismogram_quality_snapshots.append(
-            AimbatSeismogramQualitySnapshot.model_validate(
-                {
-                    **_values(member.quality, AimbatSeismogramQualityBase),
-                    "seismogram_id": member.seismogram_id,
-                }
+        quality = _valid_quality(member, validity)
+        if quality is not None:
+            snapshot.seismogram_quality_snapshots.append(
+                AimbatSeismogramQualitySnapshot.model_validate(
+                    {**quality, "seismogram_id": member.seismogram_id}
+                )
             )
-        )
 
     session.add(snapshot)
     session.flush()

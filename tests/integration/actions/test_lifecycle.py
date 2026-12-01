@@ -114,8 +114,7 @@ class TestDeleteSeismogram:
     def test_frozen_snapshot_copies_stay(
         self, loaded_engine: Engine, phases: list[uuid.UUID], victim: uuid.UUID
     ) -> None:
-        (snapshot,) = _rows(loaded_engine, AimbatSnapshot, phase_id=phases[0])
-        assert isinstance(snapshot, AimbatSnapshot)
+        snapshot_id = actions.create_snapshot(phases[0])
 
         actions.delete_seismograms([victim])
 
@@ -124,7 +123,7 @@ class TestDeleteSeismogram:
             AimbatSeismogramQualitySnapshot,
         ):
             assert count(
-                loaded_engine, model, snapshot_id=snapshot.id, seismogram_id=victim
+                loaded_engine, model, snapshot_id=snapshot_id, seismogram_id=victim
             ), model
 
     def test_re_adding_its_source_restores_it(

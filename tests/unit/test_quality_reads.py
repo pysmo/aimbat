@@ -3,8 +3,9 @@
 A stored `iccs_cc` or MCCC result says nothing on its own: it counts only if
 `aimbat.core._validity.Validity` says it matches the current parameters. This
 test fails on any read of a quality column outside the functions listed
-below. Add a function only if it checks validity, reads snapshot rows, or
-reads values that have already been checked.
+below. Add a function only if it checks validity, reads snapshot rows (which
+hold only values that were valid when frozen), or reads values that have
+already been checked.
 
 Reads by name only: `getattr` with a computed name and `model_validate` copies
 are not seen.
@@ -32,7 +33,7 @@ _ALLOWED: dict[str, frozenset[str]] = {
         {
             "SeismogramQualityStats.from_phase",
             "AimbatSeismogramParametersRead.from_parameters",
-            # Snapshot rows.
+            # Snapshot rows, valid when frozen.
             "SeismogramQualityStats.from_snapshot",
             "AimbatSnapshotRead.from_snapshot",
             "SnapshotSeismogramResult.from_snapshot_records",
@@ -43,8 +44,14 @@ _ALLOWED: dict[str, frozenset[str]] = {
             "SeismogramQualityStats.mccc_rmse_display",
         }
     ),
-    # Snapshot rows.
-    "core/_snapshot.py": frozenset({"dump_snapshot_results"}),
+    "core/_snapshot.py": frozenset(
+        {
+            # Live quality, checked against a `Validity`.
+            "_valid_quality",
+            # Snapshot rows, valid when frozen.
+            "dump_snapshot_results",
+        }
+    ),
     # Statistics already built from checked values.
     "_tui/_format.py": frozenset({"format_quality_panel"}),
 }

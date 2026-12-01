@@ -56,8 +56,10 @@ from aimbat.core import (
     RunSummary,
     build_iccs_from_snapshot,
     create_project,
+    current_instance_digest,
     dump_snapshot_results,
     get_current_revision,
+    is_cached_iccs,
     upgrade_project,
 )
 from aimbat.core._migrations import SchemaMismatchError, _build_staleness_error
@@ -713,19 +715,46 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                     .where(AimbatSeismogramParameters.seismogram_id == seis_uuid)
                 ).one()
                 new_value = not getattr(parameters, param)
+                before = current_instance_digest(session, phase_id)
             actions.set_seismogram_parameters(phase_id, [seis_uuid], {param: new_value})
             bound = self._iccs_lifecycle.bound
-            if bound is not None:
-                for iccs_seis in bound.iccs.seismograms:
-                    if iccs_seis.extra.get("id") == seis_uuid:
+            iccs_seis = (
+                None
+                if bound is None
+                else next(
+                    (
+                        s
+                        for s in bound.iccs.seismograms
+                        if s.extra.get("id") == seis_uuid
+                    ),
+                    None,
+                )
+            )
+            if bound is not None and iccs_seis is not None:
+                if bound.is_stale(phase_id, before) or not is_cached_iccs(bound):
+                    # Changing it in place would mark an instance that missed
+                    # an earlier change as current, or build a new one on this
+                    # thread.
+                    self._discard_iccs(phase_id)
+                else:
+                    # The instance matches the stored parameters again only
+                    # because the database was written first and
+                    # `clear_cache` drops the cached CC values, so
+                    # `prepare_iccs` reuses it and rewrites `iccs_cc`.
+                    try:
                         setattr(iccs_seis, param, new_value)
                         bound.iccs.clear_cache()
                         with Session(engine) as session:
                             bound.mark_current(session)
-                        break
-            # A select/flip change makes the stored iccs_cc, and possibly the
-            # MCCC results, out of date. Refresh everything so the Project
-            # panel's quality readouts drop them.
+                        refreshed = actions.prepare_iccs(phase_id)
+                    except Exception:
+                        self._discard_iccs(phase_id)
+                        raise
+                    if refreshed is not bound:
+                        self._iccs_lifecycle.assign(refreshed)
+            # A select/flip change can leave the MCCC results out of date.
+            # Refresh everything so the Project panel's quality readouts drop
+            # them.
             self.refresh_all()
             self.notify(f"{param} toggled", timeout=2)
         except AmbiguousPhaseError as exc:
@@ -740,7 +769,12 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             seis_uuid = uuid.UUID(item_id)
             with Session(engine) as session:
                 phase_id = self._get_current_phase(session).id
+                before = current_instance_digest(session, phase_id)
             actions.reset_seismogram_parameters(phase_id, [seis_uuid])
+            with Session(engine) as session:
+                changed = current_instance_digest(session, phase_id) != before
+            if changed:
+                self._create_iccs()
             self.refresh_all()
             self.notify("Seismogram parameters reset", timeout=2)
         except AmbiguousPhaseError as exc:
@@ -1024,9 +1058,13 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                     TOOL_REGISTRY[tool][1](bound.phase_id, iccs, context, all_seis)
         except KeyboardInterrupt:
             self.notify(f"{label} cancelled", timeout=2)
+            if tool not in VIEW_ONLY_TOOLS:
+                self._discard_iccs(bound.phase_id)
             return
         except Exception as exc:
             logger.exception(f"Interactive tool '{tool}' raised: {exc}")
+            if tool not in VIEW_ONLY_TOOLS:
+                self._discard_iccs(bound.phase_id)
             return
 
         if tool in VIEW_ONLY_TOOLS:
@@ -1095,6 +1133,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             f"Alignment worker starting: algorithm={algorithm!r}, autoflip="
             + f"{autoflip!r}, autoselect={autoselect!r}, all_seis={all_seis!r}."
         )
+        failed = False
         try:
             summary = RunSummary("Alignment complete", warning=False)
             try:
@@ -1109,6 +1148,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             except Exception as exc:
                 logger.exception(f"Alignment worker error ({algorithm}): {exc}")
                 self.call_from_thread(self.notify, str(exc), severity="error")
+                failed = True
                 return
             self.call_from_thread(
                 self._post_align_complete,
@@ -1119,7 +1159,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             # Ended from this thread, not from the worker's state: Textual
             # marks a cancelled thread worker CANCELLED while the thread runs.
             with suppress(RuntimeError):  # The app has already exited.
-                self.call_from_thread(self._end_alignment)
+                self.call_from_thread(self._end_alignment, phase_id if failed else None)
 
     def _post_align_complete(
         self, msg: str, severity: Literal["information", "warning", "error"]
@@ -1133,14 +1173,20 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         # About 25 characters a second, so a multi-sentence summary stays readable.
         self.notify(msg, severity=severity, timeout=max(4, len(msg) / 25))
 
-    def _end_alignment(self) -> None:
+    def _end_alignment(self, failed_phase_id: uuid.UUID | None = None) -> None:
         """End the alignment guard once the align worker's thread is done.
 
-        Then checks the phase for changes made meanwhile and refreshes every
-        panel.
+        Then rebuilds the instance of a failed run, or checks the phase for
+        changes made meanwhile, and refreshes every panel.
+
+        Args:
+            failed_phase_id: ID of the phase whose run failed, if it failed.
         """
         self._iccs_lifecycle.finish_aligning()
-        if not self._check_iccs_staleness():
+        if failed_phase_id is not None:
+            self._discard_iccs(failed_phase_id)
+            self.refresh_all()
+        elif not self._check_iccs_staleness():
             self.refresh_all()
 
     def action_new_snapshot(self) -> None:

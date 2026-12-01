@@ -7,10 +7,12 @@ from sqlmodel import Session
 
 from aimbat.core import add_phase, create_member_parameters
 from aimbat.core._snapshot import create_snapshot, rollback_to_snapshot
-from aimbat.core._validity import Validity, compute_digests
+from aimbat.core._validity import Validity, compute_digests, encode_members
 from aimbat.models import (
     AimbatPhase,
+    AimbatPhaseQuality,
     AimbatSeismogramParameters,
+    AimbatSeismogramParametersRead,
     AimbatSeismogramQuality,
 )
 
@@ -19,6 +21,21 @@ def _member(phase: AimbatPhase, seismogram_id: object) -> AimbatSeismogramParame
     return next(
         m for m in phase.seismogram_parameters if m.seismogram_id == seismogram_id
     )
+
+
+def _stamp_mccc(session: Session, phase: AimbatPhase) -> None:
+    """Store MCCC results for a run over every member, stamped as MCCC would."""
+    members = [m.seismogram_id for m in phase.seismogram_parameters]
+    digests = compute_digests(session, phase.id)[phase.id]
+    if phase.quality is None:
+        phase.quality = AimbatPhaseQuality.model_validate({"phase_id": phase.id})
+    phase.quality.mccc_rmse = Timedelta(seconds=0.01)
+    phase.quality.mccc_members = encode_members(members)
+    phase.quality.mccc_fingerprint = digests.mccc(members)
+    for member in phase.seismogram_parameters:
+        assert member.quality is not None
+        member.quality.mccc_cc_mean = 0.8
+    session.flush()
 
 
 @pytest.fixture
@@ -52,21 +69,72 @@ class TestCreateSnapshot:
         self, session: Session, phase: AimbatPhase
     ) -> None:
         snapshot = create_snapshot(session, phase)
-        assert {f.seismogram_id for f in snapshot.seismogram_parameters_snapshots} == {
-            m.seismogram_id for m in phase.seismogram_parameters
-        }
+        members = {m.seismogram_id for m in phase.seismogram_parameters}
+        assert {
+            f.seismogram_id for f in snapshot.seismogram_parameters_snapshots
+        } == members
+        assert {
+            q.seismogram_id for q in snapshot.seismogram_quality_snapshots
+        } == members
         for frozen in snapshot.seismogram_quality_snapshots:
             live = _member(phase, frozen.seismogram_id).quality
             assert live is not None
             assert frozen.iccs_fingerprint == live.iccs_fingerprint
 
-    def test_freezes_invalid_values_too(
+    def test_freezes_valid_mccc_results(
         self, session: Session, phase: AimbatPhase
     ) -> None:
+        _stamp_mccc(session, phase)
+        snapshot = create_snapshot(session, phase)
+        assert snapshot.phase_quality_snapshot is not None
+        assert snapshot.phase_quality_snapshot.mccc_rmse == Timedelta(seconds=0.01)
+        assert {
+            q.seismogram_id: q.mccc_cc_mean
+            for q in snapshot.seismogram_quality_snapshots
+        } == {m.seismogram_id: 0.8 for m in phase.seismogram_parameters}
+
+    def test_does_not_freeze_invalid_values(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        _stamp_mccc(session, phase)
         phase.parameters.window_post = phase.parameters.window_post + Timedelta(1, "s")
         session.flush()
         snapshot = create_snapshot(session, phase)
-        assert all(q.iccs_cc == 0.9 for q in snapshot.seismogram_quality_snapshots)
+        assert snapshot.phase_quality_snapshot is None
+        assert snapshot.seismogram_quality_snapshots == []
+
+    def test_freezes_valid_cc_values_without_invalid_mccc_results(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        _stamp_mccc(session, phase)
+        phase.parameters.mccc_damp = phase.parameters.mccc_damp + 0.1
+        session.flush()
+        snapshot = create_snapshot(session, phase)
+        assert snapshot.phase_quality_snapshot is None
+        assert {q.seismogram_id for q in snapshot.seismogram_quality_snapshots} == {
+            m.seismogram_id for m in phase.seismogram_parameters
+        }
+        for frozen in snapshot.seismogram_quality_snapshots:
+            assert frozen.iccs_cc == 0.9
+            assert frozen.iccs_fingerprint is not None
+            assert frozen.mccc_cc_mean is None
+
+    def test_does_not_freeze_results_of_a_member_outside_the_run(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        _stamp_mccc(session, phase)
+        late = make_seismogram(session, phase.event, "CCC")
+        create_member_parameters(session, phase)
+        session.refresh(phase)
+        member = _member(phase, late.id)
+        member.quality = AimbatSeismogramQuality.model_validate(
+            {"seismogram_parameters_id": member.id, "mccc_cc_mean": 0.1}
+        )
+        session.flush()
+        snapshot = create_snapshot(session, phase)
+        frozen = {q.seismogram_id for q in snapshot.seismogram_quality_snapshots}
+        assert late.id not in frozen
+        assert frozen
 
     def test_sequence_counts_per_phase(
         self, session: Session, phase: AimbatPhase
@@ -95,6 +163,7 @@ class TestRollback:
         assert member.quality.iccs_cc == 0.9
 
     def test_restores_mccc_refused(self, session: Session, phase: AimbatPhase) -> None:
+        _stamp_mccc(session, phase)
         member = phase.seismogram_parameters[0]
         assert member.quality is not None
         member.quality.mccc_refused = True
@@ -152,3 +221,29 @@ class TestRollback:
         session.flush()
         rollback_to_snapshot(session, snapshot.id)
         assert member.flip is True
+
+    def test_member_added_after_the_snapshot_has_no_valid_mccc_results(
+        self, session: Session, phase: AimbatPhase
+    ) -> None:
+        _stamp_mccc(session, phase)
+        snapshot = create_snapshot(session, phase)
+        late = make_seismogram(session, phase.event, "CCC")
+        pick = make_pick(session, late, "P")
+        create_member_parameters(session, phase)
+        session.refresh(phase)
+        member = _member(phase, late.id)
+        member.quality = AimbatSeismogramQuality.model_validate(
+            {"seismogram_parameters_id": member.id}
+        )
+        _stamp_mccc(session, phase)
+
+        rollback_to_snapshot(session, snapshot.id)
+        session.delete(pick)
+        session.flush()
+        validity = Validity.read(session, phase.id)
+        assert validity.mccc(phase.id)
+        assert not validity.mccc_member(phase.id, late.id)
+        assert member.quality is not None
+        assert member.quality.mccc_cc_mean == 0.8
+        read = AimbatSeismogramParametersRead.from_parameters(member, None, validity)
+        assert read.mccc_cc_mean is None

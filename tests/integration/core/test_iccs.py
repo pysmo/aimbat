@@ -16,7 +16,6 @@ from aimbat.core import (
     rollback_to_snapshot,
     run_iccs,
     run_mccc,
-    sync_iccs_parameters,
 )
 from aimbat.core import _iccs as core_iccs
 from aimbat.core._iccs import current_instance_digest
@@ -226,6 +225,28 @@ class TestCachedInstanceAfterWriteBack:
         assert rebuilt is not bound
         assert all(s.refined_pick is None for s in rebuilt.iccs.seismograms)
 
+    def test_hit_rewrites_cc_values_after_an_in_place_toggle(
+        self, loaded_session: Session
+    ) -> None:
+        """A toggle applied to the cached instance and marked current refreshes `iccs_cc`."""
+        phase = _phase(loaded_session)
+        bound = create_iccs_instance(loaded_session, phase)
+        member = phase.seismogram_parameters[0]
+        member.select = not member.select
+        loaded_session.commit()
+        seismogram = next(
+            s for s in bound.iccs.seismograms if s.extra["id"] == member.seismogram_id
+        )
+        seismogram.select = member.select
+        bound.iccs.clear_cache()
+        bound.mark_current(loaded_session)
+
+        assert create_iccs_instance(loaded_session, phase) is bound
+        validity = Validity.read(loaded_session, phase.id)
+        assert all(
+            validity.iccs_cc(phase.id, s.extra["id"]) for s in bound.iccs.seismograms
+        )
+
     def test_outside_change_is_not_marked_current(
         self, loaded_session: Session
     ) -> None:
@@ -263,22 +284,6 @@ class TestBuildIccsFromSnapshot:
             s for s in bound.iccs.seismograms if s.extra["id"] == member.seismogram_id
         )
         assert frozen.select == selected
-
-
-def test_sync_copies_changed_member_parameters(loaded_session: Session) -> None:
-    phase = _phase(loaded_session)
-    iccs = create_iccs_instance(loaded_session, phase).iccs
-    member = _nudge(loaded_session, phase)
-    member.flip = not member.flip
-    member.select = not member.select
-    loaded_session.commit()
-
-    sync_iccs_parameters(loaded_session, phase, iccs)
-
-    synced = next(s for s in iccs.seismograms if s.extra["id"] == member.seismogram_id)
-    assert synced.refined_pick == member.refined_pick
-    assert synced.flip == member.flip
-    assert synced.select == member.select
 
 
 class TestQualityWriteTransaction:

@@ -3,9 +3,10 @@
 Wraps `pysmo.tools.iccs.ICCS` with AIMBAT's database-backed phase and
 seismogram parameters. An instance holds the members of one phase that have
 an initial pick. `create_iccs_instance` builds (or reuses a process-level
-cached) instance for a phase and keeps the `iccs_cc` quality field in sync
-with it. `run_iccs` and `run_mccc` run the corresponding alignment and
-picking algorithms and persist their results.
+cached) instance for a phase, and writes the instance's CC values to the
+`iccs_cc` quality field whenever it builds one or finds a stored value out of
+date. `run_iccs` and `run_mccc` run the corresponding alignment and picking
+algorithms and persist their results.
 """
 
 from collections import OrderedDict
@@ -44,7 +45,7 @@ from aimbat.models._parameters import (
 from aimbat.utils import mean_and_sem, rel
 
 from ._phase import initial_picks
-from ._validity import compute_digests, encode_members
+from ._validity import PhaseDigests, compute_digests, encode_members, iccs_cc_current
 
 __all__ = [
     "BoundICCS",
@@ -60,11 +61,11 @@ __all__ = [
     "current_instance_digest",
     "evict_iccs_cache_entry",
     "ignore_run_summary_warnings",
+    "is_cached_iccs",
     "run_iccs",
     "run_mccc",
     "summarise_iccs_result",
     "summarise_mccc_result",
-    "sync_iccs_parameters",
     "validate_iccs_construction",
     "write_back_seismograms",
 ]
@@ -308,6 +309,11 @@ def clear_iccs_cache() -> None:
     _iccs_cache.clear()
 
 
+def is_cached_iccs(bound: BoundICCS) -> bool:
+    """Whether `bound` is the cached ICCS instance of its phase."""
+    return _iccs_cache.get(bound.phase_id) is bound
+
+
 def evict_iccs_cache_entry(phase_id: UUID) -> None:
     """Remove one phase's cached ICCS instance, if present.
 
@@ -455,10 +461,11 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
 
     Returns the cached instance when it is still fresh (its instance digest
     equals that of the stored parameters). Otherwise builds a new one and
-    updates the cache. Building one writes each member's ICCS CC value to the
-    live quality table on `session`, flushed but not committed. The caller
-    decides whether those values are kept. If `session` rolls back first, the
-    new instance is dropped from the cache again.
+    updates the cache. Each member's ICCS CC value is written to the live
+    quality table on `session`, flushed but not committed, when the instance
+    is built and when a stored value is out of date. The caller decides
+    whether those values are kept. If `session` rolls back first, a new
+    instance is dropped from the cache again.
 
     `MiniIccsSeismogram` instances are constructed directly from each member,
     passing `data` by reference to the read-only io cache. No waveform data
@@ -474,11 +481,15 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
     Raises:
         NoSeismogramsError: If no member of the phase has an initial pick.
     """
-    instance_digest = current_instance_digest(session, phase.id)
+    digests = compute_digests(session, phase.id)[phase.id]
     cached = _iccs_cache.get(phase.id)
-    if cached is not None and not cached.is_stale(phase.id, instance_digest):
+    if cached is not None and not cached.is_stale(phase.id, digests.instance):
         logger.debug(f"Returning cached BoundICCS for phase {phase.id}.")
         _iccs_cache.move_to_end(phase.id)
+        # A change applied to the cached instance in place (a TUI toggle)
+        # leaves its stored CC values out of date.
+        if not iccs_cc_current(session, digests):
+            _write_iccs_stats(session, phase.id, cached.iccs, digests)
         return cached
 
     phase = _load_phase(session, phase.id)
@@ -486,12 +497,12 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
     bound = BoundICCS(
         iccs=_build_iccs(session, phase),
         phase_id=phase.id,
-        instance_digest=instance_digest,
+        instance_digest=digests.instance,
     )
     # Cache only after the stats write succeeds: a half-initialised instance
     # left in the cache would be returned (without re-raising) on the next
     # call and blow up later on first stack access.
-    _write_iccs_stats(session, phase.id, bound.iccs)
+    _write_iccs_stats(session, phase.id, bound.iccs, digests)
     _iccs_cache[phase.id] = bound
     _iccs_cache.move_to_end(phase.id)
     _evict_on_rollback(session, bound)
@@ -521,7 +532,9 @@ def _quality(member: AimbatSeismogramParameters) -> AimbatSeismogramQuality:
     return member.quality
 
 
-def _write_iccs_stats(session: Session, phase_id: UUID, iccs: ICCS) -> None:
+def _write_iccs_stats(
+    session: Session, phase_id: UUID, iccs: ICCS, digests: PhaseDigests | None = None
+) -> None:
     """Write each member's ICCS CC value into the live quality table.
 
     Writes on the caller's session and flushes, so the values are part of
@@ -533,11 +546,13 @@ def _write_iccs_stats(session: Session, phase_id: UUID, iccs: ICCS) -> None:
         session: Database session.
         phase_id: ID of the phase whose members are updated.
         iccs: ICCS instance whose `ccs` values are written.
+        digests: Current digests of the phase, if already computed.
     """
     logger.debug(f"Writing ICCS stats for phase {phase_id}.")
-    digests = compute_digests(session, phase_id)[phase_id]
+    if digests is None:
+        digests = compute_digests(session, phase_id)[phase_id]
     members = _members_by_seismogram(session, phase_id)
-    for iccs_seis, cc in zip(iccs.seismograms, iccs.ccs):
+    for iccs_seis, cc in zip(iccs.seismograms, iccs.ccs, strict=True):
         seismogram_id = iccs_seis.extra["id"]
         quality = _quality(members[seismogram_id])
         quality.iccs_cc = max(-1.0, min(1.0, float(cc)))
@@ -555,7 +570,7 @@ def _write_mccc_quality(
     """Write MCCC quality results to the live quality tables.
 
     Sets the phase's RMSE, members and fingerprint, clears the MCCC fields of
-    every member in the ICCS instance, then writes the metrics of the members
+    every member of the phase, then writes the metrics of the members
     used in the inversion. A member whose MCCC shift was refused keeps its
     previous pick, so it is marked refused and its error is stored as `NULL`
     rather than the error of the pick it did not receive.
@@ -586,8 +601,8 @@ def _write_mccc_quality(
     session.add(phase_quality)
 
     members = _members_by_seismogram(session, phase_id)
-    for iccs_seis in iccs.seismograms:
-        quality = members[iccs_seis.extra["id"]].quality
+    for member in members.values():
+        quality = member.quality
         if quality is not None:
             quality.mccc_error = None
             quality.mccc_cc_mean = None
@@ -736,35 +751,6 @@ def write_back_seismograms(session: Session, phase_id: UUID, iccs: ICCS) -> None
 
     if bound is not None and was_current:
         bound.mark_current(session)
-
-
-def sync_iccs_parameters(session: Session, phase: AimbatPhase, iccs: ICCS) -> None:
-    """Sync an existing ICCS instance's parameters from the database.
-
-    Updates phase-level and per-member parameters without re-reading waveform
-    data. Use this after operations that change parameters but not the
-    members (e.g. rolling back to a snapshot).
-
-    Args:
-        session: Database session.
-        phase: The phase.
-        iccs: ICCS instance to update in-place.
-    """
-    logger.debug(f"Syncing ICCS parameters from database for phase {phase.id}.")
-
-    phase_params = AimbatPhaseParametersBase.model_validate(phase.parameters)
-    for name, attribute in _ICCS_PHASE_ATTRIBUTES.items():
-        setattr(iccs, attribute, getattr(phase_params, name))
-
-    members = _members_by_seismogram(session, phase.id)
-    for iccs_seis in iccs.seismograms:
-        member = members.get(iccs_seis.extra["id"])
-        if member is not None:
-            seis_params = AimbatSeismogramParametersBase.model_validate(member)
-            for name, attribute in _ICCS_SEISMOGRAM_ATTRIBUTES.items():
-                setattr(iccs_seis, attribute, getattr(seis_params, name))
-
-    iccs.clear_cache()
 
 
 @dataclass(frozen=True)

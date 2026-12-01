@@ -112,8 +112,10 @@ Parameters and quality follow the same three-layer pattern:
 - Quality values are stored with a fingerprint of the inputs they were computed from: `AimbatSeismogramQuality.iccs_fingerprint` and `AimbatPhaseQuality.mccc_fingerprint`. Digests are computed per phase and include each member's effective pick (refined pick, else initial pick).
 - `core/_validity.py` computes the current digests. A stored value counts only while its fingerprint matches; a `Validity` object, built once per command, is passed to every reader of quality values.
 - Nothing nulls stale values. There are no database triggers; a parameter or initial pick change simply makes the old fingerprint stop matching.
-- Snapshots freeze all quality, valid or not, with its fingerprints. A rollback restores parameters, member state and quality together, and validity judges the restored values like any other. Quality is never restored outside a rollback.
-- MCCC membership is stored explicitly (`AimbatPhaseQuality.mccc_members`), not inferred from `select`, since MCCC can be run with `--all`.
+- Snapshots freeze only quality that is valid when taken, with its fingerprints, so snapshot readers show frozen values as they are. A rollback restores parameters, member state and quality together, and validity judges the restored values like any other. Quality is never restored outside a rollback.
+- MCCC membership is stored explicitly (`AimbatPhaseQuality.mccc_members`), not inferred from `select`, since MCCC can be run with `--all`. A member's MCCC values count only if it is one of them (`Validity.mccc_member`).
+- The raw quality columns may hold stale values. API users read quality through `dump_seismogram_parameter_table(from_read_model=True)`, `dump_phase_quality_table` or `get_phase_quality`; `tests/unit/test_quality_reads.py` fails on an unchecked read in `src`.
+- `tests/integration/core/test_validity_dependencies.py` checks the specs against ICCS and MCCC; a new parameter needs a case there.
 
 ### Configuration
 

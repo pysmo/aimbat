@@ -119,6 +119,13 @@ phase.member_count          # members of this phase
 phase.picked_member_count   # members with an initial pick
 ```
 
+!!! warning "Quality values"
+
+    The quality records (`AimbatSeismogramQuality`, `AimbatPhaseQuality`) hold
+    the last values computed, including values that no longer apply after a
+    parameter or pick has changed. The functions that return only valid values
+    are listed in [Quality assessment](quality.md#python-api).
+
 ### Relationships
 
 Relationships (`event.seismograms`, `event.phases`, `seismogram.station`,
