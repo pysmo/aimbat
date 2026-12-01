@@ -27,8 +27,7 @@ __all__ = [
 class Reach(StrEnum):
     """Whether a parameter is an input to a derived result, and for whom.
 
-    This states which results a change makes out of date. The code that
-    discards results may discard more than that.
+    This states which results a change makes out of date.
     """
 
     NONE = auto()

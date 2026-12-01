@@ -76,30 +76,32 @@ GOLDEN_INPUTS = PhaseInputs(
     },
 )
 
-GOLDEN_STACK = "76f58412fdbe730f1a4dccd306307199192c2cd87d5e88d7e57bc6ccc719b063"
+GOLDEN_STACK = "b88211a1a6228d9adc36e3de4e43df7e54d19ea0e19261cc45a1cacd58bf7805"
 GOLDEN_SEISMOGRAM_CC = {
-    _A1: "a00f25076cdcc77c9e3ebb2b993e1d39d67d1f819f625d106f79571a60c284f6",
-    _B2: "cad472f0d500f728bccbc79a89e90eec1ae83cf2064fc39aeefb4563117daf05",
+    _A1: "25785077c3ce16671552eec3d88738063e276b953aae534618aee73f070c7484",
+    _B2: "23fe0e8f2c9e60c308d2f881c6b5fa8abc01631708505271546713557b2ccf64",
 }
-GOLDEN_INSTANCE = "1513bb0a18aec593d7b92a9cc687e58c93e44c06859980d7d460e58b7d94dfe7"
-GOLDEN_TRACKED = "30ed308d22deef8064d60ea6158ef9056f869a666307bcbb35ab8df88b471c1d"
-GOLDEN_MCCC_ALL = "b4403e2886c1a69065af5b4cf5f39adbbd52bec6fbb09157b8b23de43855c801"
+GOLDEN_INSTANCE = "488c32ee30fc3cc14d2939e2045323fc84ab796c13485de852a497ff10409ed1"
+GOLDEN_TRACKED = "6fe9cb333e42a1f7c7e2b4bf548a0bc66cf7e04e320046b31ebce3af32d59bcb"
+GOLDEN_MCCC_ALL = "ac8c69dbd1edddbba374139e1e3c5c73f75bd6dbee9aaacd91749185793d1ebd"
 """MCCC digest for a run over all three members."""
 GOLDEN_MCCC_SELECTED = (
-    "519f32f038b7dc9fcbfdcaad214ce53290fab81a195851d6051dc5807b9809a0"
+    "161dba4363eacc58354037d02e02b7c4fb1dbcb9c88fe5b6b21721add3ab222c"
 )
 """MCCC digest for a run over the two selected members."""
 
 # The text the stack digest is the SHA-256 of, so a failure can be traced to
 # the value whose stored form changed. The other digests use the same encoding.
 GOLDEN_STACK_PAYLOAD = (
-    '[2,"stack",{"members":[["000000000000400080000000000000a1",'
+    '[3,"stack",{"members":[["000000000000400080000000000000a1",'
     '{"flip":1,"pick":"2011-03-11 05:59:02.000000"}],'
     '["000000000000400080000000000000b2",'
     '{"flip":0,"pick":"2011-03-11 05:58:13.123456"}]],'
     '"parameters":{"bandpass_apply":1,"bandpass_fmax":2.5,"bandpass_fmin":0.05,'
     '"corners":4,"ramp_width":0.125,"window_post":12250000000,'
-    '"window_pre":-7500000000},"phase":"000000000000400080000000000000f1"}]'
+    '"window_pre":-7500000000},"phase":"000000000000400080000000000000f1",'
+    '"picked":["000000000000400080000000000000a1",'
+    '"000000000000400080000000000000b2"]}]'
 )
 
 

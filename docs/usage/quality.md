@@ -135,10 +135,23 @@ accessed via `phase.quality`:
 | ----------- | --------------------------------- |
 | `mccc_rmse` | Global array fit (`pd.Timedelta`) |
 
-The stored columns hold the last value written, valid or not.
-[`get_phase_quality`][aimbat.core.get_phase_quality] returns the aggregates of
-the values that are valid for the current parameters, and
-[`Validity`][aimbat.core.Validity] judges single values.
+!!! warning "Stored quality columns"
+
+    The stored columns hold the last value written, including values whose
+    parameters or picks have changed since and that no longer apply. Reading
+    them through the models or directly from the project file returns those
+    values as well. The following return only the values that are valid for
+    the current parameters:
+
+    - [`dump_seismogram_parameter_table`][aimbat.core.dump_seismogram_parameter_table]
+        with `from_read_model=True`, per member of a phase.
+    - [`dump_phase_quality_table`][aimbat.core.dump_phase_quality_table] and
+        [`get_phase_quality`][aimbat.core.get_phase_quality], aggregated per
+        phase.
+    - The CLI quality tables and the TUI.
+
+    A snapshot holds only values that were valid when it was taken, so its
+    readers show them as they are.
 
 Once alignment has run across many events, quality metrics accumulate across
 stations and events. Aggregating them into DataFrames or per-station and

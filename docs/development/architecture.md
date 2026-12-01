@@ -102,8 +102,11 @@ through [`prepare_iccs`][aimbat.actions.prepare_iccs].
 An interface that changes values outside the database stores them through an
 action afterwards. The picking tools, for example, apply new values to the
 cached ICCS instance while the plot is open, and return them when the window
-closes. If storing them fails, the cached instance is discarded, so that it
-never holds values the database rejected.
+closes. If the tool fails or is cancelled, or storing its values fails, the
+cached instance is discarded, so that it never holds values the database does
+not have. A script that uses a tool on an instance from `prepare_iccs` does
+the same with
+[`discard_cached_iccs_on_failure`][aimbat.actions.discard_cached_iccs_on_failure].
 
 A new feature typically comprises a `core` function that performs the work, an
 action that wraps it in a transaction, and an interface that calls the action.

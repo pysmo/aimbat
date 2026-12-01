@@ -221,10 +221,10 @@ class TestToggleCompleted:
         with pytest.raises(NoResultFound):
             toggle_phase_completed(loaded_session, uuid.uuid4())
 
-    def test_moves_no_digest_and_keeps_quality(
+    def test_moves_only_tracked_and_keeps_quality(
         self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
-        """`completed` is bookkeeping."""
+        """`completed` is not an input to processing, but the TUI repaints for it."""
         rmse = Timedelta(milliseconds=1)
         if loaded_phase.quality is None:
             loaded_phase.quality = AimbatPhaseQuality.model_validate(
@@ -237,7 +237,9 @@ class TestToggleCompleted:
         toggle_phase_completed(loaded_session, loaded_phase.id)
 
         after = compute_digests(loaded_session, loaded_phase.id)[loaded_phase.id]
-        assert (after.tracked, after.instance) == (before.tracked, before.instance)
+        assert after.tracked != before.tracked
+        assert (after.stack, after.instance) == (before.stack, before.instance)
+        assert after.mccc(set()) == before.mccc(set())
         assert loaded_phase.quality.mccc_rmse == rmse
 
 

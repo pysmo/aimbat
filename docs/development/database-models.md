@@ -69,7 +69,8 @@ erDiagram
     inputs the values were computed from, and `mccc_members`, the members that
     took part in the MCCC run. `mccc_refused` records the members whose pick
     MCCC left unrefined. A stored value is reported only while its fingerprint
-    matches the current inputs. See [Quality validity](quality-validity.md).
+    matches the current inputs, and the MCCC results of a member only if it
+    took part in the run. See [Quality validity](quality-validity.md).
 
 The meaning of each parameter is described in
 [Parameters](../usage/parameters.md).
@@ -108,7 +109,8 @@ erDiagram
 
 - A snapshot numbers itself within its phase by `sequence`, in the order the
     snapshots were taken. The pair `(phase_id, sequence)` is unique.
-- A snapshot freezes all quality, valid or not, with its fingerprints.
+- A snapshot freezes only the quality that is valid when it is taken, with its
+    fingerprints.
 - Initial picks are not frozen: they are observations, and a snapshot records
     processing state.
 - A frozen copy is matched to its live record by the snapshot's phase and, for

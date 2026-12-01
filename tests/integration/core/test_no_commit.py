@@ -150,7 +150,6 @@ _READS = frozenset(
         "member_seismograms",
         "resolve_event",
         "resolve_phase",
-        "sync_iccs_parameters",
         "validate_iccs_construction",
     }
 )

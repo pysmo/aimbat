@@ -354,6 +354,44 @@ class TestIccs:
 
         assert phase_id not in core_iccs._iccs_cache
 
+    def test_interrupted_change_evicts_cached_iccs(self, loaded_engine: Engine) -> None:
+        """A tool cancelled after changing the instance does not leave it cached."""
+        phase_id = _phase_id(loaded_engine)
+        bound = actions.prepare_iccs(phase_id)
+
+        def change_then_cancel() -> None:
+            bound.iccs.min_cc = 0.9
+            raise KeyboardInterrupt
+
+        with (
+            pytest.raises(KeyboardInterrupt),
+            actions.discard_cached_iccs_on_failure(phase_id),
+        ):
+            change_then_cancel()
+
+        assert phase_id not in core_iccs._iccs_cache
+
+    def test_failed_rewrite_on_a_cache_hit_evicts_it(
+        self, loaded_engine: Engine
+    ) -> None:
+        """An instance changed in place so that no CC value can be computed is dropped."""
+        phase_id = _phase_id(loaded_engine)
+        bound = actions.prepare_iccs(phase_id)
+        ids = [s.extra["id"] for s in bound.iccs.seismograms]
+        actions.set_seismogram_parameters(
+            phase_id, ids, {SeismogramParameter.SELECT: False}
+        )
+        for seismogram in bound.iccs.seismograms:
+            seismogram.select = False
+        bound.iccs.clear_cache()
+        with Session(loaded_engine) as session:
+            bound.mark_current(session)
+
+        with pytest.raises(ValueError, match="no seismograms are selected"):
+            actions.prepare_iccs(phase_id)
+
+        assert phase_id not in core_iccs._iccs_cache
+
     def test_run_iccs_commits_the_refined_picks(self, loaded_engine: Engine) -> None:
         phase_id = _phase_id(loaded_engine)
         assert all(m.refined_pick is None for m in _members(loaded_engine, phase_id))

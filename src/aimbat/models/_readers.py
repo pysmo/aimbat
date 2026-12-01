@@ -149,10 +149,12 @@ class SeismogramQualityStats(BaseModel):
             Aggregated quality statistics.
         """
         logger.debug(f"Building quality stats for phase {phase.id}.")
-        mccc_valid = validity.mccc(phase.id)
         members = phase.seismogram_parameters
-        qualities = [m.quality for m in members if m.quality is not None]
-        mccc_qualities = qualities if mccc_valid else []
+        mccc_qualities = [
+            m.quality
+            for m in members
+            if m.quality is not None and validity.mccc_member(phase.id, m.seismogram_id)
+        ]
 
         cc_mean, cc_mean_sem = mean_and_sem(
             [
@@ -174,7 +176,7 @@ class SeismogramQualityStats(BaseModel):
         )
         mccc_rmse = (
             phase.quality.mccc_rmse
-            if mccc_valid and phase.quality is not None
+            if validity.mccc(phase.id) and phase.quality is not None
             else None
         )
 
@@ -196,7 +198,8 @@ class SeismogramQualityStats(BaseModel):
     def from_snapshot(cls, snapshot: "AimbatSnapshot") -> Self:
         """Build quality stats from the frozen quality of a snapshot.
 
-        The values are aggregated as frozen, without checking their validity.
+        The values are aggregated as frozen: a snapshot holds only values that
+        were valid when it was taken.
 
         Args:
             snapshot: The snapshot.
@@ -778,6 +781,16 @@ class AimbatSeismogramParametersRead(BaseModel):
         description="ID of the phase.",
         json_schema_extra={"rich": _FK_COLUMN},  # type: ignore[dict-item]
     )
+    event_time: PydanticTimestamp = Field(
+        title="Event time",
+        description="Origin time of the event of the phase (UTC).",
+        json_schema_extra={
+            "tui": TuiColSpec(formatter=fmt_timestamp),  # type: ignore[dict-item]
+            "rich": RichColSpec(formatter=fmt_timestamp),  # type: ignore[dict-item]
+        },
+    )
+    phase_name: str = Field(title="Phase", description="Name of the phase.")
+    component: str = Field(title="Component", description="Component of the phase.")
 
     @classmethod
     def from_parameters(
@@ -790,8 +803,8 @@ class AimbatSeismogramParametersRead(BaseModel):
         """Create a read model from one member's seismogram parameters.
 
         Warning:
-            `parameters.seismogram.station` and `parameters.quality` should be
-            loaded before calling.
+            `parameters.seismogram.station`, `parameters.phase.event` and
+            `parameters.quality` should be loaded before calling.
 
         Args:
             parameters: The member's seismogram parameters.
@@ -814,7 +827,8 @@ class AimbatSeismogramParametersRead(BaseModel):
         quality = parameters.quality
         iccs_valid = validity.iccs_cc(parameters.phase_id, parameters.seismogram_id)
         iccs_quality = quality if iccs_valid else None
-        mccc_quality = quality if validity.mccc(parameters.phase_id) else None
+        mccc_valid = validity.mccc_member(parameters.phase_id, parameters.seismogram_id)
+        mccc_quality = quality if mccc_valid else None
         return cls(
             seismogram_id=seismogram.id,
             short_seismogram_id=short_seismogram_id,
@@ -830,6 +844,9 @@ class AimbatSeismogramParametersRead(BaseModel):
             mccc_cc_mean=mccc_quality.mccc_cc_mean if mccc_quality else None,
             mccc_cc_std=mccc_quality.mccc_cc_std if mccc_quality else None,
             phase_id=parameters.phase_id,
+            event_time=parameters.phase.event.time,
+            phase_name=parameters.phase.name,
+            component=parameters.phase.component,
         )
 
 

@@ -56,7 +56,12 @@ __all__ = ["ProjectPanel", "SeismogramPanel", "SnapshotPanel"]
 
 _EVENT_TABLE_EXCLUDE: set[str] = set()
 _STATION_TABLE_EXCLUDE: set[str] = {"event_count", "component"}
-_SEISMOGRAM_TABLE_EXCLUDE: set[str] = {"phase_id"}
+_SEISMOGRAM_TABLE_EXCLUDE: set[str] = {
+    "phase_id",
+    "event_time",
+    "phase_name",
+    "component",
+}
 _SNAPSHOT_TABLE_EXCLUDE: set[str] = {"phase_id", "short_phase_id"}
 
 

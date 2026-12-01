@@ -2,12 +2,13 @@
 
 import pytest
 from pandas import Timedelta, Timestamp
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from pysmo.tools.iccs import ICCS, McccResult
 
 from aimbat.core import create_iccs_instance, run_mccc
-from aimbat.models import AimbatPhase, AimbatSeismogramParameters
+from aimbat.core._validity import Validity
+from aimbat.models import AimbatPhase, AimbatPick, AimbatSeismogramParameters
 
 
 def _member(phase: AimbatPhase, seismogram_id: object) -> AimbatSeismogramParameters:
@@ -48,6 +49,32 @@ class TestMccc:
 
         assert deselected.quality is not None
         assert (deselected.quality.mccc_cc_mean is not None) is all_seismograms
+
+    def test_member_left_out_of_a_later_run_loses_its_results(
+        self, loaded_session: Session, loaded_phase: AimbatPhase
+    ) -> None:
+        bound = create_iccs_instance(loaded_session, loaded_phase)
+        run_mccc(loaded_session, loaded_phase, bound.iccs, all_seismograms=True)
+        left_out = loaded_phase.seismogram_parameters[0]
+        assert left_out.quality is not None
+        assert left_out.quality.mccc_cc_mean is not None
+        loaded_session.delete(
+            loaded_session.exec(
+                select(AimbatPick).where(
+                    AimbatPick.seismogram_id == left_out.seismogram_id,
+                    AimbatPick.phase_name == loaded_phase.name,
+                )
+            ).one()
+        )
+        loaded_session.flush()
+
+        bound = create_iccs_instance(loaded_session, loaded_phase)
+        run_mccc(loaded_session, loaded_phase, bound.iccs, all_seismograms=True)
+
+        validity = Validity.read(loaded_session, loaded_phase.id)
+        assert validity.mccc(loaded_phase.id)
+        assert not validity.mccc_member(loaded_phase.id, left_out.seismogram_id)
+        assert left_out.quality.mccc_cc_mean is None
 
 
 def _fake_mccc_result(

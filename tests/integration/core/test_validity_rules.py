@@ -20,7 +20,7 @@ Every change is made in three situations, which must agree:
   restore from.
 
 Each rule also says which of the phase's digests change: `tracked` (every
-parameter that is not bookkeeping, and each member's initial pick) and
+parameter, and each member's initial pick) and
 `instance` (what a built ICCS instance reflects).
 
 The seeded members have no refined pick, so their initial pick is the pick
@@ -67,7 +67,6 @@ _MCCC = frozenset({"mccc"})
 _EVERYTHING = _ICCS | _MCCC
 
 # Which digests a change moves.
-_UNCHANGED: frozenset[str] = frozenset()
 _TRACKED = frozenset({"tracked"})
 _INSTANCE = frozenset({"tracked", "instance"})
 
@@ -94,7 +93,7 @@ PHASE_RULES: dict[PhaseParameter, Rule] = {
     PhaseParameter.MCCC_DAMP: _CHANGES_MCCC_ONLY,
     PhaseParameter.MCCC_MIN_CC: _CHANGES_MCCC_ONLY,
     PhaseParameter.MIN_CC: Rule(_EVERYTHING, _TRACKED),
-    PhaseParameter.COMPLETED: Rule(_EVERYTHING, _UNCHANGED),
+    PhaseParameter.COMPLETED: Rule(_EVERYTHING, _TRACKED),
 }
 
 # Keyed by (parameter, target selected, target in the MCCC run).

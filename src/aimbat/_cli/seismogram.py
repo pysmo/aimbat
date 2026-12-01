@@ -274,8 +274,9 @@ def cli_seismogram_parameter_list(
     from .common import json_to_table
 
     phase_id = phase_parameters.phase_id()
-    exclude = (
-        {"short_seismogram_id", "phase_id"} if raw else {"seismogram_id", "phase_id"}
+    # The title names the phase.
+    exclude = {"phase_id", "event_time", "phase_name", "component"} | (
+        {"short_seismogram_id"} if raw else {"seismogram_id"}
     )
     with Session(engine) as session:
         phase = session.get_one(AimbatPhase, phase_id)

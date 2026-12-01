@@ -16,7 +16,13 @@ from aimbat.core import BoundICCS, RunSummary
 
 from ._session import discard_cached_iccs_on_failure, open_session
 
-__all__ = ["AlignRun", "prepare_iccs", "run_iccs", "run_mccc"]
+__all__ = [
+    "AlignRun",
+    "discard_cached_iccs_on_failure",
+    "prepare_iccs",
+    "run_iccs",
+    "run_mccc",
+]
 
 
 @dataclass(frozen=True)
@@ -36,6 +42,9 @@ def prepare_iccs(phase_id: UUID, *, engine: Engine | None = None) -> BoundICCS:
     Building an instance computes and stores the CC value of each member with
     the stack. The same instance is returned to later calls while the phase's
     parameters are unchanged, so changes made to it are seen by every caller.
+    Code that changes the instance and then stores the changes belongs in
+    `discard_cached_iccs_on_failure`, so a failure in between does not leave
+    the changed instance in use.
 
     Args:
         phase_id: ID of the phase.
@@ -48,7 +57,7 @@ def prepare_iccs(phase_id: UUID, *, engine: Engine | None = None) -> BoundICCS:
         NoResultFound: If the phase does not exist.
         NoSeismogramsError: If no member of the phase has an initial pick.
     """
-    with open_session(engine) as session:
+    with discard_cached_iccs_on_failure(phase_id), open_session(engine) as session:
         phase = core.get_phase(session, phase_id)
         bound = core.create_iccs_instance(session, phase)
         session.commit()

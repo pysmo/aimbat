@@ -53,7 +53,8 @@ class AimbatSeismogramQualityBase(SQLModel):
 
     Inherited by the live and the snapshot table. Fields are `None` until the
     corresponding algorithm has run for this seismogram. The MCCC values are
-    valid while the phase's `mccc_fingerprint` matches.
+    valid while the phase's `mccc_fingerprint` matches and the seismogram is
+    one of its `mccc_members`.
     """
 
     iccs_cc: float | None = Field(

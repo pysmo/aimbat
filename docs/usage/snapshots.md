@@ -25,9 +25,10 @@ A snapshot freezes the processing state of a phase at a point in time:
 - the parameters of the phase: time window, bandpass filter, minimum CC, MCCC
     settings
 - `refined_pick`, `select`, and `flip` for every member of the phase
-- the quality metrics of the phase and its members, with the fingerprints that
-    record which parameters they were computed from: ICCS CC per member, and
-    MCCC metrics plus the global RMSE once MCCC has run
+- the quality metrics of the phase and its members that are valid when the
+    snapshot is taken, with the fingerprints that record which parameters they
+    were computed from: ICCS CC per member, and MCCC metrics plus the global
+    RMSE once MCCC has run
 - whether it was created automatically (`aimbat phase add`) or explicitly
 
 Waveform data and initial picks are not copied. A snapshot records a position in
@@ -190,6 +191,11 @@ snapshot starts again from its current initial pick. If that initial pick has
 changed since the snapshot was taken, the restored values computed from the old
 pick are shown as out of date. A member with a refined pick in the snapshot is
 not affected by a changed initial pick.
+
+A snapshot taken while quality values were out of date holds no values for
+them. Rolling back to it clears those values, and setting the same parameters
+again later does not bring them back. A new ICCS or MCCC run computes them
+afresh.
 
 ## Deleting a snapshot
 

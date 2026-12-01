@@ -2,10 +2,13 @@
 
 from uuid import UUID, uuid4
 
+import numpy as np
 import pytest
-from pandas import Timedelta
+from pandas import Timedelta, Timestamp
 from project_db import T0, make_event, make_pick, make_seismogram
 from sqlmodel import Session
+
+from pysmo.tools.iccs import ICCS, MiniIccsSeismogram
 
 from aimbat.core import add_phase
 from aimbat.core._validity import Validity, compute_digests, encode_members
@@ -15,6 +18,7 @@ from aimbat.models import (
     AimbatSeismogramParameters,
     AimbatSeismogramParametersRead,
     AimbatSeismogramQuality,
+    SeismogramQualityStats,
 )
 
 type TwoMembers = tuple[AimbatPhase, UUID, UUID]
@@ -199,3 +203,144 @@ class TestMcccValidity:
     ) -> None:
         phase, _, _ = two_members
         assert not Validity.read(session, phase.id).mccc(phase.id)
+
+
+class TestMcccMemberValidity:
+    @pytest.fixture
+    def outside(self, session: Session, two_members: TwoMembers) -> TwoMembers:
+        """A valid run over one picked member, with old results on another."""
+        phase, in_run, left_out = two_members
+        make_pick(session, _member(phase, left_out).seismogram, "P")
+        _stamp_mccc(session, phase, [in_run])
+        for seismogram_id, cc_mean in ((in_run, 0.9), (left_out, 0.1)):
+            member = _member(phase, seismogram_id)
+            member.quality = AimbatSeismogramQuality.model_validate(
+                {
+                    "seismogram_parameters_id": member.id,
+                    "mccc_cc_mean": cc_mean,
+                    "mccc_cc_std": 0.05,
+                    "mccc_error": Timedelta(seconds=0.02),
+                    "mccc_refused": False,
+                }
+            )
+        session.flush()
+        return phase, in_run, left_out
+
+    def test_member_in_the_run_is_valid(
+        self, session: Session, outside: TwoMembers
+    ) -> None:
+        phase, in_run, _ = outside
+        assert Validity.read(session, phase.id).mccc_member(phase.id, in_run)
+
+    def test_picked_member_outside_the_run_is_not_valid(
+        self, session: Session, outside: TwoMembers
+    ) -> None:
+        phase, _, left_out = outside
+        assert not Validity.read(session, phase.id).mccc_member(phase.id, left_out)
+
+    def test_stale_run_is_not_valid_for_its_members(
+        self, session: Session, outside: TwoMembers
+    ) -> None:
+        phase, in_run, _ = outside
+        phase.parameters.mccc_damp = phase.parameters.mccc_damp + 0.1
+        session.flush()
+        assert not Validity.read(session, phase.id).mccc_member(phase.id, in_run)
+
+    def test_not_a_member_raises(self, session: Session, outside: TwoMembers) -> None:
+        phase, _, _ = outside
+        with pytest.raises(KeyError):
+            Validity.read(session, phase.id).mccc_member(phase.id, uuid4())
+
+    def test_member_read_model_hides_results_outside_the_run(
+        self, session: Session, outside: TwoMembers
+    ) -> None:
+        phase, in_run, left_out = outside
+        validity = Validity.read(session, phase.id)
+
+        def read(seismogram_id: UUID) -> AimbatSeismogramParametersRead:
+            return AimbatSeismogramParametersRead.from_parameters(
+                _member(phase, seismogram_id), None, validity
+            )
+
+        assert read(in_run).mccc_cc_mean == 0.9
+        hidden = read(left_out)
+        assert hidden.mccc_cc_mean is None
+        assert hidden.mccc_cc_std is None
+        assert hidden.mccc_error is None
+        assert hidden.mccc_refused is None
+
+    def test_phase_stats_leave_out_results_outside_the_run(
+        self, session: Session, outside: TwoMembers
+    ) -> None:
+        phase, _, _ = outside
+        stats = SeismogramQualityStats.from_phase(
+            phase, Validity.read(session, phase.id)
+        )
+        assert stats.mccc_cc_mean == 0.9
+
+
+class TestPickedMembers:
+    """Every member with an initial pick is part of the ICCS instance, selected or not."""
+
+    @pytest.fixture
+    def deselected(self, session: Session, two_members: TwoMembers) -> TwoMembers:
+        """Stamped quality, with the member without an initial pick deselected."""
+        phase, picked, unpicked = two_members
+        _member(phase, unpicked).select = False
+        session.flush()
+        _stamp_iccs(session, phase)
+        _stamp_mccc(session, phase, [picked])
+        return phase, picked, unpicked
+
+    def test_deselected_member_gaining_an_initial_pick_invalidates(
+        self, session: Session, deselected: TwoMembers
+    ) -> None:
+        phase, picked, unpicked = deselected
+        make_pick(session, _member(phase, unpicked).seismogram, "P")
+        validity = Validity.read(session, phase.id)
+        assert not validity.iccs_cc(phase.id, picked)
+        assert not validity.mccc(phase.id)
+
+    def test_finer_sampled_deselected_member_changes_cc_values(self) -> None:
+        """pysmo resamples every seismogram of an instance to the finest interval."""
+        t0 = Timestamp("2020-01-01", tz="UTC")
+
+        def seismogram(
+            delta: float, shift: float = 0.0, select: bool = True
+        ) -> MiniIccsSeismogram:
+            t = np.arange(0, 120, delta)
+            data = np.exp(-((t - 60 - shift) ** 2) / 2) * np.sin(
+                2 * np.pi * 0.7 * t
+            ) + 0.05 * np.sin(2 * np.pi * 3.3 * t)
+            return MiniIccsSeismogram(
+                begin_time=t0,
+                delta=Timedelta(seconds=delta),
+                data=data,
+                initial_pick=t0 + Timedelta(seconds=60),
+                select=select,
+            )
+
+        stacked = [seismogram(0.05), seismogram(0.05, shift=0.13)]
+        alone = ICCS(seismograms=stacked)
+        with_finer = ICCS(seismograms=[*stacked, seismogram(0.01, select=False)])
+        assert list(with_finer.ccs[:2]) != list(alone.ccs)
+
+
+class TestScope:
+    def test_reads_only_the_phases_asked_for(
+        self, session: Session, two_members: TwoMembers
+    ) -> None:
+        phase, _, _ = two_members
+        other = add_phase(session, phase.event_id, "pP", "Z")
+
+        one = Validity.read(session, [phase.id])
+        one.digests(phase.id)
+        with pytest.raises(KeyError):
+            one.digests(other.id)
+
+        both = Validity.read(session, [phase.id, other.id])
+        assert both.digests(other.id) == Validity.read(session, other.id).digests(
+            other.id
+        )
+        with pytest.raises(KeyError):
+            Validity.read(session, []).digests(phase.id)

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from pandas import Timedelta
 from project_db import make_event
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
@@ -57,17 +58,25 @@ from aimbat._tui.modals import (
     SnapshotDetailsModal,
     ToolLaunchResult,
 )
-from aimbat.actions import prepare_iccs
+from aimbat.actions import (
+    prepare_iccs,
+    set_phase_parameters,
+    set_seismogram_parameters,
+)
 from aimbat.core import (
     BoundICCS,
     IccsLifecycle,
     RunSummary,
+    Validity,
     add_phase,
     create_iccs_instance,
     create_snapshot,
     current_instance_digest,
     get_current_revision,
+    initial_picks,
+    is_cached_iccs,
 )
+from aimbat.core import _iccs as core_iccs
 from aimbat.db import stale_schema_allowed
 from aimbat.models import (
     AimbatEvent,
@@ -75,7 +84,7 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatSnapshot,
 )
-from aimbat.types import SeismogramParameter
+from aimbat.types import PhaseParameter, SeismogramParameter
 
 _TUI_SIZE = (120, 40)
 
@@ -822,8 +831,12 @@ class TestStalenessUIRefresh:
     rebuilding the ICCS instance. See `_IccsLifecycleMixin._check_iccs_staleness`.
     """
 
-    def test_mccc_param_change_refreshes_ui_without_rebuilding_iccs(
-        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("name", ["mccc_damp", "completed"])
+    def test_param_change_refreshes_ui_without_rebuilding_iccs(
+        self,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
     ) -> None:
         _patch_engine(monkeypatch, loaded_engine_from_file)
 
@@ -851,14 +864,16 @@ class TestStalenessUIRefresh:
                     lambda self, *, is_retry=False: rebuilds.append("c"),
                 )
 
-                # Another process bumps an MCCC-only parameter.
+                # Another process changes a parameter the stack does not use.
                 with Session(loaded_engine_from_file) as session:
                     ev = session.get(AimbatEvent, event.id)
                     assert ev is not None
-                    ev.phases[0].parameters.mccc_damp = (
-                        ev.phases[0].parameters.mccc_damp + 0.5
-                    )
-                    session.add(ev.phases[0].parameters)
+                    parameters = ev.phases[0].parameters
+                    if name == "completed":
+                        parameters.completed = not parameters.completed
+                    else:
+                        parameters.mccc_damp = parameters.mccc_damp + 0.5
+                    session.add(parameters)
                     session.commit()
 
                 app._check_iccs_staleness()
@@ -1614,6 +1629,41 @@ class TestAlignGuard:
 
         asyncio.run(_run())
 
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_failed_run_discards_the_instance(
+        self,
+        fails: bool,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed run may have changed the instance before it was stored."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        phase_id = uuid.uuid4()
+        discarded: list[uuid.UUID] = []
+
+        def _fake_run_iccs(phase_id: uuid.UUID, **kwargs: bool) -> _FakeAlignResult:
+            if fails:
+                raise RuntimeError("simulated alignment failure")
+            return _FakeAlignResult()
+
+        monkeypatch.setattr("aimbat.actions.run_iccs", _fake_run_iccs)
+        monkeypatch.setattr(
+            AimbatTUI, "_discard_iccs", lambda self, pid: discarded.append(pid)
+        )
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+
+                assert app._iccs_lifecycle.start_aligning()
+                app._run_align_tool(phase_id, "iccs", False, False, False)
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+
+        asyncio.run(_run())
+        assert discarded == ([phase_id] if fails else [])
+
     def test_cancelled_worker_keeps_the_guard_until_its_thread_ends(
         self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1889,6 +1939,170 @@ class TestRowActionFooterHotkeys:
             seismogram = session.get(AimbatSeismogram, seismogram_id)
             assert seismogram is not None
             assert seismogram.parameters[0].select is False
+
+    def test_toggle_keeps_cc_values_valid(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Toggling select reuses the instance and rewrites every stored `iccs_cc`."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+
+        with Session(loaded_engine_from_file) as session:
+            phase = first(session, AimbatEvent).phases[0]
+            event_id, phase_id = phase.event_id, phase.id
+            seismogram_id = phase.seismogram_parameters[0].seismogram_id
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._current_event_id = event_id
+                app._create_iccs()
+                await _wait_for_iccs_worker(app)
+                bound = app._iccs_lifecycle.bound
+                assert bound is not None
+
+                app._toggle_seismogram_bool(
+                    str(seismogram_id), SeismogramParameter.SELECT
+                )
+                await _settle(pilot)
+                assert app._iccs_lifecycle.bound is bound
+
+        asyncio.run(_run())
+
+        with Session(loaded_engine_from_file) as session:
+            validity = Validity.read(session, phase_id)
+            digests = validity.digests(phase_id)
+            assert all(validity.iccs_cc(phase_id, s) for s in digests.seismogram_cc)
+
+    def test_deselecting_the_last_member_discards_the_instance(
+        self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No CC value can be computed, so the changed instance must not stay."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+
+        with Session(loaded_engine_from_file) as session:
+            phase = first(session, AimbatEvent).phases[0]
+            event_id, phase_id = phase.event_id, phase.id
+            last, *others = initial_picks(session, phase)
+        set_seismogram_parameters(phase_id, others, {SeismogramParameter.SELECT: False})
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._current_event_id = event_id
+                app._create_iccs()
+                await _wait_for_iccs_worker(app)
+                bound = app._iccs_lifecycle.bound
+                assert bound is not None
+
+                app._toggle_seismogram_bool(str(last), SeismogramParameter.SELECT)
+                await _wait_for_iccs_worker(app)
+                assert app._iccs_lifecycle.bound is not bound
+                assert core_iccs._iccs_cache.get(phase_id) is not bound
+
+        asyncio.run(_run())
+
+    @pytest.mark.parametrize("flipped", [True, False], ids=["changed", "unchanged"])
+    def test_reset_rebuilds_the_instance_if_it_changes(
+        self,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        flipped: bool,
+    ) -> None:
+        """Like a toggle, a reset does not wait for the staleness poll."""
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        calls: list[str] = []
+
+        with Session(loaded_engine_from_file) as session:
+            phase = first(session, AimbatEvent).phases[0]
+            event_id, phase_id = phase.event_id, phase.id
+            seismogram_id = next(iter(initial_picks(session, phase)))
+        set_seismogram_parameters(
+            phase_id, [seismogram_id], {SeismogramParameter.FLIP: flipped}
+        )
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._current_event_id = event_id
+                app._create_iccs()
+                await _wait_for_iccs_worker(app)
+                monkeypatch.setattr(
+                    AimbatTUI,
+                    "_create_iccs",
+                    lambda self, **kw: calls.append("rebuild"),
+                )
+                app._reset_seismogram_parameters(str(seismogram_id))
+                await pilot.pause()
+
+        asyncio.run(_run())
+        assert calls == (["rebuild"] if flipped else [])
+
+    @pytest.mark.parametrize("why", ["stale", "evicted"])
+    def test_toggle_rebuilds_an_instance_it_cannot_update(
+        self,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        why: str,
+    ) -> None:
+        """An instance that missed a change, or left the cache, is rebuilt.
+
+        Updating a stale instance in place would mark it current and store its
+        CC values as valid. Reusing an evicted one would build a new instance
+        on the main thread.
+        """
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+
+        with Session(loaded_engine_from_file) as session:
+            phase = first(session, AimbatEvent).phases[0]
+            event_id, phase_id = phase.event_id, phase.id
+            seismogram_id = next(iter(initial_picks(session, phase)))
+            window_post = phase.parameters.window_post
+
+        on_main: list[int] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._current_event_id = event_id
+                app._create_iccs()
+                await _wait_for_iccs_worker(app)
+                bound = app._iccs_lifecycle.bound
+                assert bound is not None
+                if why == "stale":
+                    # Another process, before the staleness poll sees it.
+                    set_phase_parameters(
+                        phase_id,
+                        {
+                            PhaseParameter.WINDOW_POST: window_post
+                            + Timedelta(seconds=1)
+                        },
+                    )
+                else:
+                    core_iccs.evict_iccs_cache_entry(phase_id)
+
+                # The background build imports `prepare_iccs` itself.
+                monkeypatch.setattr(
+                    "aimbat.actions.prepare_iccs", lambda *a, **k: on_main.append(1)
+                )
+
+                app._toggle_seismogram_bool(
+                    str(seismogram_id), SeismogramParameter.SELECT
+                )
+                await _wait_for_iccs_worker(app)
+                assert app._iccs_lifecycle.bound is not bound
+                assert not is_cached_iccs(bound)
+                assert on_main == []
+
+        asyncio.run(_run())
+
+        with Session(loaded_engine_from_file) as session:
+            validity = Validity.read(session, phase_id)
+            digests = validity.digests(phase_id)
+            assert all(validity.iccs_cc(phase_id, s) for s in digests.seismogram_cc)
 
     def test_footer_shows_row_action_only_for_focused_table(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
@@ -2409,8 +2623,10 @@ class TestRunToolRebuildsIccs:
         monkeypatch: pytest.MonkeyPatch,
         tool: str,
         calls: list[str],
-    ) -> None:
-        async def _run() -> None:
+    ) -> BoundICCS | None:
+        """Runs the tool and returns the instance the app holds afterwards."""
+
+        async def _run() -> BoundICCS | None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
                 app = cast(AimbatTUI, pilot.app)
                 await _wait_for_iccs_worker(app)
@@ -2427,8 +2643,36 @@ class TestRunToolRebuildsIccs:
                 )
                 app._run_tool(tool, True, False, None)
                 await pilot.pause()
+                return app._iccs_lifecycle.bound
 
-        asyncio.run(_run())
+        return asyncio.run(_run())
+
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("window closed abnormally"), KeyboardInterrupt()],
+        ids=["raises", "cancelled"],
+    )
+    def test_failed_tool_discards_the_instance(
+        self,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        error: BaseException,
+    ) -> None:
+        """A tool that changed the instance and then failed leaves it nowhere."""
+        calls = self._prepare(monkeypatch, loaded_engine_from_file)
+
+        def _fail(iccs: Any, *args: object, **kwargs: object) -> None:
+            iccs.min_cc = 0.123
+            raise error
+
+        monkeypatch.setattr(aimbat._tui._tools, "update_bandpass", _fail)
+        bound = self._run_with_tool(
+            loaded_engine_from_file, monkeypatch, "bandpass", calls
+        )
+
+        assert calls == ["rebuild"]
+        assert bound is None
+        assert all(b.iccs.min_cc != 0.123 for b in core_iccs._iccs_cache.values())
 
     def test_param_changing_tool_rebuilds(
         self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch

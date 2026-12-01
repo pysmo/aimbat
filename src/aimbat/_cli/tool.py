@@ -44,19 +44,24 @@ def cli_update_bandpass(
     filter and adjusting the minimum and maximum frequencies. Close the window
     to save the updated parameters.
     """
-    from aimbat.actions import prepare_iccs, set_phase_parameters
+    from aimbat.actions import (
+        discard_cached_iccs_on_failure,
+        prepare_iccs,
+        set_phase_parameters,
+    )
     from aimbat.plot import update_bandpass
 
     phase_id = phase_parameters.phase_id()
-    bound = prepare_iccs(phase_id)
-    changes = update_bandpass(
-        bound.iccs,
-        context=iccs_plot_parameters.context,
-        all_seismograms=iccs_plot_parameters.all_seismograms,
-        use_matrix_image=use_matrix_image,
-        return_fig=False,
-    )
-    set_phase_parameters(phase_id, changes)
+    with discard_cached_iccs_on_failure(phase_id):
+        bound = prepare_iccs(phase_id)
+        changes = update_bandpass(
+            bound.iccs,
+            context=iccs_plot_parameters.context,
+            all_seismograms=iccs_plot_parameters.all_seismograms,
+            use_matrix_image=use_matrix_image,
+            return_fig=False,
+        )
+        set_phase_parameters(phase_id, changes)
 
 
 @app.command(name="pick")
@@ -73,20 +78,25 @@ def cli_update_pick(
     Opens an interactive plot. A click places the new pick, and closing the
     window saves it as the refined pick of each member.
     """
-    from aimbat.actions import prepare_iccs, set_picks
+    from aimbat.actions import (
+        discard_cached_iccs_on_failure,
+        prepare_iccs,
+        set_picks,
+    )
     from aimbat.plot import update_pick
 
     phase_id = phase_parameters.phase_id()
-    bound = prepare_iccs(phase_id)
-    picks = update_pick(
-        bound.iccs,
-        context=iccs_plot_parameters.context,
-        all_seismograms=iccs_plot_parameters.all_seismograms,
-        use_matrix_image=use_matrix_image,
-        causal=causal,
-        return_fig=False,
-    )
-    set_picks(phase_id, picks)
+    with discard_cached_iccs_on_failure(phase_id):
+        bound = prepare_iccs(phase_id)
+        picks = update_pick(
+            bound.iccs,
+            context=iccs_plot_parameters.context,
+            all_seismograms=iccs_plot_parameters.all_seismograms,
+            use_matrix_image=use_matrix_image,
+            causal=causal,
+            return_fig=False,
+        )
+        set_picks(phase_id, picks)
 
 
 @app.command(name="window")
@@ -104,20 +114,25 @@ def cli_pick_timewindow(
     boundaries, and closing the window saves them. The window controls which portion of each
     seismogram is used during ICCS alignment.
     """
-    from aimbat.actions import prepare_iccs, set_phase_parameters
+    from aimbat.actions import (
+        discard_cached_iccs_on_failure,
+        prepare_iccs,
+        set_phase_parameters,
+    )
     from aimbat.plot import update_timewindow
 
     phase_id = phase_parameters.phase_id()
-    bound = prepare_iccs(phase_id)
-    changes = update_timewindow(
-        bound.iccs,
-        iccs_plot_parameters.context,
-        all_seismograms=iccs_plot_parameters.all_seismograms,
-        use_matrix_image=use_matrix_image,
-        causal=causal,
-        return_fig=False,
-    )
-    set_phase_parameters(phase_id, changes)
+    with discard_cached_iccs_on_failure(phase_id):
+        bound = prepare_iccs(phase_id)
+        changes = update_timewindow(
+            bound.iccs,
+            iccs_plot_parameters.context,
+            all_seismograms=iccs_plot_parameters.all_seismograms,
+            use_matrix_image=use_matrix_image,
+            causal=causal,
+            return_fig=False,
+        )
+        set_phase_parameters(phase_id, changes)
 
 
 @app.command(name="cc")
@@ -135,19 +150,24 @@ def cli_pick_min_cc(
     whose cross-correlation with the stack falls below this value will be
     automatically de-selected when running ICCS with `--autoselect`.
     """
-    from aimbat.actions import prepare_iccs, set_phase_parameters
+    from aimbat.actions import (
+        discard_cached_iccs_on_failure,
+        prepare_iccs,
+        set_phase_parameters,
+    )
     from aimbat.plot import update_min_cc
 
     phase_id = phase_parameters.phase_id()
-    bound = prepare_iccs(phase_id)
-    changes = update_min_cc(
-        bound.iccs,
-        iccs_plot_parameters.context,
-        all_seismograms=iccs_plot_parameters.all_seismograms,
-        causal=causal,
-        return_fig=False,
-    )
-    set_phase_parameters(phase_id, changes)
+    with discard_cached_iccs_on_failure(phase_id):
+        bound = prepare_iccs(phase_id)
+        changes = update_min_cc(
+            bound.iccs,
+            iccs_plot_parameters.context,
+            all_seismograms=iccs_plot_parameters.all_seismograms,
+            causal=causal,
+            return_fig=False,
+        )
+        set_phase_parameters(phase_id, changes)
 
 
 if __name__ == "__main__":

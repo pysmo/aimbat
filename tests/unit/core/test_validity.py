@@ -126,16 +126,34 @@ class TestDigests:
         after = PhaseDigests.of(_inputs({_B: _member()}))
         assert before.mccc({_A, _B}) != after.mccc({_A, _B})
 
-    def test_new_member_changes_instance(self) -> None:
-        """A deselected member added to the phase shows in the instance."""
+    def test_new_picked_member_changes_stack_and_mccc(self) -> None:
+        """A deselected member with an initial pick is resampled with the others."""
         before = PhaseDigests.of(_inputs())
         after = PhaseDigests.of(
             _inputs(
                 {_A: _member(), _B: _member(), uuid.UUID(int=0xC): _member(select=0)}
             )
         )
-        assert after.stack == before.stack
+        assert after.stack != before.stack
+        assert after.mccc({_A, _B}) != before.mccc({_A, _B})
         assert after.instance != before.instance
+        assert after.tracked != before.tracked
+
+    def test_new_unpicked_member_changes_only_tracked(self) -> None:
+        """A member without an initial pick is not part of the instance."""
+        before = PhaseDigests.of(_inputs())
+        after = PhaseDigests.of(
+            _inputs(
+                {
+                    _A: _member(),
+                    _B: _member(),
+                    uuid.UUID(int=0xC): _member(initial_pick=None),
+                }
+            )
+        )
+        assert after.stack == before.stack
+        assert after.mccc({_A, _B}) == before.mccc({_A, _B})
+        assert after.instance == before.instance
         assert after.tracked != before.tracked
 
 

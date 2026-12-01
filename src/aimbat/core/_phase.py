@@ -552,7 +552,7 @@ def dump_phase_quality_table(
     if event_id is not None:
         statement = statement.where(col(AimbatPhase.event_id) == event_id)
     phases = session.exec(statement).all()
-    validity = Validity.read(session, phase_id)
+    validity = Validity.read(session, [p.id for p in phases])
     stats = [SeismogramQualityStats.from_phase(p, validity) for p in phases]
     return dump_models(
         stats,

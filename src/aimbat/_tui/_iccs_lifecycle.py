@@ -28,6 +28,7 @@ from aimbat.core import (
     BoundICCS,
     IccsLifecycle,
     NoSeismogramsError,
+    evict_iccs_cache_entry,
     resolve_phase,
 )
 from aimbat.core._validity import compute_digests
@@ -166,6 +167,21 @@ class _IccsLifecycleMixin(App[None]):
             # alone resets `start_creating()`'s guard.
             pass
         self._worker_create_iccs(phase_id, is_retry)
+
+    def _discard_iccs(self, phase_id: uuid.UUID) -> None:
+        """Drop the phase's ICCS instance and build a new one.
+
+        For an instance that may hold changes the database does not have,
+        after a change to it failed before it was stored. Its instance digest
+        still matches the stored parameters, so neither the cache nor the
+        staleness poll would replace it.
+
+        Args:
+            phase_id: ID of the phase the instance belongs to.
+        """
+        evict_iccs_cache_entry(phase_id)
+        self._iccs_lifecycle.clear()
+        self._create_iccs()
 
     @work(thread=True)
     def _worker_create_iccs(self, phase_id: uuid.UUID, is_retry: bool = False) -> None:

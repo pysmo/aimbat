@@ -107,3 +107,24 @@ def test_pick_tool_stores_refined_picks(
         stored = {m.seismogram_id: m.refined_pick for m in members}
         assert expected
         assert {k: stored[k] for k in expected} == expected
+
+
+def test_failed_tool_leaves_no_changed_instance_cached(
+    loaded_engine: Engine,
+    cli: Callable[[str], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a shell session the cache outlives the command."""
+    event_id, phase_id = _event_and_phase(loaded_engine)
+    bound = actions.prepare_iccs(phase_id)
+
+    def _fail(iccs: Any, *args: object, **kwargs: object) -> None:
+        iccs.window_post = Timedelta(seconds=13)
+        raise RuntimeError("window closed abnormally")
+
+    monkeypatch.setattr(plot_iccs, "_update_timewindow", _fail)
+
+    with pytest.raises(RuntimeError, match="abnormally"):
+        cli(f"tool window --event-id {event_id}")
+
+    assert actions.prepare_iccs(phase_id) is not bound

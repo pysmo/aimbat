@@ -11,16 +11,20 @@ from sqlmodel import Session, SQLModel, col, select
 
 @contextmanager
 def discard_cached_iccs_on_failure(phase_id: UUID) -> Iterator[None]:
-    """Evict the phase's cached ICCS instance if the enclosed block raises.
+    """Evict the phase's cached ICCS instance if the enclosed block is not completed.
 
     The interactive tools, ICCS and MCCC change the cached instance before the
-    changes are stored. If the block fails before they are stored, the
-    instance holds values the database does not have, yet its instance digest
-    still matches the stored parameters, so it would not be rebuilt.
+    changes are stored. If the block raises or is interrupted before they are
+    stored, the instance holds values the database does not have, yet its
+    instance digest still matches the stored parameters, so it would not be
+    rebuilt.
+
+    Args:
+        phase_id: ID of the phase whose instance the block uses.
     """
     try:
         yield
-    except Exception:
+    except BaseException:
         from aimbat.core import evict_iccs_cache_entry
 
         evict_iccs_cache_entry(phase_id)
