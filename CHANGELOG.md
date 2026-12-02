@@ -16,6 +16,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - **(snapshot)** Backfill sequence in one window-function pass
 - **(io)** Bound the waveform cache with an LRU cap
 - **(core,tui,utils)** Stop querying for rows nobody reads
+- **(models)** Let the database cascade deletes
 
 ### 🐛 Bug Fixes
 
