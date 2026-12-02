@@ -20,7 +20,6 @@ __all__ = [
     "CAUSAL_DEFAULTS",
     "ConfirmParameters",
     "DebugParameter",
-    "EventDebugParameters",
     "IccsPlotParameters",
     "JsonDumpParameters",
     "PhaseDebugParameters",
@@ -38,8 +37,6 @@ __all__ = [
     "phase_parameter",
     "resolve_phase_option",
     "resolve_seismogram_phase",
-    "station_parameter_is_all",
-    "station_parameter_with_all",
     "use_event_parameter",
     "use_matrix_image",
     "use_station_parameter",
@@ -293,32 +290,6 @@ def resolve_seismogram_phase(seismogram_id: UUID, name: str | None = None) -> UU
         ).id
 
 
-def station_parameter_with_all(help: str | None = None) -> Parameter:
-    """Return a cyclopts `Parameter` for selecting a station or the literal `"all"`.
-
-    Args:
-        help: Custom help string; falls back to a generic prompt.
-    """
-    from aimbat.models import AimbatStation
-
-    return Parameter(
-        name=["station", "station-id"],
-        help=help
-        or '"all" for all stations, or UUID (or unique prefix) of station to process.',
-        converter=UuidConverter(AimbatStation, allow_all=True),
-        show_choices=False,
-    )
-
-
-def station_parameter_is_all(
-    station_id: UUID | Literal["all"],
-) -> TypeIs[Literal["all"]]:
-    """Return `True` if `station_id` is the literal string `"all"` (case-insensitive)."""
-    if isinstance(station_id, str) and station_id.lower() == "all":
-        return True
-    return False
-
-
 def use_station_parameter() -> Parameter:
     """Return a cyclopts `Parameter` for linking data to an existing station record."""
     from aimbat.models import AimbatStation
@@ -510,14 +481,6 @@ class _ByAliasTrait:
             help="Dump records using their alias instead of attribute names.",
         ),
     ] = False
-
-
-@Parameter(name="*")
-@dataclass
-class EventDebugParameters(_DebugTrait, _EventContextTrait):
-    """Parameters for commands that operate on individual events, with optional debug mode."""
-
-    pass
 
 
 @Parameter(name="*")
