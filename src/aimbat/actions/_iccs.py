@@ -1,7 +1,8 @@
 """Actions that align the members of a phase with ICCS or MCCC.
 
-AIMBAT keeps one ICCS instance per phase in memory and reuses it while the
-phase's parameters are unchanged, so repeated calls do not rebuild it.
+AIMBAT keeps the ICCS instance of the most recently used phase in memory and
+reuses it while the phase's parameters are unchanged, so repeated calls do not
+rebuild it.
 """
 
 from dataclasses import dataclass

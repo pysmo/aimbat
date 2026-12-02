@@ -12,7 +12,9 @@ from aimbat.core import (
     cc_stats,
     clear_iccs_cache,
     create_iccs_instance,
+    evict_iccs_cache_entry,
     initial_picks,
+    is_cached_iccs,
     rollback_to_snapshot,
     run_iccs,
     run_mccc,
@@ -177,32 +179,24 @@ class TestNoMemberWithAPick:
 
 
 class TestCacheEviction:
-    def test_evicts_least_recently_used(
-        self, loaded_session: Session, monkeypatch: pytest.MonkeyPatch
+    def test_another_phase_replaces_the_instance(self, loaded_session: Session) -> None:
+        first, second = (_phase(loaded_session, i) for i in range(2))
+
+        create_iccs_instance(loaded_session, first)
+        bound = create_iccs_instance(loaded_session, second)
+
+        assert core_iccs._cached_iccs(first.id) is None
+        assert is_cached_iccs(bound)
+
+    def test_evicting_another_phase_keeps_the_instance(
+        self, loaded_session: Session
     ) -> None:
-        monkeypatch.setattr(core_iccs, "_ICCS_CACHE_MAX_ENTRIES", 2)
-        first, second, third = (_phase(loaded_session, i) for i in range(3))
+        first, second = (_phase(loaded_session, i) for i in range(2))
 
-        create_iccs_instance(loaded_session, first)
-        create_iccs_instance(loaded_session, second)
-        create_iccs_instance(loaded_session, third)
+        bound = create_iccs_instance(loaded_session, first)
+        evict_iccs_cache_entry(second.id)
 
-        assert first.id not in core_iccs._iccs_cache
-        assert {second.id, third.id} <= set(core_iccs._iccs_cache)
-
-    def test_hit_refreshes_recency(
-        self, loaded_session: Session, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(core_iccs, "_ICCS_CACHE_MAX_ENTRIES", 2)
-        first, second, third = (_phase(loaded_session, i) for i in range(3))
-
-        create_iccs_instance(loaded_session, first)
-        create_iccs_instance(loaded_session, second)
-        create_iccs_instance(loaded_session, first)
-        create_iccs_instance(loaded_session, third)
-
-        assert second.id not in core_iccs._iccs_cache
-        assert {first.id, third.id} <= set(core_iccs._iccs_cache)
+        assert is_cached_iccs(bound)
 
 
 class TestCachedInstanceAfterWriteBack:
@@ -306,9 +300,9 @@ class TestQualityWriteTransaction:
         with Session(loaded_engine) as session:
             phase = _phase(session)
             create_iccs_instance(session, phase)
-            assert phase.id in core_iccs._iccs_cache
+            assert core_iccs._cached_iccs(phase.id) is not None
             session.rollback()
-            assert phase.id not in core_iccs._iccs_cache
+            assert core_iccs._cached_iccs(phase.id) is None
 
             create_iccs_instance(session, phase)
             session.commit()
@@ -322,7 +316,23 @@ class TestQualityWriteTransaction:
             create_iccs_instance(session, phase)
             session.commit()
             session.rollback()
-            assert phase.id in core_iccs._iccs_cache
+            assert core_iccs._cached_iccs(phase.id) is not None
+
+    def test_rollback_keeps_another_phase_cached(self, loaded_engine: Engine) -> None:
+        """A rollback evicts only the instance its own session built."""
+        with Session(loaded_engine) as setup:
+            first, second = (_phase(setup, i).id for i in range(2))
+
+        with Session(loaded_engine) as rolled_back:
+            create_iccs_instance(rolled_back, rolled_back.get_one(AimbatPhase, first))
+            with Session(loaded_engine) as committed:
+                bound = create_iccs_instance(
+                    committed, committed.get_one(AimbatPhase, second)
+                )
+                committed.commit()
+            rolled_back.rollback()
+
+        assert is_cached_iccs(bound)
 
     def test_failed_mccc_quality_write_rolls_back_the_picks(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch

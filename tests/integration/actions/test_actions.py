@@ -145,14 +145,14 @@ class TestListDeletes:
     def test_delete_evicts_cached_iccs(self, loaded_engine: Engine, what: str) -> None:
         phase_id = _phase_id(loaded_engine)
         actions.prepare_iccs(phase_id)
-        assert phase_id in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is not None
 
         if what == "event":
             actions.delete_events([_ids(loaded_engine, AimbatEvent)[0]])
         else:
             actions.delete_phases([phase_id])
 
-        assert phase_id not in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is None
 
     @pytest.mark.parametrize("what", ["seismogram", "station"])
     def test_deleting_a_member_rebuilds_cached_iccs(
@@ -279,13 +279,13 @@ class TestPhaseParameters:
         """
         phase_id = _phase_id(loaded_engine)
         bound = actions.prepare_iccs(phase_id)
-        assert core_iccs._iccs_cache.get(phase_id) is bound
+        assert core_iccs._cached_iccs(phase_id) is bound
         bound.iccs.min_cc = 1.5
 
         with pytest.raises(ValidationError):
             actions.set_phase_parameters(phase_id, {PhaseParameter.MIN_CC: 1.5})
 
-        assert phase_id not in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is None
 
 
 class TestPicks:
@@ -343,7 +343,7 @@ class TestIccs:
         """A run that fails part way does not leave its changes cached."""
         phase_id = _phase_id(loaded_engine)
         actions.prepare_iccs(phase_id)
-        assert phase_id in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is not None
 
         def fail(*args: object) -> None:
             raise RuntimeError("part way")
@@ -352,7 +352,7 @@ class TestIccs:
         with pytest.raises(RuntimeError, match="part way"):
             getattr(actions, run)(phase_id)
 
-        assert phase_id not in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is None
 
     def test_interrupted_change_evicts_cached_iccs(self, loaded_engine: Engine) -> None:
         """A tool cancelled after changing the instance does not leave it cached."""
@@ -369,7 +369,7 @@ class TestIccs:
         ):
             change_then_cancel()
 
-        assert phase_id not in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is None
 
     def test_failed_rewrite_on_a_cache_hit_evicts_it(
         self, loaded_engine: Engine
@@ -390,7 +390,7 @@ class TestIccs:
         with pytest.raises(ValueError, match="no seismograms are selected"):
             actions.prepare_iccs(phase_id)
 
-        assert phase_id not in core_iccs._iccs_cache
+        assert core_iccs._cached_iccs(phase_id) is None
 
     def test_run_iccs_commits_the_refined_picks(self, loaded_engine: Engine) -> None:
         phase_id = _phase_id(loaded_engine)
