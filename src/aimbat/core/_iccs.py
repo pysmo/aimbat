@@ -2,16 +2,16 @@
 
 Wraps `pysmo.tools.iccs.ICCS` with AIMBAT's database-backed phase and
 seismogram parameters. An instance holds the members of one phase that have
-an initial pick. `create_iccs_instance` builds (or reuses a process-level
-cached) instance for a phase, and writes the instance's CC values to the
-`iccs_cc` quality field whenever it builds one or finds a stored value out of
-date. `run_iccs` and `run_mccc` run the corresponding alignment and picking
+an initial pick. `create_iccs_instance` builds an instance for a phase, or
+reuses the one held for the most recently used phase, and writes the
+instance's CC values to the `iccs_cc` quality field whenever it builds one or
+finds a stored value out of date. `run_iccs` and `run_mccc` run the corresponding alignment and picking
 algorithms and persist their results.
 """
 
-from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from threading import Lock
 from uuid import UUID
 
 from pandas import Timestamp
@@ -297,23 +297,47 @@ def cc_stats(iccs: ICCS) -> CcStats:
     )
 
 
-# Process-level ICCS cache, keyed by phase. In normal CLI use this is always
-# cold (one command per process). In the shell/TUI a warm entry is reused
-# across commands, avoiding redundant data loading and ICCS computation.
-# Bounded LRU, so visiting many phases in one long-running process does not
-# pin every phase's seismogram data in memory forever.
-_ICCS_CACHE_MAX_ENTRIES = 32
-_iccs_cache: OrderedDict[UUID, BoundICCS] = OrderedDict()
+# The ICCS instance of the most recently used phase, shared with every action
+# on that phase. The TUI works on one phase at a time. A caller that switches
+# phases, such as the shell with `--phase`, rebuilds on each switch.
+_iccs_cache: BoundICCS | None = None
+# TUI workers replace and clear the slot from other threads.
+_iccs_cache_lock = Lock()
+
+
+def _cached_iccs(phase_id: UUID) -> BoundICCS | None:
+    """The cached ICCS instance, if it belongs to `phase_id`."""
+    cached = _iccs_cache
+    if cached is not None and cached.phase_id == phase_id:
+        return cached
+    return None
+
+
+def _set_cached_iccs(bound: BoundICCS) -> None:
+    """Make `bound` the cached ICCS instance."""
+    global _iccs_cache
+    with _iccs_cache_lock:
+        _iccs_cache = bound
+
+
+def _discard_cached_iccs(bound: BoundICCS) -> None:
+    """Clear the cache if `bound` is still the cached ICCS instance."""
+    global _iccs_cache
+    with _iccs_cache_lock:
+        if _iccs_cache is bound:
+            _iccs_cache = None
 
 
 def clear_iccs_cache() -> None:
     """Clear the process-level ICCS cache."""
-    _iccs_cache.clear()
+    global _iccs_cache
+    with _iccs_cache_lock:
+        _iccs_cache = None
 
 
 def is_cached_iccs(bound: BoundICCS) -> bool:
     """Whether `bound` is the cached ICCS instance of its phase."""
-    return _iccs_cache.get(bound.phase_id) is bound
+    return _iccs_cache is bound
 
 
 def evict_iccs_cache_entry(phase_id: UUID) -> None:
@@ -325,7 +349,9 @@ def evict_iccs_cache_entry(phase_id: UUID) -> None:
     Args:
         phase_id: ID of the deleted phase.
     """
-    _iccs_cache.pop(phase_id, None)
+    cached = _cached_iccs(phase_id)
+    if cached is not None:
+        _discard_cached_iccs(cached)
 
 
 _PENDING_KEY = "aimbat_iccs_pending"
@@ -344,8 +370,7 @@ def _evict_on_rollback(session: Session, bound: BoundICCS) -> None:
 
         def _on_rollback(_session: Session, _previous: object) -> None:
             for item in pending:
-                if _iccs_cache.get(item.phase_id) is item:
-                    del _iccs_cache[item.phase_id]
+                _discard_cached_iccs(item)
             pending.clear()
 
         def _on_commit(_session: Session) -> None:
@@ -484,10 +509,9 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
         NoSeismogramsError: If no member of the phase has an initial pick.
     """
     digests = compute_digests(session, phase.id)[phase.id]
-    cached = _iccs_cache.get(phase.id)
+    cached = _cached_iccs(phase.id)
     if cached is not None and not cached.is_stale(phase.id, digests.instance):
         logger.debug(f"Returning cached BoundICCS for phase {phase.id}.")
-        _iccs_cache.move_to_end(phase.id)
         # A change applied to the cached instance in place (a TUI toggle)
         # leaves its stored CC values out of date.
         if not iccs_cc_current(session, digests):
@@ -505,11 +529,8 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
     # left in the cache would be returned (without re-raising) on the next
     # call and blow up later on first stack access.
     _write_iccs_stats(session, phase.id, bound.iccs, digests)
-    _iccs_cache[phase.id] = bound
-    _iccs_cache.move_to_end(phase.id)
+    _set_cached_iccs(bound)
     _evict_on_rollback(session, bound)
-    if len(_iccs_cache) > _ICCS_CACHE_MAX_ENTRIES:
-        _iccs_cache.popitem(last=False)
     return bound
 
 
@@ -735,7 +756,7 @@ def write_back_seismograms(session: Session, phase_id: UUID, iccs: ICCS) -> None
     """
     logger.debug(f"Writing back {len(iccs.seismograms)} seismogram parameters to DB.")
 
-    bound = _iccs_cache.get(phase_id)
+    bound = _cached_iccs(phase_id)
     if bound is not None and bound.iccs is not iccs:
         bound = None
     was_current = bound is not None and not bound.is_stale(

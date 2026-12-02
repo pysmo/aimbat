@@ -1991,7 +1991,7 @@ class TestRowActionFooterHotkeys:
                 app._toggle_seismogram_bool(str(last), SeismogramParameter.SELECT)
                 await _wait_for_iccs_worker(app)
                 assert app._iccs_lifecycle.bound is not bound
-                assert core_iccs._iccs_cache.get(phase_id) is not bound
+                assert core_iccs._cached_iccs(phase_id) is not bound
 
         asyncio.run(_run())
 
@@ -2662,7 +2662,8 @@ class TestRunToolRebuildsIccs:
 
         assert calls == ["rebuild"]
         assert bound is None
-        assert all(b.iccs.min_cc != 0.123 for b in core_iccs._iccs_cache.values())
+        cached = core_iccs._iccs_cache
+        assert cached is None or cached.iccs.min_cc != 0.123
 
     def test_param_changing_tool_rebuilds(
         self, loaded_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch

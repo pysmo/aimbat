@@ -118,8 +118,8 @@ instances, and waveform arrays read from data sources. In the CLI, both are
 empty at the start of each command. In the shell and the TUI, they persist
 between commands.
 
-AIMBAT caches one ICCS instance per phase. It is reused only while the
-parameters and picks it was built from are unchanged (see
+AIMBAT caches the ICCS instance of the most recently used phase. It is
+reused only while the parameters and picks it was built from are unchanged (see
 [Quality validity](quality-validity.md)). It is discarded when the transaction
 that built it rolls back, and when an action deletes its phase or event. A
 cached waveform is discarded when its data source changes on disk.

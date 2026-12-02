@@ -48,7 +48,7 @@ src/aimbat/
 │   ├── _data.py          # Data ingestion entry point
 │   ├── _phase.py         # Phases, their members' parameters, phase selection (resolve_phase)
 │   ├── _pick.py          # Initial picks
-│   ├── _iccs.py          # ICCS/MCCC alignment (wraps pysmo.tools.iccs), BoundICCS cache per phase
+│   ├── _iccs.py          # ICCS/MCCC alignment (wraps pysmo.tools.iccs), caches the BoundICCS of the last phase used
 │   ├── _snapshot.py      # Parameter and quality capture for rollback/comparison
 │   ├── _prune.py         # Deletion of seismograms whose data source has vanished
 │   ├── _project.py       # Project creation and deletion
@@ -75,7 +75,7 @@ src/aimbat/
 1. Data are ingested via `aimbat data add` → `actions` → `core/_data.py` → `io/` → stored in SQLite. Import brings observations only (station, event, seismogram, initial picks) and refuses what the models cannot represent; it never creates a phase
 2. A phase (`aimbat phase add NAME COMPONENT`) is one phase name on one component of an event, the unit of processing. Its members are the seismograms of the event on that component
 3. Commands that act on a phase take `--event` (alias `--event-id`), `--phase` and `--component`, defaulting to the `DEFAULT_EVENT_ID`, `DEFAULT_PHASE` and `DEFAULT_COMPONENT` environment variables; nothing about the selection is stored in the project. `core` and `actions` functions take the phase or its ID directly
-4. ICCS (Iterative Cross-Correlation and Stack) aligns the members of a phase that have an initial pick: `core/_iccs.py` wraps `pysmo.tools.iccs` and caches one `BoundICCS` per phase; ICCS CC values are written to `AimbatSeismogramQuality` whenever an instance is built
+4. ICCS (Iterative Cross-Correlation and Stack) aligns the members of a phase that have an initial pick: `core/_iccs.py` wraps `pysmo.tools.iccs` and caches the `BoundICCS` of the most recently used phase; ICCS CC values are written to `AimbatSeismogramQuality` whenever an instance is built
 5. MCCC (Multi-Channel Cross-Correlation) refines arrival time picks; results are written to `AimbatPhaseQuality` and `AimbatSeismogramQuality`
 6. Snapshots (`core/_snapshot.py`) capture a point-in-time copy of the parameters **and** quality of a phase and its members; initial picks are not frozen
 
