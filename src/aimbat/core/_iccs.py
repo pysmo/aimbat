@@ -44,6 +44,7 @@ from aimbat.models._parameters import (
 )
 from aimbat.utils import mean_and_sem, rel
 
+from ._loads import phase_loads
 from ._phase import initial_picks
 from ._validity import PhaseDigests, compute_digests, encode_members, iccs_cc_current
 
@@ -396,20 +397,13 @@ _ICCS_SEISMOGRAM_ATTRIBUTES = {
 
 
 def _load_phase(session: Session, phase_id: UUID) -> AimbatPhase:
-    """Select a phase with its parameters, members and their quality, fresh."""
+    """Select a phase with its parameters, members and their waveforms, fresh."""
     # pysqlite runs SELECTs outside a transaction, so objects already in the
     # identity map can be older than the rows a digest was computed from.
     return session.exec(
         select(AimbatPhase)
         .where(AimbatPhase.id == phase_id)
-        .options(
-            selectinload(rel(AimbatPhase.parameters)),
-            selectinload(rel(AimbatPhase.quality)),
-            selectinload(rel(AimbatPhase.seismogram_parameters)).options(
-                selectinload(rel(AimbatSeismogramParameters.seismogram)),
-                selectinload(rel(AimbatSeismogramParameters.quality)),
-            ),
-        )
+        .options(*phase_loads(waveforms=True))
         .execution_options(populate_existing=True)
     ).one()
 
@@ -450,6 +444,7 @@ def _build_iccs(
     session: Session,
     phase: AimbatPhase,
     parameters: AimbatPhaseParametersBase | None = None,
+    member_parameters: dict[UUID, AimbatSeismogramParametersBase] | None = None,
 ) -> ICCS:
     """Build an ICCS instance from a phase's parameters and its members.
 
@@ -457,13 +452,15 @@ def _build_iccs(
         session: Database session.
         phase: The phase, with its parameters and members loaded.
         parameters: Phase parameters to use instead of the stored ones.
+        member_parameters: Parameters to use instead of the stored ones of
+            the members they cover, by seismogram ID.
 
     Raises:
         NoSeismogramsError: If no member of the phase has an initial pick.
     """
     p = parameters or phase.parameters
     seismograms = _iccs_seismograms(
-        phase.seismogram_parameters, initial_picks(session, phase)
+        phase.seismogram_parameters, initial_picks(session, phase), member_parameters
     )
     if not seismograms:
         raise NoSeismogramsError(
@@ -515,7 +512,9 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
         # A change applied to the cached instance in place (a TUI toggle)
         # leaves its stored CC values out of date.
         if not iccs_cc_current(session, digests):
-            _write_iccs_stats(session, phase.id, cached.iccs, digests)
+            _write_iccs_stats(
+                session, cached.iccs, digests, _members_by_seismogram(session, phase.id)
+            )
         return cached
 
     phase = _load_phase(session, phase.id)
@@ -528,7 +527,8 @@ def create_iccs_instance(session: Session, phase: AimbatPhase) -> BoundICCS:
     # Cache only after the stats write succeeds: a half-initialised instance
     # left in the cache would be returned (without re-raising) on the next
     # call and blow up later on first stack access.
-    _write_iccs_stats(session, phase.id, bound.iccs, digests)
+    members = {member.seismogram_id: member for member in phase.seismogram_parameters}
+    _write_iccs_stats(session, bound.iccs, digests, members)
     _set_cached_iccs(bound)
     _evict_on_rollback(session, bound)
     return bound
@@ -556,7 +556,10 @@ def _quality(member: AimbatSeismogramParameters) -> AimbatSeismogramQuality:
 
 
 def _write_iccs_stats(
-    session: Session, phase_id: UUID, iccs: ICCS, digests: PhaseDigests | None = None
+    session: Session,
+    iccs: ICCS,
+    digests: PhaseDigests,
+    members: dict[UUID, AimbatSeismogramParameters],
 ) -> None:
     """Write each member's ICCS CC value into the live quality table.
 
@@ -567,14 +570,11 @@ def _write_iccs_stats(
 
     Args:
         session: Database session.
-        phase_id: ID of the phase whose members are updated.
         iccs: ICCS instance whose `ccs` values are written.
-        digests: Current digests of the phase, if already computed.
+        digests: Current digests of the phase.
+        members: The phase's members, with their quality, by seismogram ID.
     """
-    logger.debug(f"Writing ICCS stats for phase {phase_id}.")
-    if digests is None:
-        digests = compute_digests(session, phase_id)[phase_id]
-    members = _members_by_seismogram(session, phase_id)
+    logger.debug(f"Writing ICCS stats for {len(iccs.seismograms)} members.")
     for iccs_seis, cc in zip(iccs.seismograms, iccs.ccs, strict=True):
         seismogram_id = iccs_seis.extra["id"]
         quality = _quality(members[seismogram_id])
@@ -589,6 +589,8 @@ def _write_mccc_quality(
     phase_id: UUID,
     iccs: ICCS,
     result: McccResult,
+    digests: PhaseDigests,
+    members: dict[UUID, AimbatSeismogramParameters],
 ) -> None:
     """Write MCCC quality results to the live quality tables.
 
@@ -607,10 +609,12 @@ def _write_mccc_quality(
         phase_id: ID of the phase that was processed.
         iccs: ICCS instance used for the MCCC run.
         result: McccResult returned by `ICCS.run_mccc`.
+        digests: Current digests of the phase.
+        members: The phase's members, with their quality, by seismogram ID.
     """
     logger.debug(f"Writing MCCC quality for phase {phase_id}.")
     run_members = {iccs.seismograms[index].extra["id"] for index in result.indices}
-    fingerprint = compute_digests(session, phase_id)[phase_id].mccc(run_members)
+    fingerprint = digests.mccc(run_members)
 
     phase = session.get_one(AimbatPhase, phase_id)
     if phase.quality is None:
@@ -623,7 +627,6 @@ def _write_mccc_quality(
     phase_quality.mccc_fingerprint = fingerprint
     session.add(phase_quality)
 
-    members = _members_by_seismogram(session, phase_id)
     for member in members.values():
         quality = member.quality
         if quality is not None:
@@ -681,27 +684,15 @@ def build_iccs_from_snapshot(session: Session, snapshot_id: UUID) -> BoundICCS:
         raise ValueError(f"Snapshot {snapshot_id} not found.")
 
     phase = _load_phase(session, snapshot.phase_id)
-    frozen = {
-        sp.seismogram_id: AimbatSeismogramParametersBase.model_validate(sp)
-        for sp in snapshot.seismogram_parameters_snapshots
-    }
-    seismograms = _iccs_seismograms(
-        phase.seismogram_parameters, initial_picks(session, phase), frozen
-    )
-    if not seismograms:
-        raise NoSeismogramsError(
-            f"Phase {phase.name} ({phase.component}) has no member with an "
-            + "initial pick, so there is nothing to align."
-        )
-    snap_params = AimbatPhaseParametersBase.model_validate(
-        snapshot.phase_parameters_snapshot
-    )
-    iccs = ICCS(
-        seismograms=seismograms,
-        context_width=settings.context_width,
-        **{
-            attribute: getattr(snap_params, name)
-            for name, attribute in _ICCS_PHASE_ATTRIBUTES.items()
+    iccs = _build_iccs(
+        session,
+        phase,
+        parameters=AimbatPhaseParametersBase.model_validate(
+            snapshot.phase_parameters_snapshot
+        ),
+        member_parameters={
+            sp.seismogram_id: AimbatSeismogramParametersBase.model_validate(sp)
+            for sp in snapshot.seismogram_parameters_snapshots
         },
     )
     return BoundICCS(iccs=iccs, phase_id=phase.id, instance_digest=None)
@@ -754,6 +745,16 @@ def write_back_seismograms(session: Session, phase_id: UUID, iccs: ICCS) -> None
         iccs: ICCS instance whose seismograms carry seismogram IDs in their
             extra dict.
     """
+    _write_back(session, phase_id, iccs, _members_by_seismogram(session, phase_id))
+
+
+def _write_back(
+    session: Session,
+    phase_id: UUID,
+    iccs: ICCS,
+    members: dict[UUID, AimbatSeismogramParameters],
+) -> PhaseDigests:
+    """Write back as `write_back_seismograms` does, and return the digests after it."""
     logger.debug(f"Writing back {len(iccs.seismograms)} seismogram parameters to DB.")
 
     bound = _cached_iccs(phase_id)
@@ -763,7 +764,6 @@ def write_back_seismograms(session: Session, phase_id: UUID, iccs: ICCS) -> None
         phase_id, current_instance_digest(session, phase_id)
     )
 
-    members = _members_by_seismogram(session, phase_id)
     for seis in iccs.seismograms:
         member = members.get(seis.extra["id"])
         if member is not None:
@@ -772,8 +772,10 @@ def write_back_seismograms(session: Session, phase_id: UUID, iccs: ICCS) -> None
             session.add(member)
     session.flush()
 
+    digests = compute_digests(session, phase_id)[phase_id]
     if bound is not None and was_current:
-        bound.mark_current(session)
+        bound.instance_digest = digests.instance
+    return digests
 
 
 @dataclass(frozen=True)
@@ -939,9 +941,9 @@ def run_iccs(
     )
     # ICCS writes its own inputs, so the results are stamped after the picks
     # are written back.
-    write_back_seismograms(session, phase.id, iccs)
-    _write_iccs_stats(session, phase.id, iccs)
-    session.flush()
+    members = _members_by_seismogram(session, phase.id)
+    digests = _write_back(session, phase.id, iccs, members)
+    _write_iccs_stats(session, iccs, digests, members)
     return result
 
 
@@ -974,8 +976,8 @@ def run_mccc(
     )
     # MCCC writes its own inputs, so the results are stamped after the picks
     # are written back.
-    write_back_seismograms(session, phase.id, iccs)
-    _write_iccs_stats(session, phase.id, iccs)
-    _write_mccc_quality(session, phase.id, iccs, result)
-    session.flush()
+    members = _members_by_seismogram(session, phase.id)
+    digests = _write_back(session, phase.id, iccs, members)
+    _write_iccs_stats(session, iccs, digests, members)
+    _write_mccc_quality(session, phase.id, iccs, result, digests, members)
     return result
