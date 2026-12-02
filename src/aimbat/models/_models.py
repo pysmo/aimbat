@@ -277,19 +277,19 @@ class AimbatPhase(SQLModel, table=True):
     event: "AimbatEvent" = Relationship(back_populates="phases")
     "The event of the phase."
     parameters: AimbatPhaseParameters = Relationship(
-        back_populates="phase", cascade_delete=True
+        back_populates="phase", cascade_delete=True, passive_deletes=True
     )
     "Processing parameters of the phase."
     quality: AimbatPhaseQuality | None = Relationship(
-        back_populates="phase", cascade_delete=True
+        back_populates="phase", cascade_delete=True, passive_deletes=True
     )
     "Live quality metrics of the phase."
     seismogram_parameters: list["AimbatSeismogramParameters"] = Relationship(
-        back_populates="phase", cascade_delete=True
+        back_populates="phase", cascade_delete=True, passive_deletes=True
     )
     "Processing state of each member of the phase."
     snapshots: list["AimbatSnapshot"] = Relationship(
-        back_populates="phase", cascade_delete=True
+        back_populates="phase", cascade_delete=True, passive_deletes=True
     )
     "Snapshots of the phase."
 
@@ -381,7 +381,7 @@ class AimbatSeismogramParameters(AimbatSeismogramParametersBase, table=True):
     seismogram: "AimbatSeismogram" = Relationship(back_populates="parameters")
     "The member seismogram."
     quality: AimbatSeismogramQuality | None = Relationship(
-        back_populates="parameters", cascade_delete=True
+        back_populates="parameters", cascade_delete=True, passive_deletes=True
     )
     "Live quality metrics of the seismogram in the phase."
 
@@ -572,19 +572,21 @@ class AimbatSnapshot(SQLModel, table=True):
     phase: AimbatPhase = Relationship(back_populates="snapshots")
     "The phase this snapshot belongs to."
     phase_parameters_snapshot: AimbatPhaseParametersSnapshot = Relationship(
-        back_populates="snapshot", cascade_delete=True
+        back_populates="snapshot", cascade_delete=True, passive_deletes=True
     )
     "Frozen phase parameters."
     phase_quality_snapshot: AimbatPhaseQualitySnapshot | None = Relationship(
-        back_populates="snapshot", cascade_delete=True
+        back_populates="snapshot", cascade_delete=True, passive_deletes=True
     )
     "Frozen phase quality."
     seismogram_parameters_snapshots: list[AimbatSeismogramParametersSnapshot] = (
-        Relationship(back_populates="snapshot", cascade_delete=True)
+        Relationship(
+            back_populates="snapshot", cascade_delete=True, passive_deletes=True
+        )
     )
     "Frozen parameters of each member."
     seismogram_quality_snapshots: list[AimbatSeismogramQualitySnapshot] = Relationship(
-        back_populates="snapshot", cascade_delete=True
+        back_populates="snapshot", cascade_delete=True, passive_deletes=True
     )
     "Frozen quality of each member."
 
@@ -646,7 +648,7 @@ class AimbatSeismogram(SQLModel, table=True):
         description="Sampling interval.",
     )
     datasource: AimbatDataSource = Relationship(
-        back_populates="seismogram", cascade_delete=True
+        back_populates="seismogram", cascade_delete=True, passive_deletes=True
     )
     "Data source for the seismogram waveform."
     station_id: uuid.UUID = Field(
@@ -668,11 +670,11 @@ class AimbatSeismogram(SQLModel, table=True):
     event: "AimbatEvent" = Relationship(back_populates="seismograms")
     "The event this seismogram belongs to."
     picks: list[AimbatPick] = Relationship(
-        back_populates="seismogram", cascade_delete=True
+        back_populates="seismogram", cascade_delete=True, passive_deletes=True
     )
     "Initial picks on this seismogram, one per phase name."
     parameters: list[AimbatSeismogramParameters] = Relationship(
-        back_populates="seismogram", cascade_delete=True
+        back_populates="seismogram", cascade_delete=True, passive_deletes=True
     )
     "Processing state of this seismogram, one per phase it is a member of."
 
@@ -786,7 +788,7 @@ class AimbatStation(SQLModel, table=True):
         default=None, title="Elevation", description="Station elevation in metres."
     )
     seismograms: list[AimbatSeismogram] = Relationship(
-        back_populates="station", cascade_delete=True
+        back_populates="station", cascade_delete=True, passive_deletes=True
     )
     "Seismograms recorded at this station."
 
@@ -830,11 +832,11 @@ class AimbatEvent(SQLModel, table=True):
         default=None, title="Depth", description="Event depth in metres."
     )
     seismograms: list[AimbatSeismogram] = Relationship(
-        back_populates="event", cascade_delete=True
+        back_populates="event", cascade_delete=True, passive_deletes=True
     )
     "Seismograms of this event."
     phases: list[AimbatPhase] = Relationship(
-        back_populates="event", cascade_delete=True
+        back_populates="event", cascade_delete=True, passive_deletes=True
     )
     "Phases of this event."
 
