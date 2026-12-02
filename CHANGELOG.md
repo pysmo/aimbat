@@ -70,6 +70,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - Reject zero bandpass_fmin
 - Small usability bugs
 - Harden quality validity
+- **(tui)** Drop the duplicate ID column from the seismogram table
 
 ### 📚 Documentation
 
