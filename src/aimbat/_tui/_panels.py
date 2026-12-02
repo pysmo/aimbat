@@ -149,12 +149,13 @@ def _setup_table(
     """Configure the `DataTable` at `selector`.
 
     Sets the border title, row cursor, and columns derived from `model`'s
-    fields (minus `exclude` and `id`), prefixed by any `extra_columns`.
+    fields (minus `exclude` and the field titled "ID"), prefixed by any
+    `extra_columns`.
     """
     headers = [
-        tui_display_title(model, f)
-        for f in model.model_fields
-        if f not in exclude | {"id"}
+        tui_display_title(model, name)
+        for name, info in model.model_fields.items()
+        if name not in exclude and info.title != "ID"
     ]
     table = widget.query_one(selector, DataTable)
     table.border_title = title

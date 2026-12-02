@@ -436,7 +436,7 @@ class TestTUIWithData:
     def test_seismogram_table_populated(
         self, loaded_engine: Engine, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Seismogram table has rows once an event is selected."""
+        """Seismogram table has rows, each with a cell under every column."""
         _patch_engine(monkeypatch, loaded_engine)
 
         async def _run() -> None:
@@ -449,6 +449,11 @@ class TestTUIWithData:
                 await _settle(pilot)
                 table = pilot.app.query_one("#seismogram-table", DataTable)
                 assert table.row_count > 0
+                labels = [str(c.label) for c in table.ordered_columns]
+                assert len(labels) == len(set(labels))
+                # A row with fewer cells than columns is padded with None.
+                for index in range(table.row_count):
+                    assert None not in table.get_row_at(index)
 
         asyncio.run(_run())
 
