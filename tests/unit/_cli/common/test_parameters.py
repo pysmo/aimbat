@@ -1,5 +1,6 @@
 """Unit tests for aimbat._cli.common."""
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -255,10 +256,9 @@ class TestOpenInEditor:
         monkeypatch.setenv("EDITOR", "fake-editor")
 
         def _fake_run(
-            args: list[str], check: bool
+            args: list[str | Path], check: bool
         ) -> "subprocess.CompletedProcess[str]":
-            with open(args[-1], "w", encoding="utf-8") as f:
-                f.write("edited content")
+            Path(args[-1]).write_text("edited content", encoding="utf-8")
             return subprocess.CompletedProcess(args, 0)
 
         monkeypatch.setattr("subprocess.run", _fake_run)

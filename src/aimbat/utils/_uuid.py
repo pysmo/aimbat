@@ -178,7 +178,7 @@ def _unique_prefix_length(pool: list[str], target: str) -> int:
 def _common_prefix_length(first: str, second: str) -> int:
     """Number of leading characters `first` and `second` have in common."""
     length = 0
-    for char_first, char_second in zip(first, second):
+    for char_first, char_second in zip(first, second, strict=False):
         if char_first != char_second:
             break
         length += 1

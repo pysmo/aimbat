@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 from os import PathLike
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -101,7 +102,7 @@ def json_source_present(context: SeismogramReadContext) -> bool:
 
 def _load_json(path: str | PathLike[str]) -> object:
     """Read and parse a UTF-8 JSON file, naming the file on a parse error."""
-    with open(path, encoding="utf-8") as f:
+    with Path(path).open(encoding="utf-8") as f:
         try:
             return json.load(f)
         except json.JSONDecodeError as exc:

@@ -1,6 +1,6 @@
 """Session handling shared by the actions."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from uuid import UUID
 
@@ -10,7 +10,7 @@ from sqlmodel import Session, SQLModel, col, select
 
 
 @contextmanager
-def discard_cached_iccs_on_failure(phase_id: UUID) -> Iterator[None]:
+def discard_cached_iccs_on_failure(phase_id: UUID) -> Generator[None]:
     """Evict the phase's cached ICCS instance if the enclosed block is not completed.
 
     The interactive tools, ICCS and MCCC change the cached instance before the
@@ -32,7 +32,7 @@ def discard_cached_iccs_on_failure(phase_id: UUID) -> Iterator[None]:
 
 
 @contextmanager
-def open_session(engine: Engine | None) -> Iterator[Session]:
+def open_session(engine: Engine | None) -> Generator[Session]:
     """Open a session on `engine`, or on `aimbat.db.engine` if it is None."""
     if engine is None:
         from aimbat.db import engine

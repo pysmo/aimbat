@@ -37,13 +37,6 @@ from textual.widgets import DataTable, Static, TabbedContent, TabPane
 from textual.worker import Worker, WorkerCancelled
 from textual_fspicker import FileOpen
 
-import aimbat._tui._iccs_lifecycle
-import aimbat._tui._panels
-import aimbat._tui._tools
-import aimbat._tui._widgets
-import aimbat._tui.app
-import aimbat._tui.modals
-import aimbat.db
 from aimbat._cli.common import CAUSAL_DEFAULTS
 from aimbat._tui._panels import ProjectPanel, SeismogramPanel, SnapshotPanel
 from aimbat._tui._tools import CAUSAL_TOOL_REGISTRY
@@ -177,12 +170,12 @@ def two_component_engine_from_file(engine_from_file: Engine, tmp_path: Path) -> 
 
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> None:
     """Patch the engine in all TUI modules that import it at module level."""
-    monkeypatch.setattr(aimbat.db, "engine", engine)
-    monkeypatch.setattr(aimbat._tui.app, "engine", engine)
-    monkeypatch.setattr(aimbat._tui._iccs_lifecycle, "engine", engine)
-    monkeypatch.setattr(aimbat._tui._panels, "engine", engine)
-    monkeypatch.setattr(aimbat._tui.modals, "engine", engine)
-    monkeypatch.setattr(aimbat._tui._widgets, "engine", engine)
+    monkeypatch.setattr("aimbat.db.engine", engine)
+    monkeypatch.setattr("aimbat._tui.app.engine", engine)
+    monkeypatch.setattr("aimbat._tui._iccs_lifecycle.engine", engine)
+    monkeypatch.setattr("aimbat._tui._panels.engine", engine)
+    monkeypatch.setattr("aimbat._tui.modals.engine", engine)
+    monkeypatch.setattr("aimbat._tui._widgets.engine", engine)
 
 
 async def _wait_for_iccs_worker(app: AimbatTUI) -> None:
@@ -361,12 +354,11 @@ class TestTUISchemaStalenessModal:
 
         _patch_engine(monkeypatch, patched_engine)
         monkeypatch.setattr(
-            aimbat._tui.app,
-            "_build_staleness_error",
+            "aimbat._tui.app._build_staleness_error",
             lambda _: SchemaStaleError("stale", "old", "new", upgradeable=True),
         )
         upgraded: list[Engine] = []
-        monkeypatch.setattr(aimbat._tui.app, "upgrade_project", upgraded.append)
+        monkeypatch.setattr("aimbat._tui.app.upgrade_project", upgraded.append)
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
@@ -491,16 +483,14 @@ class TestSeismogramPlotDebounce:
         _patch_engine(monkeypatch, loaded_engine)
 
         calls: list[str | None] = []
-        original = aimbat._tui._panels.SeismogramPanel._update_seismogram_plot
+        original = SeismogramPanel._update_seismogram_plot
 
-        def _tracking_update(
-            self: aimbat._tui._panels.SeismogramPanel, item_id: str | None
-        ) -> None:
+        def _tracking_update(self: SeismogramPanel, item_id: str | None) -> None:
             calls.append(item_id)
             original(self, item_id)
 
         monkeypatch.setattr(
-            aimbat._tui._panels.SeismogramPanel,
+            SeismogramPanel,
             "_update_seismogram_plot",
             _tracking_update,
         )
@@ -636,7 +626,7 @@ class TestICCSStalenessRetry:
             call_count += 1
             raise ValueError("simulated persistent failure")
 
-        monkeypatch.setattr(aimbat._tui._iccs_lifecycle, "prepare_iccs", _always_fails)
+        monkeypatch.setattr("aimbat._tui._iccs_lifecycle.prepare_iccs", _always_fails)
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
@@ -696,7 +686,7 @@ class TestICCSStalenessRetry:
             return prepare_iccs(phase_id)
 
         monkeypatch.setattr(
-            aimbat._tui._iccs_lifecycle, "prepare_iccs", _fail_once_then_succeed
+            "aimbat._tui._iccs_lifecycle.prepare_iccs", _fail_once_then_succeed
         )
 
         async def _run() -> None:
@@ -1296,9 +1286,11 @@ class TestParametersOnSeveralPhases:
                 app._current_event_id = uuid.uuid4()
                 app._current_phase = ("P", "Z")
 
-                with Session(loaded_engine_from_file) as session:
-                    with pytest.raises(NoResultFound):
-                        app._get_current_event(session)
+                with (
+                    Session(loaded_engine_from_file) as session,
+                    pytest.raises(NoResultFound),
+                ):
+                    app._get_current_event(session)
 
                 assert app._current_event_id is None
                 assert app._current_phase is None
@@ -2472,7 +2464,7 @@ class TestCausalZeroPhaseToggle:
             captured["causal"] = causal
             return {}
 
-        monkeypatch.setattr(aimbat._tui._tools, "update_pick", _fake_update_pick)
+        monkeypatch.setattr("aimbat._tui._tools.update_pick", _fake_update_pick)
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
@@ -2515,9 +2507,7 @@ class TestCausalZeroPhaseToggle:
             calls.append(kwargs)
             return {}
 
-        monkeypatch.setattr(
-            aimbat._tui._tools, "update_bandpass", _fake_update_bandpass
-        )
+        monkeypatch.setattr("aimbat._tui._tools.update_bandpass", _fake_update_bandpass)
 
         async def _run() -> None:
             async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
@@ -2613,8 +2603,8 @@ class TestRunToolRebuildsIccs:
     def _prepare(self, monkeypatch: pytest.MonkeyPatch, engine: Engine) -> list[str]:
         _patch_engine(monkeypatch, engine)
         monkeypatch.setattr(AimbatTUI, "_suspend", _noop_suspend)
-        monkeypatch.setattr(aimbat._tui._tools, "update_bandpass", lambda *a, **k: {})
-        monkeypatch.setattr(aimbat._tui._tools, "plot_stack", lambda *a, **k: None)
+        monkeypatch.setattr("aimbat._tui._tools.update_bandpass", lambda *a, **k: {})
+        monkeypatch.setattr("aimbat._tui._tools.plot_stack", lambda *a, **k: None)
         return []
 
     def _run_with_tool(
@@ -2665,7 +2655,7 @@ class TestRunToolRebuildsIccs:
             iccs.min_cc = 0.123
             raise error
 
-        monkeypatch.setattr(aimbat._tui._tools, "update_bandpass", _fail)
+        monkeypatch.setattr("aimbat._tui._tools.update_bandpass", _fail)
         bound = self._run_with_tool(
             loaded_engine_from_file, monkeypatch, "bandpass", calls
         )
@@ -2836,7 +2826,7 @@ class TestNoteWidgetAutoSave:
                 await pilot.pause()
                 note.query_one("#note-textarea", _NoteTextArea).load_text("changed")
 
-                monkeypatch.setattr(aimbat._tui._widgets, "save_note", _boom)
+                monkeypatch.setattr("aimbat._tui._widgets.save_note", _boom)
                 # Must not raise.
                 note._auto_save()
                 await pilot.pause()

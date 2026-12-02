@@ -89,9 +89,8 @@ def fmt_timedelta_sem(
 
     Returns `—` if `mean` is null (None/NaT/NA).
     """
-    if isnull(cast(Any, mean)):
+    if mean is None or isnull(mean):
         return _MISSING
-    assert mean is not None
     s = mean.total_seconds()
     if sem is not None:
         return f"{s:.{decimals}f} ± {sem.total_seconds():.{decimals}f} s"

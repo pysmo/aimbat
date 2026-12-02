@@ -11,7 +11,6 @@ import shlex
 from collections.abc import Callable
 from pathlib import Path
 
-import cyclopts.completion
 import pytest
 from cyclopts.completion import ShellDetectionError
 
@@ -124,7 +123,7 @@ class TestCompletionShow:
             capsys: The pytest capsys fixture.
             monkeypatch: The pytest monkeypatch fixture.
         """
-        monkeypatch.setattr(cyclopts.completion, "detect_shell", lambda: "fish")
+        monkeypatch.setattr("cyclopts.completion.detect_shell", lambda: "fish")
         cli("utils completion show")
         assert "complete -c aimbat" in capsys.readouterr().out
 
@@ -145,7 +144,7 @@ class TestCompletionShow:
         def _fail() -> str:
             raise ShellDetectionError("no shell")
 
-        monkeypatch.setattr(cyclopts.completion, "detect_shell", _fail)
+        monkeypatch.setattr("cyclopts.completion.detect_shell", _fail)
         # At INFO, handle_issues reports the error and exits instead of re-raising.
         monkeypatch.setattr(settings, "log_level", "INFO")
         with pytest.raises(SystemExit) as exc_info:

@@ -72,8 +72,8 @@ def run_reporting_issues[T](func: Callable[[], T]) -> T:
 
     try:
         return func()
-    except Exception as e:
-        print_error_panel(e)
+    except Exception as exc:
+        print_error_panel(exc)
         sys.exit(1)
 
 

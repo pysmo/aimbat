@@ -127,10 +127,12 @@ extend-exclude = ["sample-data", "docs", "site"]
 docstring-code-format = true
 
 [tool.ruff.lint]
+preview = true
 select = [
   "E", "F", "I", "D", "ISC",
   "NPY", "FLY", "SLOT", "LOG", "PGH",
-  "UP", "C4", "RSE", "RUF022", "RUF036",
+  "UP", "C4", "RSE", "RUF022", "RUF036", "B905",
+  "PTH", "SIM117",
 ]
 ignore = ["E501", "D202", "ISC003"]
 

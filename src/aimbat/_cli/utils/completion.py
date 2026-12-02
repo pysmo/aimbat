@@ -164,10 +164,10 @@ def _resolve_shell(shell: Shell | None) -> Shell:
         return shell
     try:
         return detect_shell()
-    except ShellDetectionError as e:
+    except ShellDetectionError as exc:
         raise RuntimeError(
             "Could not detect the shell. Specify it with --shell."
-        ) from e
+        ) from exc
 
 
 @app.command(name="install")
@@ -241,11 +241,13 @@ def completion_cli_install(
     print(f"Completion script for {resolved} written to {path}")
 
     if startup is not None:
-        if resolved == "zsh":
-            added = _add_to_zshrc(path)
-        else:
-            assert resolved in ("bash", "powershell")
-            added = add_to_rc_file(path, _PROG_NAME, resolved)
+        match resolved:
+            case "zsh":
+                added = _add_to_zshrc(path)
+            case "bash" | "powershell":
+                added = add_to_rc_file(path, _PROG_NAME, resolved)
+            case _:
+                raise RuntimeError(f"No loader line for {resolved}.")
         if added:
             print(f"Loader line added to {startup}.")
         else:

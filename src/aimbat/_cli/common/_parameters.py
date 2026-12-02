@@ -3,6 +3,7 @@
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, TypeIs
 from uuid import UUID
 
@@ -392,7 +393,6 @@ def open_in_editor(initial_content: str) -> str:
     set, `notepad` is used on Windows and `vi` elsewhere. To use a GUI editor
     that does not block by default (e.g. VS Code), set `EDITOR="code --wait"`.
     """
-    import os
     import shlex
     import subprocess
     import tempfile
@@ -409,7 +409,7 @@ def open_in_editor(initial_content: str) -> str:
         encoding="utf-8",
     ) as tmp:
         tmp.write(initial_content)
-        tmp_path = tmp.name
+        tmp_path = Path(tmp.name)
 
     try:
         started = time.monotonic()
@@ -425,8 +425,7 @@ def open_in_editor(initial_content: str) -> str:
             logger.warning(message)
             print_warning(message)
             return initial_content
-        with open(tmp_path, encoding="utf-8") as f:
-            content = f.read()
+        content = tmp_path.read_text(encoding="utf-8")
         if content == initial_content and elapsed < 1:
             from aimbat.logger import logger
 
@@ -441,7 +440,7 @@ def open_in_editor(initial_content: str) -> str:
             print_warning(message)
         return content
     finally:
-        os.unlink(tmp_path)
+        tmp_path.unlink()
 
 
 # -----------------------------------------------------------------------

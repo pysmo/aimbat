@@ -297,10 +297,15 @@ class TestSacSeismogram:
 
         seis.data = np.zeros_like(original_data)
 
-        with pytest.raises(RuntimeError, match="abort savepoint"):
-            with session.begin_nested():
-                seis.delta = seis.delta * 2
-                raise RuntimeError("abort savepoint")
+        def abort() -> None:
+            seis.delta = seis.delta * 2
+            raise RuntimeError("abort savepoint")
+
+        with (
+            pytest.raises(RuntimeError, match="abort savepoint"),
+            session.begin_nested(),
+        ):
+            abort()
 
         # Savepoint rolled back; the staged write is still pending.
         np.testing.assert_array_equal(

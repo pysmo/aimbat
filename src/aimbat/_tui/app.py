@@ -676,18 +676,17 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         """
         item_uuid = uuid.UUID(item_id)
         try:
-            with self._suspend("View seismograms"):
-                with Session(engine) as session:
-                    if tab == "project-events":
-                        event = session.get(AimbatEvent, item_uuid)
-                        if event is None:
-                            return
-                        plot_seismograms(event, return_fig=False)
-                    else:
-                        station = session.get(AimbatStation, item_uuid)
-                        if station is None:
-                            return
-                        plot_seismograms(station, return_fig=False)
+            with self._suspend("View seismograms"), Session(engine) as session:
+                if tab == "project-events":
+                    event = session.get(AimbatEvent, item_uuid)
+                    if event is None:
+                        return
+                    plot_seismograms(event, return_fig=False)
+                else:
+                    station = session.get(AimbatStation, item_uuid)
+                    if station is None:
+                        return
+                    plot_seismograms(station, return_fig=False)
         except KeyboardInterrupt:
             pass
         except Exception as exc:
@@ -1050,7 +1049,8 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             # afterwards if it has something to save.
             with self._suspend(label):
                 if is_causal_tool:
-                    assert causal is not None
+                    if causal is None:
+                        raise RuntimeError(f"Tool {tool} needs a causal setting.")
                     CAUSAL_TOOL_REGISTRY[tool][1](
                         bound.phase_id, iccs, context, all_seis, causal
                     )

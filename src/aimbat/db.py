@@ -18,7 +18,7 @@ is changed automatically. Upgrading the project takes `stale_schema_allowed`.
 """
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
@@ -163,7 +163,7 @@ _stale_schema_allowed: ContextVar[bool] = ContextVar(
 
 
 @contextmanager
-def stale_schema_allowed() -> Iterator[None]:
+def stale_schema_allowed() -> Generator[None]:
     """Let `engine` connect to a project whose schema is out of date.
 
     For checking and upgrading the schema only.

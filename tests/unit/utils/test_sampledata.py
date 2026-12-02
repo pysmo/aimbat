@@ -161,9 +161,11 @@ class TestDownloadSampledata:
         sampledata_dir.mkdir()
         (sampledata_dir / "existing.txt").write_text("x")
         mock_urlopen = self._mock_urlopen(["data/file.sac"])
-        with patch("aimbat.utils._sampledata.urlopen", mock_urlopen):
-            with pytest.raises(FileExistsError):
-                download_sampledata()
+        with (
+            patch("aimbat.utils._sampledata.urlopen", mock_urlopen),
+            pytest.raises(FileExistsError),
+        ):
+            download_sampledata()
         mock_urlopen.assert_not_called()
 
     def test_force_overwrites_existing(self, sampledata_dir: Path) -> None:
