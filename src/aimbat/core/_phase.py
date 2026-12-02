@@ -36,6 +36,7 @@ from aimbat.models import (
 from aimbat.types import PhaseParameter
 from aimbat.utils import check_field_name_flags, dump_models, rel
 
+from ._loads import phase_loads
 from ._session import flush_deletes
 from ._snapshot import create_snapshot
 from ._validity import Validity
@@ -325,18 +326,6 @@ def delete_phase(session: Session, phase_id: UUID) -> None:
     flush_deletes(session)
 
 
-def _phase_loads() -> tuple[Any, ...]:
-    """Loader options for a phase's event, parameters, quality and members."""
-    return (
-        selectinload(rel(AimbatPhase.event)),
-        selectinload(rel(AimbatPhase.parameters)),
-        selectinload(rel(AimbatPhase.quality)),
-        selectinload(rel(AimbatPhase.seismogram_parameters)).selectinload(
-            rel(AimbatSeismogramParameters.quality)
-        ),
-    )
-
-
 def get_phases(session: Session, event_id: UUID | None = None) -> Sequence[AimbatPhase]:
     """Get the phases of one event, or of every event.
 
@@ -352,7 +341,7 @@ def get_phases(session: Session, event_id: UUID | None = None) -> Sequence[Aimba
         statement = statement.where(col(AimbatPhase.event_id) == event_id)
     statement = statement.order_by(
         col(AimbatPhase.event_id), col(AimbatPhase.name), col(AimbatPhase.component)
-    ).options(*_phase_loads())
+    ).options(*phase_loads(event=True))
     return session.exec(statement).all()
 
 
@@ -419,7 +408,9 @@ def set_phase_parameters(
     logger.debug(f"Setting {updates} for phase {phase_id}.")
 
     phase = session.exec(
-        select(AimbatPhase).where(AimbatPhase.id == phase_id).options(*_phase_loads())
+        select(AimbatPhase)
+        .where(AimbatPhase.id == phase_id)
+        .options(*phase_loads(waveforms=validate_iccs and bool(updates)))
     ).one_or_none()
     if phase is None:
         raise NoResultFound(f"No phase found with ID {phase_id}.")
@@ -445,7 +436,7 @@ def get_phase_quality(session: Session, phase_id: UUID) -> SeismogramQualityStat
         NoResultFound: If there is no such phase.
     """
     phase = session.exec(
-        select(AimbatPhase).where(AimbatPhase.id == phase_id).options(*_phase_loads())
+        select(AimbatPhase).where(AimbatPhase.id == phase_id).options(*phase_loads())
     ).one_or_none()
     if phase is None:
         raise NoResultFound(f"No phase found with ID {phase_id}.")
@@ -546,7 +537,7 @@ def dump_phase_quality_table(
     """
     check_field_name_flags(by_alias, by_title)
 
-    statement = select(AimbatPhase).options(*_phase_loads())
+    statement = select(AimbatPhase).options(*phase_loads())
     if phase_id is not None:
         statement = statement.where(AimbatPhase.id == phase_id)
     if event_id is not None:

@@ -50,6 +50,7 @@ from aimbat.models._quality import (
 )
 from aimbat.utils import check_field_name_flags, dump_models, rel
 
+from ._loads import phase_loads
 from ._session import flush_deletes
 from ._validity import Validity
 
@@ -148,15 +149,7 @@ def create_snapshot(
     )
 
     phase = session.exec(
-        select(AimbatPhase)
-        .where(AimbatPhase.id == phase.id)
-        .options(
-            selectinload(rel(AimbatPhase.parameters)),
-            selectinload(rel(AimbatPhase.quality)),
-            selectinload(rel(AimbatPhase.seismogram_parameters)).selectinload(
-                rel(AimbatSeismogramParameters.quality)
-            ),
-        )
+        select(AimbatPhase).where(AimbatPhase.id == phase.id).options(*phase_loads())
     ).one()
 
     validity = Validity.read(session, phase.id)
@@ -225,13 +218,7 @@ def rollback_to_snapshot(session: Session, snapshot_id: UUID) -> None:
         select(AimbatSnapshot)
         .where(AimbatSnapshot.id == snapshot_id)
         .options(
-            selectinload(rel(AimbatSnapshot.phase)).options(
-                selectinload(rel(AimbatPhase.parameters)),
-                selectinload(rel(AimbatPhase.quality)),
-                selectinload(rel(AimbatPhase.seismogram_parameters)).selectinload(
-                    rel(AimbatSeismogramParameters.quality)
-                ),
-            ),
+            selectinload(rel(AimbatSnapshot.phase)).options(*phase_loads()),
             selectinload(rel(AimbatSnapshot.phase_parameters_snapshot)),
             selectinload(rel(AimbatSnapshot.phase_quality_snapshot)),
             selectinload(rel(AimbatSnapshot.seismogram_parameters_snapshots)),
