@@ -1,39 +1,45 @@
 """Tests for the helpers of the interactive shell."""
 
-from aimbat._cli.shell import _build_completion_dict, _extract_event_flag
+from aimbat._cli.shell import _EVENT_FLAGS, _build_completion_dict, _extract_flag
 from aimbat.app import app as aimbat_app
 
 
-class TestExtractEventFlag:
-    """Tests for the ``_extract_event_flag`` helper."""
+class TestExtractFlag:
+    """Tests for the ``_extract_flag`` helper."""
 
     def test_no_flag_returns_none(self) -> None:
-        assert _extract_event_flag(["event", "list"]) is None
+        assert _extract_flag(["event", "list"], *_EVENT_FLAGS) is None
 
     def test_empty_tokens_returns_none(self) -> None:
-        assert _extract_event_flag([]) is None
+        assert _extract_flag([], *_EVENT_FLAGS) is None
 
     def test_space_separated_event(self) -> None:
-        assert _extract_event_flag(["--event", "abc123"]) == "abc123"
+        assert _extract_flag(["--event", "abc123"], *_EVENT_FLAGS) == "abc123"
 
     def test_space_separated_event_id(self) -> None:
-        assert _extract_event_flag(["--event-id", "abc123"]) == "abc123"
+        assert _extract_flag(["--event-id", "abc123"], *_EVENT_FLAGS) == "abc123"
 
     def test_equals_event(self) -> None:
-        assert _extract_event_flag(["--event=abc123"]) == "abc123"
+        assert _extract_flag(["--event=abc123"], *_EVENT_FLAGS) == "abc123"
 
     def test_equals_event_id(self) -> None:
-        assert _extract_event_flag(["--event-id=abc123"]) == "abc123"
+        assert _extract_flag(["--event-id=abc123"], *_EVENT_FLAGS) == "abc123"
 
     def test_flag_buried_in_token_list(self) -> None:
-        assert _extract_event_flag(["event", "dump", "--event", "myid"]) == "myid"
+        assert (
+            _extract_flag(["event", "dump", "--event", "myid"], *_EVENT_FLAGS) == "myid"
+        )
 
     def test_flag_at_end_without_value_returns_none(self) -> None:
         # --event is the last token with no following value
-        assert _extract_event_flag(["event", "list", "--event"]) is None
+        assert _extract_flag(["event", "list", "--event"], *_EVENT_FLAGS) is None
 
     def test_other_flags_ignored(self) -> None:
-        assert _extract_event_flag(["--all", "--json", "--verbose"]) is None
+        assert _extract_flag(["--all", "--json", "--verbose"], *_EVENT_FLAGS) is None
+
+    def test_phase_flag(self) -> None:
+        tokens = ["align", "iccs", "--event", "abc", "--phase", "pP"]
+        assert _extract_flag(tokens, "--phase") == "pP"
 
 
 class TestBuildCompletionDict:

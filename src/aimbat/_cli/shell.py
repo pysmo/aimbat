@@ -4,7 +4,11 @@ All CLI commands are available. Press Tab to complete commands, options
 and IDs, Ctrl+D or type `exit` to leave.
 
 Shell-only commands:
-  event switch [ID]  Switch the shell's event context.
+
+- `event switch [ID]` sets the event of the following commands, or clears
+  it without an ID.
+- `phase switch [NAME [COMPONENT]]` sets the phase of the following
+  commands, or clears it without a name.
 """
 
 import uuid
@@ -59,14 +63,15 @@ def _shell_completer(cyclopts_app: App) -> "ShellCompleter":
     """Return the shell's tab completer, with shell-only commands added.
 
     Commands that make no sense inside the shell (`shell`, `tui` and
-    `utils completion`) are left out, and `event switch` and `exit` are added.
+    `utils completion`) are left out, and `event switch`, `phase switch` and
+    `exit` are added.
     """
     from prompt_toolkit.completion import NestedCompleter
 
     from aimbat.models import AimbatEvent
 
     from ._shell_completer import ShellCompleter
-    from .common import UuidConverter
+    from .common import ProjectValueConverter, UuidConverter
 
     completion_dict = _build_completion_dict(cyclopts_app)
     completion_dict.pop("shell", None)
@@ -74,21 +79,30 @@ def _shell_completer(cyclopts_app: App) -> "ShellCompleter":
     utils_completions = completion_dict.get("utils")
     if isinstance(utils_completions, dict):
         utils_completions.pop("completion", None)
-    event_completions = completion_dict.get("event")
-    if isinstance(event_completions, dict):
-        event_completions["switch"] = None
+    for group in ("event", "phase"):
+        group_completions = completion_dict.get(group)
+        if isinstance(group_completions, dict):
+            group_completions["switch"] = None
     completion_dict["exit"] = None
 
     return ShellCompleter(
         cyclopts_app,
         NestedCompleter.from_nested_dict(completion_dict),
-        shell_only={("event", "switch"): UuidConverter(AimbatEvent)},
+        shell_only={
+            ("event", "switch"): (UuidConverter(AimbatEvent),),
+            ("phase", "switch"): (
+                ProjectValueConverter("phase_names"),
+                ProjectValueConverter("phase_components", upper=True),
+            ),
+        },
     )
 
 
-def _extract_event_flag(tokens: list[str]) -> str | None:
-    """Return the value of --event / --event-id from a token list, or None."""
-    flags = {"--event", "--event-id"}
+_EVENT_FLAGS = ("--event", "--event-id")
+
+
+def _extract_flag(tokens: list[str], *flags: str) -> str | None:
+    """Return the value given to any of `flags` in a token list, or None."""
     for i, tok in enumerate(tokens):
         if tok in flags and i + 1 < len(tokens):
             return tokens[i + 1]
@@ -96,6 +110,12 @@ def _extract_event_flag(tokens: list[str]) -> str | None:
             if tok.startswith(f"{flag}="):
                 return tok.split("=", 1)[1]
     return None
+
+
+def _command_component(tokens: list[str]) -> str | None:
+    """Return the `--component` of a command, read as the command reads it."""
+    value = _extract_flag(tokens, "--component")
+    return None if value is None else value.strip().upper()
 
 
 def _parse_event_id(value: str) -> uuid.UUID:
@@ -117,25 +137,64 @@ def _parse_event_id(value: str) -> uuid.UUID:
             return string_to_uuid(session, value, AimbatEvent)
 
 
+_PHASE_SWITCH_USAGE = "phase switch [NAME [COMPONENT]]"
+
+
+def _parse_phase_switch(arguments: list[str]) -> tuple[str | None, str | None]:
+    """Return the phase name and component given to `phase switch`.
+
+    No arguments clear both.
+
+    Raises:
+        ValueError: If the arguments are not a name and an optional component,
+            or no phase in the project has that name and component.
+    """
+    if not arguments:
+        return None, None
+    name, *rest = (argument.strip() for argument in arguments)
+    if len(rest) > 1 or not name or any(a.startswith("-") for a in (name, *rest)):
+        raise ValueError(f"Usage: {_PHASE_SWITCH_USAGE}")
+    component = rest[0].upper() if rest else None
+
+    from sqlmodel import Session, col, select
+
+    from aimbat.db import engine
+    from aimbat.models import AimbatPhase
+
+    statement = select(AimbatPhase.id).where(col(AimbatPhase.name) == name)
+    if component is not None:
+        statement = statement.where(col(AimbatPhase.component) == component)
+    with Session(engine) as session:
+        if session.exec(statement).first() is None:
+            on = f" on {component}" if component is not None else ""
+            raise ValueError(f"No phase {name}{on} in the project.")
+    return name, component
+
+
 def _check_iccs(
     console: "Console",
     prev: "BoundICCS | None",
     *,
     startup: bool = False,
     event_id: uuid.UUID | None = None,
+    phase: str | None = None,
+    component: str | None = None,
 ) -> "BoundICCS | None":
     """Query ICCS status and print a line only when something changes.
 
     On startup (`startup=True`) always prints. On subsequent calls prints only
     when status changes: stale cache rebuilt, phase changed, ICCS became
-    invalid, or recovered. The phase is the event's phase selected by
-    `DEFAULT_PHASE` and `DEFAULT_COMPONENT`, or its only phase.
+    invalid, or recovered. The phase is selected as a command selects it:
+    by `phase` and `component`, else by `DEFAULT_PHASE` and
+    `DEFAULT_COMPONENT`, else it is the event's only phase.
 
     Args:
         console: Rich console for output.
         prev: The BoundICCS from the previous check, or None.
         startup: If True, always print regardless of previous state.
         event_id: Event to check ICCS for.
+        phase: Phase name given to the command, if any.
+        component: Component given to the command, if any.
 
     Returns:
         The current BoundICCS, or None if unavailable.
@@ -151,7 +210,8 @@ def _check_iccs(
     try:
         if event_id is None:
             raise NoResultFound("No event specified.")
-        phase_id = resolve_phase_option(event_id, os.environ.get("DEFAULT_PHASE"))
+        name = phase if phase is not None else os.environ.get("DEFAULT_PHASE")
+        phase_id = resolve_phase_option(event_id, name, component)
         bound = prepare_iccs(phase_id)
         changed = prev is None or prev.phase_id != bound.phase_id or bound is not prev
         if startup or changed:
@@ -199,18 +259,22 @@ def cli_shell(
     # Modified by `event switch`.
     shell_event_id: uuid.UUID | None = event_id
 
-    # Propagate the shell event context to commands via the DEFAULT_EVENT_ID env
-    # var, which all event_parameter() / event_parameter_with_all() converters
-    # pick up as a fallback.  Explicit --event flags always take precedence.
-    _prev_default_event = os.environ.get("DEFAULT_EVENT_ID")
+    # The shell's event and phase reach commands through the variables they
+    # fall back on. Explicit options always take precedence. The values from
+    # before the shell started are restored when it exits.
+    context_variables = ("DEFAULT_EVENT_ID", "DEFAULT_PHASE", "DEFAULT_COMPONENT")
+    saved_environment = {name: os.environ.get(name) for name in context_variables}
+
+    def _set_variable(name: str, value: str | None) -> None:
+        if value is not None:
+            os.environ[name] = value
+        else:
+            os.environ.pop(name, None)
 
     def _set_shell_event(eid: uuid.UUID | None) -> None:
         nonlocal shell_event_id
         shell_event_id = eid
-        if eid is not None:
-            os.environ["DEFAULT_EVENT_ID"] = str(eid)
-        else:
-            os.environ.pop("DEFAULT_EVENT_ID", None)
+        _set_variable("DEFAULT_EVENT_ID", None if eid is None else str(eid))
 
     _set_shell_event(shell_event_id)
 
@@ -233,9 +297,11 @@ def cli_shell(
     current_bound = _check_iccs(console, None, startup=True, event_id=shell_event_id)
 
     def _prompt() -> str:
-        if shell_event_id is not None:
-            return f"aimbat [{str(shell_event_id)[:8]}]> "
-        return "aimbat> "
+        context = [] if shell_event_id is None else [str(shell_event_id)[:8]]
+        for name in ("DEFAULT_PHASE", "DEFAULT_COMPONENT"):
+            if value := os.environ.get(name, "").strip():
+                context.append(value)
+        return f"aimbat [{' '.join(context)}]> " if context else "aimbat> "
 
     try:
         while True:
@@ -290,20 +356,38 @@ def cli_shell(
                         print_error_panel(exc)
                 continue
 
+            # Shell-only: "phase switch [name [component]]" changes context.
+            if tokens[:2] == ["phase", "switch"]:
+                try:
+                    name, component = _parse_phase_switch(tokens[2:])
+                except Exception as exc:
+                    print_error_panel(exc)
+                    continue
+                _set_variable("DEFAULT_PHASE", name)
+                _set_variable("DEFAULT_COMPONENT", component)
+                current_bound = _check_iccs(
+                    console, None, startup=True, event_id=shell_event_id
+                )
+                continue
+
             try:
                 aimbat_app(tokens, exit_on_error=False)
 
-                # Check ICCS for the event targeted by the command.  If the
-                # user passed --event all (or no explicit flag), fall back to
-                # the shell context event.
-                explicit_flag = _extract_event_flag(tokens)
+                # Check ICCS for the event and phase targeted by the command.
+                # If the user passed --event all (or no explicit flag), fall
+                # back to the shell context event.
+                explicit_flag = _extract_flag(tokens, *_EVENT_FLAGS)
                 check_event_id: uuid.UUID | None
                 if explicit_flag and explicit_flag.lower() != "all":
                     check_event_id = _parse_event_id(explicit_flag)
                 else:
                     check_event_id = shell_event_id
                 current_bound = _check_iccs(
-                    console, current_bound, event_id=check_event_id
+                    console,
+                    current_bound,
+                    event_id=check_event_id,
+                    phase=_extract_flag(tokens, "--phase"),
+                    component=_command_component(tokens),
                 )
             except (CycloptsError, SystemExit):
                 # Errors already printed by Cyclopts or subcommand
@@ -311,8 +395,5 @@ def cli_shell(
             except Exception as exc:
                 print_error_panel(exc)
     finally:
-        # Restore DEFAULT_EVENT_ID to whatever it was before the shell started.
-        if _prev_default_event is not None:
-            os.environ["DEFAULT_EVENT_ID"] = _prev_default_event
-        else:
-            os.environ.pop("DEFAULT_EVENT_ID", None)
+        for name, value in saved_environment.items():
+            _set_variable(name, value)

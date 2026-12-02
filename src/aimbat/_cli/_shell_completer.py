@@ -82,15 +82,19 @@ class ShellCompleter(Completer):
         self,
         app: App,
         nested: NestedCompleter,
-        shell_only: dict[tuple[str, ...], UuidConverter] | None = None,
+        shell_only: (
+            dict[tuple[str, ...], tuple[UuidConverter | ProjectValueConverter, ...]]
+            | None
+        ) = None,
     ) -> None:
         """Create the completer.
 
         Args:
             app: The AIMBAT cyclopts app, used to find which arguments take IDs.
             nested: Completer for the subcommands of command groups.
-            shell_only: The ID argument of commands that exist only in the
-                shell, keyed by command path (e.g. `("event", "switch")`).
+            shell_only: The positional arguments of commands that exist only
+                in the shell, in order, keyed by command path (e.g.
+                `("event", "switch")`).
         """
         self._app = app
         self._nested = nested
@@ -118,9 +122,14 @@ class ShellCompleter(Completer):
         words, quote = split
         word = _Word(words[-1], len(text) - _word_start(text), quote)
 
-        for path, converter in self._shell_only.items():
-            if tuple(words[:-1]) == path and not words[-1].startswith("-"):
-                yield from self._value_completions(converter, word)
+        for path, positionals in self._shell_only.items():
+            typed = words[len(path) : -1]
+            if tuple(words[: len(path)]) == path and len(words) > len(path):
+                if len(typed) < len(positionals) and not word.value.startswith("-"):
+                    context = _shell_only_context(positionals, typed)
+                    yield from self._value_completions(
+                        positionals[len(typed)], word, context
+                    )
                 return
 
         # cyclopts' completion engine parses the line as the CLI would, so the
@@ -268,6 +277,20 @@ def _context(arguments: Iterable[Argument]) -> _Context:
                 found["seismogram"] = value
         elif isinstance(converter, ProjectValueConverter):
             if converter.source in ("phase_names", "seismogram_phases"):
+                found["phase"] = value
+            elif converter.source == "phase_components":
+                found["component"] = value.upper()
+    return _Context(**found)
+
+
+def _shell_only_context(
+    positionals: Iterable[UuidConverter | ProjectValueConverter], typed: list[str]
+) -> _Context:
+    """Return the phase and component typed for a shell-only command."""
+    found: dict[str, str] = {}
+    for converter, value in zip(positionals, typed, strict=False):
+        if isinstance(converter, ProjectValueConverter):
+            if converter.source == "phase_names":
                 found["phase"] = value
             elif converter.source == "phase_components":
                 found["component"] = value.upper()

@@ -179,6 +179,7 @@ class TestIdCompletion:
         completions = _complete(completer, "event ")
         assert {"switch", "list", "delete"} <= {c.text for c in completions}
         assert not any(c.display_meta_text for c in completions), "no IDs"
+        assert "switch" in {c.text for c in _complete(completer, "phase ")}
 
     def test_top_level_offers_exit_but_not_shell_or_tui(
         self, completer: ShellCompleter
@@ -594,6 +595,18 @@ class TestProjectValueCompletion:
         assert _ids(completer, f"phase add --event {first} ") == ["P", "PP"]
         assert _ids(completer, f"phase add --event {second} ") == ["P"]
         assert _ids(completer, f"phase add --event {first} P ") == ["Z"]
+
+    def test_phase_switch_offers_names_then_components(
+        self,
+        completer: ShellCompleter,
+        two_events: tuple[UUID, UUID],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("DEFAULT_EVENT_ID", str(two_events[0]))
+        assert _ids(completer, "phase switch ") == ["P", "pP"]
+        assert _ids(completer, "phase switch p") == ["pP"]
+        assert _ids(completer, "phase switch pP ") == ["Z"]
+        assert _ids(completer, "phase switch pP Z ") == []
 
     def test_seismogram_phase_from_its_event(
         self,

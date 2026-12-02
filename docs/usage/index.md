@@ -45,23 +45,25 @@ For anything with branching, loops, or error handling, use the
 aimbat shell
 ```
 
-Wraps the same commands without the leading `aimbat`, and keeps an event context
-so `--event` need not be repeated. Keeping the session open avoids the
-per-command startup cost, and tab completion doubles as command discovery.
+Wraps the same commands without the leading `aimbat`, and keeps an event and
+phase context so `--event` and `--phase` need not be repeated. Keeping the
+session open avoids the per-command startup cost, and tab completion doubles as
+command discovery.
 
 ```
 aimbat> event switch 6a4a
-aimbat [6a4a]> align iccs
+aimbat [6a4a]> phase switch pP
+aimbat [6a4a pP]> align iccs
 ```
 
 **Tab** also completes fixed values such as parameter names, the IDs of events,
 stations, seismograms, initial picks and snapshots from the project, and the
-phase names and components of `--phase`, `--component` and `phase add`. Each ID
-is listed with a short description, such as an event's time or a seismogram's
-station. With an event selected, only that event's seismograms, initial picks
-and snapshots are offered. Phase names and components follow the event given on
-the line, or else the selected one. Completion from the project is available
-only in the shell, not on the command line.
+phase names and components of `--phase`, `--component`, `phase add` and
+`phase switch`. Each ID is listed with a short description, such as an event's
+time or a seismogram's station. With an event selected, only that event's
+seismograms, initial picks and snapshots are offered. Phase names and components
+follow the event given on the line, or else the selected one. Completion from
+the project is available only in the shell, not on the command line.
 
 After each command the shell reports whether the ICCS instance of the current
 phase is still valid, and rejects a parameter change that would invalidate it

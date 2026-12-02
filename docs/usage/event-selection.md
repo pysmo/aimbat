@@ -74,10 +74,11 @@ aimbat snapshot create "post-ICCS"
 `DEFAULT_COMPONENT` applies when no phase name is given, or when the name is the
 one in `DEFAULT_PHASE`. A different name given with `--phase` does not take it.
 `unset` clears a variable, and an empty value counts as unset. In the shell,
-`event switch <ID>` sets the event for the session and shows its ID in the
-prompt. The phase in the shell is set with `--phase` and `--component` on each
-command, or with `DEFAULT_PHASE` and `DEFAULT_COMPONENT` before the shell is
-started.
+`event switch <ID>` sets the event for the session, and
+`phase switch <NAME> [COMPONENT]` sets the phase. Both show in the prompt and
+are cleared when given no argument. The phase is kept across `event switch`, so
+the same phase is selected on each event. `--event`, `--phase` and `--component`
+on a command take precedence.
 
 !!! note "Not AIMBAT settings"
 

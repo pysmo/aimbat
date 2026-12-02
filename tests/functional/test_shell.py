@@ -16,7 +16,7 @@ from cli_support import worker_logfile
 from rich.console import Console
 from sqlalchemy import Engine
 
-from aimbat._cli.shell import _check_iccs
+from aimbat._cli.shell import _check_iccs, _parse_phase_switch
 
 # ---------------------------------------------------------------------------
 # Local fixture — subprocess with stdin support
@@ -76,6 +76,89 @@ class TestCheckIccs:
         bound = _check_iccs(console, None, startup=True, event_id=uuid.UUID(event_id))
 
         assert bound is not None
+
+    def test_phase_given_to_the_command(
+        self,
+        loaded_engine: Engine,
+        cli: Callable[[str | list[str]], None],
+        event_id: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The command's phase selects one of several phases of the event."""
+        monkeypatch.delenv("DEFAULT_PHASE", raising=False)
+        monkeypatch.delenv("DEFAULT_COMPONENT", raising=False)
+        for name in ("P", "pP"):
+            cli(f"phase add {name} Z --event-id {event_id}")
+        console = Console(file=io.StringIO())
+
+        assert _check_iccs(console, None, event_id=uuid.UUID(event_id)) is None
+        assert _check_iccs(console, None, event_id=uuid.UUID(event_id), phase="P")
+
+
+# ===========================================================================
+# Phase switch (in-process)
+# ===========================================================================
+
+
+@pytest.mark.cli
+class TestPhaseSwitch:
+    @pytest.fixture()
+    def shell(
+        self,
+        loaded_engine: Engine,
+        cli: Callable[[str | list[str]], None],
+        event_id: str,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> Callable[[str], str]:
+        """Run the shell on an event with P and pP on Z, and return its output."""
+        for name in ("P", "pP"):
+            cli(f"phase add {name} Z --event-id {event_id}")
+        for name in ("DEFAULT_EVENT_ID", "DEFAULT_PHASE", "DEFAULT_COMPONENT"):
+            monkeypatch.delenv(name, raising=False)
+
+        def _run(stdin: str) -> str:
+            monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+            capsys.readouterr()
+            cli(f"shell --event {event_id}")
+            return capsys.readouterr().out
+
+        return _run
+
+    def test_switch_selects_the_phase(self, shell: Callable[[str], str]) -> None:
+        out = shell("phase switch P\nexit\n")
+        assert out.index("ICCS not ready") < out.index("ICCS ready")
+
+    def test_component_is_upper_cased(self, shell: Callable[[str], str]) -> None:
+        assert "ICCS ready" in shell("phase switch P z\nexit\n")
+
+    def test_switch_without_a_name_clears_the_phase(
+        self, shell: Callable[[str], str]
+    ) -> None:
+        out = shell("phase switch P\nphase switch\nexit\n")
+        assert out.count("ICCS not ready") == 2
+
+    def test_phase_of_the_command_is_checked(self, shell: Callable[[str], str]) -> None:
+        assert "ICCS ready" in shell("snapshot list --phase P\nexit\n")
+
+    def test_component_of_the_command_is_upper_cased(
+        self, shell: Callable[[str], str]
+    ) -> None:
+        assert "ICCS ready" in shell("snapshot list --phase P --component z\nexit\n")
+
+    def test_rejected_switch_keeps_the_phase(self, shell: Callable[[str], str]) -> None:
+        out = shell("phase switch P\nphase switch pp\nsnapshot list\nexit\n")
+        assert out.count("ICCS ready") == 1
+        assert out.count("ICCS not ready") == 1
+
+    def test_environment_restored_on_exit(
+        self, shell: Callable[[str], str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DEFAULT_PHASE", "pP")
+        shell("phase switch P Z\nexit\n")
+        assert os.environ.get("DEFAULT_PHASE") == "pP"
+        assert "DEFAULT_COMPONENT" not in os.environ
+        assert "DEFAULT_EVENT_ID" not in os.environ
 
 
 # ===========================================================================
@@ -168,3 +251,38 @@ class TestShellSubprocess:
 
         # We want to ensure there is only ONE error panel (no double errors)
         assert combined_output.count("Error") == 1
+
+
+# ===========================================================================
+# Phase switch arguments
+# ===========================================================================
+
+
+@pytest.mark.cli
+class TestParsePhaseSwitch:
+    @pytest.fixture(autouse=True)
+    def _phase(self, cli: Callable[[str | list[str]], None], event_id: str) -> None:
+        cli(f"phase add P Z --event-id {event_id}")
+
+    def test_no_arguments_clear_the_phase(self) -> None:
+        assert _parse_phase_switch([]) == (None, None)
+
+    def test_name_and_component(self) -> None:
+        assert _parse_phase_switch(["P"]) == ("P", None)
+        assert _parse_phase_switch([" P ", "z"]) == ("P", "Z")
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [["P", "Z", "X"], ["--help"], ["P", "-z"], [""]],
+        ids=["too-many", "option", "option-component", "blank"],
+    )
+    def test_usage(self, arguments: list[str]) -> None:
+        with pytest.raises(ValueError, match="Usage"):
+            _parse_phase_switch(arguments)
+
+    @pytest.mark.parametrize(
+        "arguments", [["pp"], ["P", "T"]], ids=["name", "component"]
+    )
+    def test_unknown_phase(self, arguments: list[str]) -> None:
+        with pytest.raises(ValueError, match="No phase"):
+            _parse_phase_switch(arguments)
