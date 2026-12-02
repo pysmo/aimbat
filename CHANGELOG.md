@@ -95,6 +95,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - Update stale `master` references to `main`
 - Migrate from uv/direnv to devenv
 - **(db)** [**breaking**] Reset migrations to one baseline
+- **(devenv)** Seed multi-phase events and phase picks
 
 ### 🔧 Refactoring
 
