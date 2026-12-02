@@ -17,6 +17,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - **(io)** Bound the waveform cache with an LRU cap
 - **(core,tui,utils)** Stop querying for rows nobody reads
 - **(models)** Let the database cascade deletes
+- **(core)** Load ICCS inputs once per build and run
 
 ### 🐛 Bug Fixes
 
