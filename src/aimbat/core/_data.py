@@ -128,15 +128,19 @@ def _same(a: float | None, b: float | None) -> bool:
     return math.isclose(a, b, rel_tol=_FLOAT32_EPS, abs_tol=_FLOAT32_EPS)
 
 
-def _stored_source(session: Session, filters: Sequence[Any]) -> str:
-    """Name a data source of a stored station or event, for messages."""
-    sourcename = session.exec(
-        select(AimbatDataSource.sourcename)
-        .join(AimbatSeismogram)
-        .where(*filters)
-        .limit(1)
-    ).first()
-    return sourcename if sourcename is not None else "an earlier import"
+def _stored_source(session: Session, filters: Sequence[Any]) -> Callable[[], str]:
+    """Return a function that names a data source of a stored station or event, for messages."""
+
+    def name() -> str:
+        sourcename = session.exec(
+            select(AimbatDataSource.sourcename)
+            .join(AimbatSeismogram)
+            .where(*filters)
+            .limit(1)
+        ).first()
+        return sourcename if sourcename is not None else "an earlier import"
+
+    return name
 
 
 def _refuse_moved(
@@ -145,14 +149,14 @@ def _refuse_moved(
     new: AimbatStation | AimbatEvent,
     stored: AimbatStation | AimbatEvent,
     sourcename: str,
-    stored_source: str,
+    stored_source: Callable[[], str],
 ) -> None:
-    """Refuse an event whose coordinates differ from the stored record."""
+    """Refuse a station or event whose coordinates differ from the stored record."""
     moved = _moved_fields(fields, new, stored)
     if moved:
         raise ValueError(
             f"{what} in {sourcename} differs from the one read from "
-            + f"{stored_source}: {moved}."
+            + f"{stored_source()}: {moved}."
         )
 
 
@@ -181,7 +185,10 @@ def _link_station(
 
 
 def _check_station_moved(
-    new: AimbatStation, stored: AimbatStation, sourcename: str, stored_source: str
+    new: AimbatStation,
+    stored: AimbatStation,
+    sourcename: str,
+    stored_source: Callable[[], str],
 ) -> None:
     """Refuse a station placed beyond `settings.station_coordinate_tolerance`.
 
@@ -198,10 +205,11 @@ def _check_station_moved(
         return
     label = f"Station {new.network}.{new.name}.{new.location}.{new.channel}"
     moved = _moved_fields(fields, new, stored)
+    source = stored_source()
     if (new.elevation is None) != (stored.elevation is None):
         raise ValueError(
             f"{label} in {sourcename} differs from the one read from "
-            + f"{stored_source}: {moved}."
+            + f"{source}: {moved}."
         )
     tolerance = settings.station_coordinate_tolerance
     horizontal = distance(new, stored)
@@ -213,11 +221,11 @@ def _check_station_moved(
     if max(horizontal, vertical) > tolerance:
         raise ValueError(
             f"{label} in {sourcename} is {gap} from the one read from "
-            + f"{stored_source}, beyond the tolerance of {tolerance:g} m: {moved}."
+            + f"{source}, beyond the tolerance of {tolerance:g} m: {moved}."
         )
     logger.info(
         f"{label} in {sourcename} is {gap} from the one read from "
-        + f"{stored_source}. Keeping the stored coordinates."
+        + f"{source}. Keeping the stored coordinates."
     )
 
 

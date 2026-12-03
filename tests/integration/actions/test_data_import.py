@@ -3,7 +3,7 @@
 import json
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -24,6 +24,7 @@ from testkit.fixtures import (
 from pysmo.classes import SAC
 
 from aimbat import actions, settings
+from aimbat.core import _data
 from aimbat.core._validity import Validity
 from aimbat.io import DataType
 from aimbat.models import (
@@ -247,6 +248,28 @@ class TestStationCoordinates:
         actions.add_data([first], DataType.SAC, engine=engine)
         with pytest.raises(ValueError, match="beyond the tolerance of 10 m"):
             actions.add_data([second], DataType.SAC, engine=engine)
+
+
+class TestStoredSource:
+    def test_not_looked_up_when_nothing_moved(
+        self,
+        engine: Engine,
+        tmp_path: Path,
+        fiji: list[Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A matching station or event does not look up its earlier data source."""
+
+        def unused(*_: object) -> Callable[[], str]:
+            def name() -> str:
+                raise AssertionError("The stored data source was looked up.")
+
+            return name
+
+        monkeypatch.setattr(_data, "_stored_source", unused)
+        sources = [*_station_pair(tmp_path), *fiji]
+        actions.add_data(sources, DataType.SAC, engine=engine)
+        assert count(engine, AimbatSeismogram) == len(sources)
 
 
 class TestRefusals:
