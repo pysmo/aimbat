@@ -118,6 +118,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - **(models)** Tag each parameter with what it affects
 - Language tweaks for Python 3.13
 - **(core)** Cache only the most recently used ICCS instance
+- Remove unused models and CLI parameters
 
 ### 🚀 New Features
 
