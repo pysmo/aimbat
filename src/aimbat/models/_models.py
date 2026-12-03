@@ -55,17 +55,6 @@ def phase_label(name: str, component: str) -> str:
     return f"{name} ({component})"
 
 
-class _AimbatDataSourceCreate(SQLModel):
-    """Input model for creating a new data source entry."""
-
-    sourcename: str = Field(
-        unique=True,
-    )
-    datatype: DataType = Field(
-        default=DataType.SAC,
-    )
-
-
 class AimbatDataSource(SQLModel, table=True):
     """Logical source identifier and format of the waveform of one seismogram."""
 
