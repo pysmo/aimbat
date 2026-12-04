@@ -192,10 +192,9 @@ changed since the snapshot was taken, the restored values computed from the old
 pick are shown as out of date. A member with a refined pick in the snapshot is
 not affected by a changed initial pick.
 
-A snapshot taken while quality values were out of date holds no values for
-them. Rolling back to it clears those values, and setting the same parameters
-again later does not bring them back. A new ICCS or MCCC run computes them
-afresh.
+A snapshot taken while quality values were out of date holds no values for them.
+Rolling back to it clears those values, and setting the same parameters again
+later does not bring them back. A new ICCS or MCCC run computes them afresh.
 
 ## Deleting a snapshot
 

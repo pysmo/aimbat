@@ -1,7 +1,7 @@
 """Integration tests for AIMBAT models backed by SAC files.
 
-Tests verify that SAC.station, SAC.event, and SAC.seismogram map correctly
-to AimbatStation, AimbatEvent, and AimbatSeismogram, and that the data
+Tests verify that SAC.sensor, SAC.event, and SAC.seismogram map correctly
+to AimbatSensor, AimbatEvent, and AimbatSeismogram, and that the data
 property reads/writes through to the file on disk.
 
 Note that in production we only ever read from the SAC file once to populate
@@ -29,7 +29,7 @@ from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
     AimbatSeismogram,
-    AimbatStation,
+    AimbatSensor,
 )
 
 
@@ -59,14 +59,19 @@ def _persist_sac(session: Session, sac_file: Path) -> AimbatSeismogram:
     session.add(event)
     session.flush()
 
-    station = AimbatStation.model_validate(sac.station)
-    session.add(station)
+    sensor = AimbatSensor.from_sensor(sac.sensor)
+    session.add(sensor)
     session.flush()
 
     seismogram = AimbatSeismogram.model_validate(
-        sac.seismogram,
-        update={"event": event, "station": station},
+        {
+            "begin_time": sac.seismogram.begin_time,
+            "delta": sac.seismogram.delta,
+            "channel_code": sac.channel.channel_code,
+        }
     )
+    seismogram.event = event
+    seismogram.sensor = sensor
     session.add(seismogram)
     session.flush()
 

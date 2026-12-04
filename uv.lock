@@ -2301,8 +2301,8 @@ wheels = [
 
 [[package]]
 name = "pysmo"
-version = "1.0.0.dev286+gad9930b3f"
-source = { git = "https://github.com/pysmo/pysmo?rev=main#ad9930b3ffb912c2f68cd2df16838c23ff74270d" }
+version = "1.0.0.dev309+gb617af976"
+source = { git = "https://github.com/pysmo/pysmo?rev=main#b617af97694027fef2fe647666e0c672af2c86b4" }
 dependencies = [
     { name = "annotated-types" },
     { name = "attrs" },

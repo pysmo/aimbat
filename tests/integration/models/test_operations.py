@@ -1,11 +1,19 @@
-"""The count properties of events, phases and snapshots."""
+"""The count properties of events, stations, sensors, phases and snapshots."""
 
 import pytest
 from project_db import first
+from sqlalchemy import Engine
 from sqlmodel import Session, select
 
 from aimbat.core._snapshot import create_snapshot
-from aimbat.models import AimbatEvent, AimbatPhase, AimbatPick
+from aimbat.models import (
+    AimbatEvent,
+    AimbatPhase,
+    AimbatPick,
+    AimbatSeismogram,
+    AimbatSensor,
+    AimbatStation,
+)
 
 
 @pytest.fixture
@@ -25,9 +33,33 @@ class TestEventCounts:
     ) -> None:
         event = _refreshed(loaded_session, event)
         assert event.seismogram_count == len(event.seismograms)
-        assert event.station_count == len({s.station_id for s in event.seismograms})
+        assert event.station_count == len({s.station.id for s in event.seismograms})
         assert event.phase_count == 1
         assert event.snapshot_count == 1
+
+
+class TestUpwardRelationships:
+    def test_channel_and_station_after_the_session_closes(
+        self, loaded_engine: Engine
+    ) -> None:
+        """The sensor and station are loaded with the seismogram."""
+        with Session(loaded_engine) as session:
+            seismogram = first(session, AimbatSeismogram)
+        assert str(seismogram.channel).count(".") == 3
+        assert seismogram.station.identity == seismogram.channel.sensor.station
+
+
+class TestStationAndSensorCounts:
+    def test_counts_match_the_seismograms(self, loaded_session: Session) -> None:
+        for station in loaded_session.exec(select(AimbatStation)).all():
+            seismograms = station.seismograms
+            assert station.sensor_count == len(station.sensors)
+            assert station.seismogram_count == len(seismograms)
+            assert station.event_count == len({s.event_id for s in seismograms})
+        for sensor in loaded_session.exec(select(AimbatSensor)).all():
+            seismograms = sensor.seismograms
+            assert sensor.seismogram_count == len(seismograms)
+            assert sensor.event_count == len({s.event_id for s in seismograms})
 
 
 class TestPhaseCounts:

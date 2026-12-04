@@ -71,7 +71,7 @@ from aimbat.io import (
     supports_event_creation,
     supports_pick_records_reading,
     supports_seismogram_creation,
-    supports_station_creation,
+    supports_sensor_creation,
 )
 from aimbat.logger import logger
 from aimbat.models import (
@@ -669,6 +669,9 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
     def _view_seismograms(self, tab: str, item_id: str) -> None:
         """Suspend the TUI and show a matplotlib plot of seismograms for an event or station.
 
+        A station's plot shows the component of the current phase, or every
+        component when no phase is selected.
+
         Args:
             tab: Tab the row belongs to; determines whether `item_id`
                 refers to an event or a station.
@@ -686,7 +689,12 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
                     station = session.get(AimbatStation, item_uuid)
                     if station is None:
                         return
-                    plot_seismograms(station, return_fig=False)
+                    component = (
+                        self._current_phase[1]
+                        if self._current_phase is not None
+                        else None
+                    )
+                    plot_seismograms(station, return_fig=False, component=component)
         except KeyboardInterrupt:
             pass
         except Exception as exc:
@@ -792,7 +800,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         """
         messages = {
             "project-events": "Delete this event and all its data?",
-            "project-stations": "Delete this station and all its seismograms?",
+            "project-stations": "Delete this station with its sensors and seismograms?",
             "tab-seismograms": "Delete this seismogram?",
             "tab-snapshots": "Delete this snapshot?",
         }
@@ -956,7 +964,7 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
         data_types = [
             (dt.value, dt.name.replace("_", " "))
             for dt in DataType
-            if supports_station_creation(dt)
+            if supports_sensor_creation(dt)
             or supports_event_creation(dt)
             or supports_seismogram_creation(dt)
             or supports_pick_records_reading(dt)

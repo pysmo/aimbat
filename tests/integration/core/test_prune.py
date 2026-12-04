@@ -28,6 +28,7 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramParametersSnapshot,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
 )
@@ -82,13 +83,13 @@ class TestPruneProject:
         """The returned report's relationships are not detached."""
         event = first(loaded_session, AimbatEvent)
         seismogram = event.seismograms[0]
-        station_name = seismogram.station.name
+        channel = seismogram.channel
         _unlink_seismogram_source(loaded_session, seismogram)
 
         report = prune_project(loaded_session, "all")
 
         assert report.pruned
-        assert report.orphan_seismograms[0].station.name == station_name
+        assert report.orphan_seismograms[0].channel == channel
         assert report.orphan_seismograms[0].event.id == event.id
 
     def test_frozen_snapshot_rows_survive_prune(self, loaded_session: Session) -> None:
@@ -140,10 +141,116 @@ class TestPruneProject:
             if path.exists():
                 path.unlink()
 
+        sensor_ids = {s.id for s in station.sensors}
+
         report = prune_project(loaded_session, "all", prune_empty_stations=True)
 
         assert station_id in {s.id for s in report.emptied_stations}
+        assert sensor_ids <= {s.id for s in report.emptied_sensors}
         assert loaded_session.get(AimbatStation, station_id) is None
+        for sensor_id in sensor_ids:
+            assert loaded_session.get(AimbatSensor, sensor_id) is None
+
+    def test_emptied_sensor_is_removed_and_its_station_kept(
+        self, loaded_session: Session
+    ) -> None:
+        sensor = first(loaded_session, AimbatSensor)
+        sensor_id, station_id = sensor.id, sensor.station_id
+        doomed = list(sensor.seismograms)
+        kept = next(
+            s
+            for s in loaded_session.exec(select(AimbatSeismogram)).all()
+            if s.sensor_id != sensor_id
+        )
+        other = AimbatSensor.model_validate(
+            {
+                "station_id": station_id,
+                "location_code": "99",
+                "latitude": sensor.latitude,
+                "longitude": sensor.longitude,
+            }
+        )
+        loaded_session.add(other)
+        kept.sensor = other
+        loaded_session.flush()
+        for each in doomed:
+            _unlink_seismogram_source(loaded_session, each)
+
+        report = prune_project(loaded_session, "all", prune_empty_stations=True)
+
+        assert [s.id for s in report.emptied_sensors] == [sensor_id]
+        assert not report.emptied_stations
+        assert loaded_session.get(AimbatSensor, sensor_id) is None
+        assert loaded_session.get(AimbatStation, station_id) is not None
+
+    def test_sensor_without_seismograms_of_an_emptied_station_is_counted(
+        self, loaded_session: Session
+    ) -> None:
+        """The station's cascade deletes it, so the report names it."""
+        sensor = first(loaded_session, AimbatSensor)
+        station_id = sensor.station_id
+        idle = AimbatSensor.model_validate(
+            {
+                "station_id": station_id,
+                "location_code": "99",
+                "latitude": sensor.latitude,
+                "longitude": sensor.longitude,
+            }
+        )
+        loaded_session.add(idle)
+        loaded_session.flush()
+        idle_id = idle.id
+        station = loaded_session.get_one(AimbatStation, station_id)
+        for seismogram in list(station.seismograms):
+            _unlink_seismogram_source(loaded_session, seismogram)
+
+        report = prune_project(loaded_session, "all", prune_empty_stations=True)
+
+        assert idle_id in {s.id for s in report.emptied_sensors}
+        assert {s.id for s in report.emptied_sensors} >= {s.id for s in station.sensors}
+        assert loaded_session.get(AimbatSensor, idle_id) is None
+
+    def test_stale_station_collection_is_reloaded(
+        self, loaded_session: Session
+    ) -> None:
+        """A seismogram moved to a station after its collection was loaded counts."""
+        sensor = first(loaded_session, AimbatSensor)
+        station = sensor.station
+        assert station.seismograms  # loads the view-only collection
+        doomed = list(station.seismograms)
+        newcomer = next(
+            s
+            for s in loaded_session.exec(select(AimbatSeismogram)).all()
+            if s.station.id != station.id
+        )
+        other = AimbatSensor.model_validate(
+            {
+                "station_id": station.id,
+                "location_code": "99",
+                "latitude": sensor.latitude,
+                "longitude": sensor.longitude,
+            }
+        )
+        loaded_session.add(other)
+        newcomer.sensor = other
+        loaded_session.flush()
+        for seismogram in doomed:
+            _unlink_seismogram_source(loaded_session, seismogram)
+
+        report = prune_project(loaded_session, "all", prune_empty_stations=True)
+
+        assert station.id not in {s.id for s in report.emptied_stations}
+
+    def test_emptied_sensor_kept_without_flag(self, loaded_session: Session) -> None:
+        sensor = first(loaded_session, AimbatSensor)
+        sensor_id = sensor.id
+        for seismogram in list(sensor.seismograms):
+            _unlink_seismogram_source(loaded_session, seismogram)
+
+        report = prune_project(loaded_session, "all")
+
+        assert sensor_id in {s.id for s in report.emptied_sensors}
+        assert loaded_session.get(AimbatSensor, sensor_id) is not None
 
     def test_emptied_event_kept_without_flag(self, loaded_session: Session) -> None:
         event = first(loaded_session, AimbatEvent)
@@ -202,7 +309,7 @@ class TestPruneProject:
     ) -> None:
         seismogram = first(loaded_session, AimbatEvent).seismograms[0]
         save_note(loaded_session, "seismogram", seismogram.id, "seismogram")
-        save_note(loaded_session, "station", seismogram.station_id, "station")
+        save_note(loaded_session, "station", seismogram.station.id, "station")
         save_note(loaded_session, "event", seismogram.event_id, "event")
         for each in loaded_session.exec(select(AimbatSeismogram)).all():
             _unlink_seismogram_source(loaded_session, each)

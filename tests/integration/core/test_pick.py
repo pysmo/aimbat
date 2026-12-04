@@ -33,27 +33,25 @@ def test_dump_by_event(loaded_session: Session) -> None:
     assert len(dump_pick_table(loaded_session)) > len(expected)
 
 
-def test_read_model_names_the_station(loaded_session: Session) -> None:
+def test_read_model_names_the_channel(loaded_session: Session) -> None:
     rows = dump_pick_table(loaded_session, from_read_model=True)
     pick = loaded_session.get_one(AimbatPick, UUID(rows[0]["id"]))
-    station = pick.seismogram.station
-    assert rows[0]["name"] == f"{station.network}.{station.name}"
-    assert rows[0]["channel"] == station.channel
+    assert rows[0]["channel"] == str(pick.seismogram.channel)
     assert rows[0]["phase_name"] == pick.phase_name
     assert rows[0]["seismogram_id"] == str(pick.seismogram_id)
 
 
-def test_sorted_by_station_channel_phase_and_time(loaded_session: Session) -> None:
+def test_sorted_by_channel_phase_and_time(loaded_session: Session) -> None:
     keys = []
     for row in dump_pick_table(loaded_session):
         pick = loaded_session.get_one(AimbatPick, UUID(row["id"]))
-        station = pick.seismogram.station
+        channel = pick.seismogram.channel
         keys.append(
             (
-                station.network,
-                station.name,
-                station.location,
-                station.channel,
+                channel.sensor.station.network_code,
+                channel.sensor.station.station_code,
+                channel.sensor.location_code,
+                channel.channel_code,
                 pick.phase_name,
                 pick.time,
             )
@@ -100,9 +98,9 @@ def _summary(
 class TestPickSummary:
     def test_counts_per_phase_name_and_component(self, loaded_session: Session) -> None:
         seismograms = loaded_session.exec(select(AimbatSeismogram)).all()
-        on_component = Counter((s.event_id, s.station.component) for s in seismograms)
+        on_component = Counter((s.event_id, s.component) for s in seismograms)
         picked = Counter(
-            (s.event_id, p.phase_name, s.station.component)
+            (s.event_id, p.phase_name, s.component)
             for s in seismograms
             for p in s.picks
         )
@@ -114,7 +112,7 @@ class TestPickSummary:
     def test_a_deleted_pick_lowers_the_count(self, loaded_session: Session) -> None:
         pick = first(loaded_session, AimbatPick)
         seismogram = pick.seismogram
-        key = (seismogram.event_id, pick.phase_name, seismogram.station.component)
+        key = (seismogram.event_id, pick.phase_name, seismogram.component)
         picked, total = _summary(loaded_session)[key]
 
         delete_pick(loaded_session, pick.id)

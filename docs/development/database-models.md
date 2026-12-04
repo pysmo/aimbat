@@ -6,29 +6,35 @@ This page describes how the tables relate to one another. All primary keys are
 UUIDs.
 
 The models hold three kinds of record. Observations come from the data sources:
-events, stations, seismograms and their initial picks. A phase is a processing
-decision, created explicitly and never by an import. Processing state belongs to
-a phase. It consists of the parameters and quality of the phase, and the
-parameters and quality of each of its members.
+events, stations, sensors, seismograms and their initial picks. A phase is a
+processing decision, created explicitly and never by an import. Processing state
+belongs to a phase. It consists of the parameters and quality of the phase, and
+the parameters and quality of each of its members.
 
 ## Observations
 
 ```mermaid
 erDiagram
-    AimbatStation ||--o{ AimbatSeismogram : "records"
+    AimbatStation ||--o{ AimbatSensor : "has"
+    AimbatSensor ||--o{ AimbatSeismogram : "records"
     AimbatEvent ||--o{ AimbatSeismogram : "has"
     AimbatSeismogram ||--|| AimbatDataSource : "read from"
     AimbatSeismogram ||--o{ AimbatPick : "has"
 ```
 
 - An event is identified by its origin time, which is unique within a project.
-- A station holds one channel and is unique on
-    `(network, name, location,   channel)`. The component of a seismogram is the
-    last character of its channel code.
-- A seismogram belongs to exactly one event and one station, unique on
-    `(event_id, station_id)`. Its event and station never change. A project
-    holds at most one seismogram per event, network, station name and component,
-    which import enforces.
+- A station is unique on `(network_code, station_code)` and satisfies pysmo's
+    [`Station`][pysmo.Station] protocol. Its location is nominal, taken from the
+    first data source that names it.
+- A sensor is unique on `(station_id, location_code)` and satisfies pysmo's
+    [`Sensor`][pysmo.Sensor] protocol. It holds its own location, elevation and
+    depth.
+- A channel is not a table. A seismogram holds its `channel_code`, and its
+    component is the last character of that code.
+- A seismogram belongs to exactly one event and one sensor, unique on
+    `(sensor_id, event_id, channel_code)`. Its event, sensor and channel never
+    change. A project holds at most one seismogram per event, station and
+    component, which import enforces.
 - `AimbatDataSource` records where the waveform of a seismogram is stored and in
     which format. A data source is used by one seismogram only.
 - `AimbatPick` is an initial pick: a time with a phase name, unique on
@@ -69,8 +75,8 @@ erDiagram
     inputs the values were computed from, and `mccc_members`, the members that
     took part in the MCCC run. `mccc_refused` records the members whose pick
     MCCC left unrefined. A stored value is reported only while its fingerprint
-    matches the current inputs, and the MCCC results of a member only if it
-    took part in the run. See [Quality validity](quality-validity.md).
+    matches the current inputs, and the MCCC results of a member only if it took
+    part in the run. See [Quality validity](quality-validity.md).
 
 The meaning of each parameter is described in
 [Parameters](../usage/parameters.md).
@@ -123,7 +129,8 @@ erDiagram
 Deletes cascade down the ownership tree:
 
 - Deleting an event removes its seismograms, phases, snapshots and notes.
-- Deleting a station removes its seismograms.
+- Deleting a station removes its sensors and their seismograms.
+- Deleting a sensor removes its seismograms. Its station stays.
 - Deleting a seismogram removes its data source, initial picks, its parameters
     and quality in every phase, and its note. Frozen snapshot copies stay.
 - Deleting a phase removes its parameters, quality, the parameters and quality

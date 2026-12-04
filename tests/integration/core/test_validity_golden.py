@@ -28,6 +28,7 @@ from aimbat.models import (
     AimbatPick,
     AimbatSeismogram,
     AimbatSeismogramParameters,
+    AimbatSensor,
     AimbatStation,
 )
 
@@ -154,16 +155,24 @@ def _store_golden_phase(session: Session) -> None:
     ):
         station = AimbatStation.model_validate(
             {
-                "name": name,
-                "network": "NW",
-                "location": "00",
-                "channel": "BHZ",
+                "network_code": "NW",
+                "station_code": name,
                 "latitude": 10.0,
                 "longitude": 20.0,
                 "elevation": 30.0,
             }
         )
         session.add(station)
+        sensor = AimbatSensor.model_validate(
+            {
+                "station_id": station.id,
+                "location_code": "00",
+                "latitude": 10.0,
+                "longitude": 20.0,
+                "elevation": 30.0,
+            }
+        )
+        session.add(sensor)
         session.add(
             AimbatSeismogram.model_validate(
                 {
@@ -171,7 +180,8 @@ def _store_golden_phase(session: Session) -> None:
                     "begin_time": Timestamp("2011-03-11T05:50:00Z"),
                     "delta": Timedelta(seconds=0.05),
                     "event_id": _EVENT_ID,
-                    "station_id": station.id,
+                    "sensor_id": sensor.id,
+                    "channel_code": "BHZ",
                 }
             )
         )

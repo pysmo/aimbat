@@ -13,10 +13,8 @@ from aimbat.models import AimbatEvent, AimbatNote, AimbatStation
 
 def _make_station(session: Session) -> AimbatStation:
     sta = AimbatStation(
-        name="AAK",
-        network="II",
-        location="00",
-        channel="BHZ",
+        network_code="II",
+        station_code="AAK",
         latitude=42.63,
         longitude=74.49,
     )

@@ -307,7 +307,6 @@ def _read_values(source: str, context: _Context) -> list[str]:
         AimbatPhase,
         AimbatPick,
         AimbatSeismogram,
-        AimbatStation,
     )
 
     with Session(engine) as session:
@@ -318,7 +317,7 @@ def _read_values(source: str, context: _Context) -> list[str]:
             if seismogram_id is not None:
                 seismogram = session.get_one(AimbatSeismogram, seismogram_id)
                 event_id = seismogram.event_id
-                component = seismogram.station.component
+                component = seismogram.component
 
         if source in ("phase_names", "seismogram_phases", "phase_components"):
             statement = select(AimbatPhase)
@@ -348,10 +347,12 @@ def _read_values(source: str, context: _Context) -> list[str]:
             return sorted(set(session.exec(picks).all()))
 
         if source == "seismogram_components":
-            channels = select(AimbatStation.channel).join(AimbatSeismogram)
+            components = select(AimbatSeismogram.component).distinct()
             if event_id is not None:
-                channels = channels.where(col(AimbatSeismogram.event_id) == event_id)
-            return sorted({channel[-1] for channel in session.exec(channels).all()})
+                components = components.where(
+                    col(AimbatSeismogram.event_id) == event_id
+                )
+            return sorted(session.exec(components).all())
 
     raise ValueError(f"Unknown source of values: {source}.")
 

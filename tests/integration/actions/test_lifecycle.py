@@ -157,14 +157,9 @@ class TestDeleteStationAndEvent:
         self, loaded_engine: Engine, phases: list[uuid.UUID], victim: uuid.UUID
     ) -> None:
         with Session(loaded_engine) as session:
-            station_id = session.get_one(AimbatSeismogram, victim).station_id
-            doomed = list(
-                session.exec(
-                    select(AimbatSeismogram.id).where(
-                        AimbatSeismogram.station_id == station_id
-                    )
-                ).all()
-            )
+            station = session.get_one(AimbatSeismogram, victim).station
+            station_id = station.id
+            doomed = [s.id for s in station.seismograms]
         seismograms = count(loaded_engine, AimbatSeismogram)
 
         actions.delete_stations([station_id])

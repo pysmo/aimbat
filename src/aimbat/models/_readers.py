@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         AimbatSeismogramParameters,
         AimbatSeismogramParametersSnapshot,
         AimbatSeismogramQualitySnapshot,
+        AimbatSensor,
         AimbatSnapshot,
         AimbatStation,
     )
@@ -51,6 +52,7 @@ __all__ = [
     "AimbatPickSummary",
     "AimbatSeismogramParametersRead",
     "AimbatSeismogramRead",
+    "AimbatSensorRead",
     "AimbatSnapshotRead",
     "AimbatStationRead",
     "SeismogramQualityStats",
@@ -60,10 +62,6 @@ __all__ = [
 
 _ID_COLUMN = RichColSpec(style="yellow", no_wrap=True, highlight=False)
 _FK_COLUMN = RichColSpec(style="magenta", no_wrap=True, highlight=False)
-
-
-def _station_name(station: "AimbatStation") -> str:
-    return (f"{station.network}." if station.network else "") + station.name
 
 
 class SeismogramQualityStats(BaseModel):
@@ -440,20 +438,22 @@ class AimbatStationRead(BaseModel):
             ),  # type: ignore[dict-item]
         },
     )
-    network: str = Field(title="Network", description="Station network code")
-    name: str = Field(title="Name", description="Station name")
-    location: str = Field(title="Location", description="Station location code")
-    channel: str = Field(title="Channel", description="Station channel code")
+    network_code: str = Field(title="Network", description="SEED network code")
+    station_code: str = Field(title="Station", description="SEED station code")
     latitude: float = Field(title="Latitude", description="Station latitude")
     longitude: float = Field(title="Longitude", description="Station longitude")
     elevation: float | None = Field(
         default=None,
         title="Elevation",
-        description="Station elevation",
+        description="Elevation of the local ground surface at the station",
         json_schema_extra={
             "tui": TuiColSpec(formatter=lambda x: str(int(x))),  # type: ignore[dict-item]
             "rich": RichColSpec(formatter=lambda x: str(int(x))),  # type: ignore[dict-item]
         },
+    )
+    sensor_count: int = Field(
+        title="Sensor count",
+        description="Number of sensors of this station",
     )
     seismogram_count: int = Field(
         title="Seismogram count",
@@ -483,11 +483,112 @@ class AimbatStationRead(BaseModel):
 
         data.update(
             {
+                "sensor_count": station.sensor_count or 0,
                 "seismogram_count": station.seismogram_count or 0,
                 "event_count": station.event_count or 0,
             }
         )
         return cls(**data)
+
+
+class AimbatSensorRead(BaseModel):
+    """Read model for AimbatSensor including computed counts."""
+
+    model_config = ConfigDict(
+        frozen=True, alias_generator=to_camel, populate_by_name=True
+    )
+
+    id: UUID = Field(
+        title="ID",
+        description="Unique identifier for the sensor",
+        json_schema_extra={"rich": _ID_COLUMN},  # type: ignore[dict-item]
+    )
+    short_id: str | None = Field(
+        default=None,
+        title="Short ID",
+        description="Shortened unique identifier",
+        json_schema_extra={
+            "rich": RichColSpec(
+                display_title="ID", style="yellow", no_wrap=True, highlight=False
+            ),  # type: ignore[dict-item]
+        },
+    )
+    sensor: str = Field(
+        title="Sensor", description="Label of the sensor, such as IU.ANMO.00"
+    )
+    latitude: float = Field(title="Latitude", description="Sensor latitude")
+    longitude: float = Field(title="Longitude", description="Sensor longitude")
+    elevation: float | None = Field(
+        default=None,
+        title="Elevation",
+        description="Elevation of the sensor itself",
+        json_schema_extra={
+            "rich": RichColSpec(formatter=lambda x: str(int(x))),  # type: ignore[dict-item]
+        },
+    )
+    depth: float | None = Field(
+        default=None,
+        title="Depth",
+        description="Depth of the sensor below the local ground surface",
+    )
+    seismogram_count: int = Field(
+        title="Seismogram count",
+        description="Number of seismograms recorded by this sensor",
+    )
+    event_count: int = Field(
+        title="Event count",
+        description="Number of events recorded by this sensor",
+    )
+    station_id: UUID = Field(
+        title="Station ID",
+        description="ID of the sensor's station.",
+        json_schema_extra={"rich": _FK_COLUMN},  # type: ignore[dict-item]
+    )
+    short_station_id: str | None = Field(
+        default=None,
+        title="Short Station ID",
+        description="Shortened unique identifier of the sensor's station.",
+        json_schema_extra={
+            "rich": RichColSpec(
+                display_title="Station ID",
+                style="magenta",
+                no_wrap=True,
+                highlight=False,
+            ),  # type: ignore[dict-item]
+        },
+    )
+
+    @classmethod
+    def from_sensor(
+        cls, sensor: "AimbatSensor", session: "Session | None" = None
+    ) -> Self:
+        """Create an AimbatSensorRead from an AimbatSensor ORM instance.
+
+        Args:
+            sensor: The sensor.
+            session: Session for the short IDs.
+        """
+        short_id = None
+        short_station_id = None
+        if session is not None:
+            from aimbat.utils import uuid_shortener
+
+            short_id = uuid_shortener(session, sensor)
+            short_station_id = uuid_shortener(session, sensor.station)
+
+        return cls(
+            id=sensor.id,
+            short_id=short_id,
+            sensor=str(sensor.identity),
+            latitude=sensor.latitude,
+            longitude=sensor.longitude,
+            elevation=sensor.elevation,
+            depth=sensor.depth,
+            seismogram_count=sensor.seismogram_count or 0,
+            event_count=sensor.event_count or 0,
+            station_id=sensor.station_id,
+            short_station_id=short_station_id,
+        )
 
 
 class AimbatSeismogramRead(BaseModel):
@@ -515,8 +616,9 @@ class AimbatSeismogramRead(BaseModel):
             ),  # type: ignore[dict-item]
         },
     )
-    name: str = Field(title="Name", description="Station network and name.")
-    channel: str = Field(title="Channel", description="Channel code.")
+    channel: str = Field(
+        title="Channel", description="Label of the channel, such as IU.ANMO.00.BHZ."
+    )
     begin_time: PydanticTimestamp = Field(
         title="Begin time",
         description="Start time of the seismogram.",
@@ -552,8 +654,7 @@ class AimbatSeismogramRead(BaseModel):
         """Create an AimbatSeismogramRead from an AimbatSeismogram ORM instance.
 
         Warning:
-            `seismogram.station` and `seismogram.picks` should be loaded before
-            calling.
+            `seismogram.picks` should be loaded before calling.
 
         Args:
             seismogram: The seismogram.
@@ -570,8 +671,7 @@ class AimbatSeismogramRead(BaseModel):
         return cls(
             id=seismogram.id,
             short_id=short_id,
-            name=_station_name(seismogram.station),
-            channel=seismogram.station.channel,
+            channel=str(seismogram.channel),
             begin_time=seismogram.begin_time,
             picks=", ".join(sorted(p.phase_name for p in seismogram.picks)),
             event_id=seismogram.event_id,
@@ -580,7 +680,7 @@ class AimbatSeismogramRead(BaseModel):
 
 
 class AimbatPickRead(BaseModel):
-    """Read model for AimbatPick, with the station of its seismogram."""
+    """Read model for AimbatPick, with the channel of its seismogram."""
 
     model_config = ConfigDict(
         frozen=True,
@@ -611,8 +711,9 @@ class AimbatPickRead(BaseModel):
             "rich": RichColSpec(formatter=fmt_timestamp),  # type: ignore[dict-item]
         },
     )
-    name: str = Field(title="Name", description="Station network and name.")
-    channel: str = Field(title="Channel", description="Channel code.")
+    channel: str = Field(
+        title="Channel", description="Label of the channel, such as IU.ANMO.00.BHZ."
+    )
     seismogram_id: UUID = Field(
         title="Seismogram ID",
         description="ID of the seismogram picked.",
@@ -648,14 +749,12 @@ class AimbatPickRead(BaseModel):
             short_id = uuid_shortener(session, pick)
             short_seismogram_id = uuid_shortener(session, pick.seismogram)
 
-        station = pick.seismogram.station
         return cls(
             id=pick.id,
             short_id=short_id,
             phase_name=pick.phase_name,
             time=pick.time,
-            name=_station_name(station),
-            channel=station.channel,
+            channel=str(pick.seismogram.channel),
             seismogram_id=pick.seismogram_id,
             short_seismogram_id=short_seismogram_id,
         )
@@ -729,8 +828,9 @@ class AimbatSeismogramParametersRead(BaseModel):
             ),  # type: ignore[dict-item]
         },
     )
-    name: str = Field(title="Name", description="Station network and name.")
-    channel: str = Field(title="Channel", description="Channel code.")
+    channel: str = Field(
+        title="Channel", description="Label of the channel, such as IU.ANMO.00.BHZ."
+    )
     initial_pick: PydanticTimestamp | None = Field(
         title="Initial pick",
         description="Initial pick of the phase, or `None` if the member has none.",
@@ -803,7 +903,7 @@ class AimbatSeismogramParametersRead(BaseModel):
         """Create a read model from one member's seismogram parameters.
 
         Warning:
-            `parameters.seismogram.station`, `parameters.phase.event` and
+            `parameters.seismogram`, `parameters.phase.event` and
             `parameters.quality` should be loaded before calling.
 
         Args:
@@ -832,8 +932,7 @@ class AimbatSeismogramParametersRead(BaseModel):
         return cls(
             seismogram_id=seismogram.id,
             short_seismogram_id=short_seismogram_id,
-            name=_station_name(seismogram.station),
-            channel=seismogram.station.channel,
+            channel=str(seismogram.channel),
             initial_pick=initial_pick,
             select=parameters.select,
             flip=parameters.flip,
@@ -997,8 +1096,26 @@ class SnapshotSeismogramResult(BaseModel):
         title="Seismogram ID",
         json_schema_extra={"rich": _ID_COLUMN},  # type: ignore[dict-item]
     )
-    name: str = Field(title="Name", description="Station network and name.")
-    channel: str = Field(title="Channel", description="Station channel code.")
+    network_code: str | None = Field(
+        default=None,
+        title="Network",
+        description="SEED network code, or `None` if the seismogram was deleted.",
+    )
+    station_code: str | None = Field(
+        default=None,
+        title="Station",
+        description="SEED station code, or `None` if the seismogram was deleted.",
+    )
+    location_code: str | None = Field(
+        default=None,
+        title="Location",
+        description="SEED location code, or `None` if the seismogram was deleted.",
+    )
+    channel_code: str | None = Field(
+        default=None,
+        title="Channel",
+        description="SEED channel code, or `None` if the seismogram was deleted.",
+    )
     select: bool = Field(
         title="Select",
         description="Whether this member was selected at snapshot time.",
@@ -1047,10 +1164,6 @@ class SnapshotSeismogramResult(BaseModel):
     ) -> "SnapshotSeismogramResult":
         """Build a result record from pre-loaded snapshot records.
 
-        Warning:
-            `live_seismogram.station` must be loaded before calling (e.g. via
-            `selectinload`) when `live_seismogram` is not `None`.
-
         Args:
             param_snap: Frozen parameters of the member.
             quality_snap: Frozen quality of the member, if any.
@@ -1060,16 +1173,18 @@ class SnapshotSeismogramResult(BaseModel):
         Returns:
             Assembled result record.
         """
+        codes: dict[str, str] = {}
         if live_seismogram is not None:
-            name = _station_name(live_seismogram.station)
-            channel = live_seismogram.station.channel
-        else:
-            name = "(deleted)"
-            channel = ""
+            channel = live_seismogram.channel
+            codes = {
+                "network_code": channel.sensor.station.network_code,
+                "station_code": channel.sensor.station.station_code,
+                "location_code": channel.sensor.location_code,
+                "channel_code": channel.channel_code,
+            }
         return cls(
             seismogram_id=param_snap.seismogram_id,
-            name=name,
-            channel=channel,
+            **codes,
             select=param_snap.select,
             flip=param_snap.flip,
             refined_pick=param_snap.refined_pick,

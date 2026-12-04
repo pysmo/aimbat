@@ -24,10 +24,10 @@ def describe_records(
 ) -> Iterator[tuple[UUID, str, str]]:
     """Yield each record's ID, short ID and a one-line description.
 
-    Events are described by their time, stations as `NET.STA`, seismograms by
-    station and event time, initial picks by channel and phase name, phases by
-    name and component, and snapshots by time and comment. Other records get
-    an empty description.
+    Events are described by their time, stations and sensors by their labels
+    (`IU.ANMO`, `IU.ANMO.00`), seismograms by channel and event time, initial
+    picks by channel and phase name, phases by name and component, and
+    snapshots by time and comment. Other records get an empty description.
 
     Args:
         session: Database session.
@@ -44,6 +44,7 @@ def describe_records(
         AimbatPhase,
         AimbatPick,
         AimbatSeismogram,
+        AimbatSensor,
         AimbatSnapshot,
         AimbatStation,
         phase_label,
@@ -58,6 +59,13 @@ def describe_records(
             return statement
         return statement.where(id_prefix_filter(model_class, id_prefix))
 
+    by_channel = (
+        col(AimbatStation.network_code),
+        col(AimbatStation.station_code),
+        col(AimbatSensor.location_code),
+        col(AimbatSeismogram.channel_code),
+    )
+
     if model_class is AimbatEvent:
         events = matching(select(AimbatEvent).order_by(col(AimbatEvent.time)))
         for event in session.exec(events):
@@ -65,42 +73,43 @@ def describe_records(
     elif model_class is AimbatStation:
         stations = matching(
             select(AimbatStation).order_by(
-                col(AimbatStation.network), col(AimbatStation.name)
+                col(AimbatStation.network_code), col(AimbatStation.station_code)
             )
         )
         for station in session.exec(stations):
-            yield station.id, short(station), f"{station.network}.{station.name}"
+            yield station.id, short(station), str(station.identity)
+    elif model_class is AimbatSensor:
+        sensors = matching(
+            select(AimbatSensor).join(AimbatStation).order_by(*by_channel[:3])
+        )
+        for sensor in session.exec(sensors):
+            yield sensor.id, short(sensor), str(sensor.identity)
     elif model_class is AimbatSeismogram:
         seismograms = matching(
-            select(AimbatSeismogram, AimbatStation, AimbatEvent)
+            select(AimbatSeismogram, AimbatEvent)
+            .join(AimbatSensor)
             .join(AimbatStation)
             .join(AimbatEvent)
-            .order_by(col(AimbatStation.network), col(AimbatStation.name))
+            .order_by(*by_channel)
         )
         if event_id is not None:
             seismograms = seismograms.where(AimbatSeismogram.event_id == event_id)
-        for seismogram, station, event in session.exec(seismograms):
-            meta = f"{station.network}.{station.name} {event.time:{_TIME_FORMAT}}"
+        for seismogram, event in session.exec(seismograms):
+            meta = f"{seismogram.channel} {event.time:{_TIME_FORMAT}}"
             yield seismogram.id, short(seismogram), meta
     elif model_class is AimbatPick:
         picks = matching(
-            select(AimbatPick, AimbatStation)
+            select(AimbatPick, AimbatSeismogram)
             .select_from(AimbatPick)
             .join(AimbatSeismogram)
+            .join(AimbatSensor)
             .join(AimbatStation)
-            .order_by(
-                col(AimbatStation.network),
-                col(AimbatStation.name),
-                col(AimbatPick.phase_name),
-            )
+            .order_by(*by_channel, col(AimbatPick.phase_name))
         )
         if event_id is not None:
             picks = picks.where(AimbatSeismogram.event_id == event_id)
-        for pick, station in session.exec(picks):
-            meta = (
-                f"{station.network}.{station.name}.{station.channel} {pick.phase_name}"
-            )
-            yield pick.id, short(pick), meta
+        for pick, seismogram in session.exec(picks):
+            yield pick.id, short(pick), f"{seismogram.channel} {pick.phase_name}"
     elif model_class is AimbatPhase:
         phases = matching(
             select(AimbatPhase).order_by(

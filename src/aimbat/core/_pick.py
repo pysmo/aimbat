@@ -15,6 +15,7 @@ from aimbat.models import (
     AimbatPickRead,
     AimbatPickSummary,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatStation,
 )
 from aimbat.utils import check_field_name_flags, dump_models
@@ -58,7 +59,7 @@ def dump_pick_table(
 ) -> list[dict[str, Any]]:
     """Create a JSON serialisable list of dicts from the AimbatPick table data.
 
-    Picks are sorted by station, channel, phase name and time.
+    Picks are sorted by channel, phase name and time.
 
     Args:
         session: Database session.
@@ -80,12 +81,13 @@ def dump_pick_table(
     statement = (
         select(AimbatPick)
         .join(AimbatSeismogram)
+        .join(AimbatSensor)
         .join(AimbatStation)
         .order_by(
-            col(AimbatStation.network),
-            col(AimbatStation.name),
-            col(AimbatStation.location),
-            col(AimbatStation.channel),
+            col(AimbatStation.network_code),
+            col(AimbatStation.station_code),
+            col(AimbatSensor.location_code),
+            col(AimbatSeismogram.channel_code),
             col(AimbatPick.phase_name),
             col(AimbatPick.time),
         )
@@ -94,9 +96,7 @@ def dump_pick_table(
         statement = statement.where(AimbatSeismogram.event_id == event_id)
     if from_read_model:
         statement = statement.options(
-            selectinload(AimbatPick.seismogram).selectinload(  # type: ignore[arg-type]
-                AimbatSeismogram.station  # type: ignore[arg-type]
-            )
+            selectinload(AimbatPick.seismogram)  # type: ignore[arg-type]
         )
 
     picks = session.exec(statement).all()
@@ -144,10 +144,7 @@ def dump_pick_summary(
         select(AimbatSeismogram)
         .join(AimbatEvent)
         .order_by(col(AimbatEvent.time))
-        .options(
-            selectinload(AimbatSeismogram.station),  # type: ignore[arg-type]
-            selectinload(AimbatSeismogram.picks),  # type: ignore[arg-type]
-        )
+        .options(selectinload(AimbatSeismogram.picks))  # type: ignore[arg-type]
     )
     if event_id is not None:
         statement = statement.where(AimbatSeismogram.event_id == event_id)
@@ -157,7 +154,7 @@ def dump_pick_summary(
     picked: Counter[tuple[UUID, str, str]] = Counter()
     for seismogram in session.exec(statement).all():
         events.setdefault(seismogram.event_id, seismogram.event)
-        component = seismogram.station.component
+        component = seismogram.component
         on_component[seismogram.event_id, component] += 1
         for pick in seismogram.picks:
             picked[seismogram.event_id, pick.phase_name, component] += 1

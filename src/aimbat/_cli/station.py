@@ -3,7 +3,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from cyclopts import App
+from cyclopts import App, Parameter
 
 from aimbat.models import AimbatStation
 
@@ -11,8 +11,10 @@ from .common import (
     ConfirmParameters,
     DebugParameter,
     JsonDumpParameters,
+    ProjectValueConverter,
     TableParameters,
     confirm_or_abort,
+    default_component,
     event_parameter_is_all,
     event_parameter_with_all,
     event_table_title,
@@ -46,14 +48,28 @@ def cli_station_delete(
 ) -> None:
     """Delete an existing station.
 
-    Cascades to every seismogram recorded at this station across all events,
-    including their data sources, initial picks, and processing state and
-    quality in every phase. Snapshots keep their frozen copies.
+    Cascades to every sensor of this station and every seismogram recorded at
+    it across all events, including their data sources, initial picks, and
+    processing state and quality in every phase. Snapshots keep their frozen
+    copies.
     """
+    from sqlmodel import Session
+
     from aimbat.actions import delete_stations
+    from aimbat.db import engine
+
+    with Session(engine) as session:
+        station = session.get(AimbatStation, station_id)
+        if station is None:
+            raise ValueError(f"Station with ID {station_id} not found.")
+        label = str(station.identity)
+        sensors = station.sensor_count
+        seismograms = station.seismogram_count
 
     confirm_or_abort(
-        f"Delete station {station_id} and all of its seismograms?", yes=confirm.yes
+        f"Delete station {label} with its {sensors} sensor(s) and "
+        + f"{seismograms} seismogram(s)?",
+        yes=confirm.yes,
     )
     delete_stations([station_id])
 
@@ -69,6 +85,18 @@ def cli_station_seismograms_plot(
         ),
     ],
     *,
+    component: Annotated[
+        str | None,
+        Parameter(
+            name="component",
+            help=(
+                "Component of the seismograms to plot (Z, T, Q, ...). Defaults"
+                + " to `DEFAULT_COMPONENT`, and to every component when that is"
+                + " not set."
+            ),
+            converter=ProjectValueConverter("seismogram_components", upper=True),
+        ),
+    ] = None,
     _: DebugParameter = DebugParameter(),
 ) -> None:
     """Plot input seismograms for events recorded at this station."""
@@ -82,7 +110,9 @@ def cli_station_seismograms_plot(
         station = session.get(AimbatStation, station_id)
         if station is None:
             raise ValueError(f"Station with ID {station_id} not found.")
-        fig, _axes = plot_seismograms(station, return_fig=True)
+        fig, _axes = plot_seismograms(
+            station, return_fig=True, component=default_component(None, component)
+        )
 
     show_figure(fig)
 

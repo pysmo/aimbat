@@ -76,6 +76,7 @@ from aimbat.models import (
     AimbatPhase,
     AimbatSeismogram,
     AimbatSnapshot,
+    AimbatStation,
 )
 from aimbat.types import PhaseParameter, SeismogramParameter
 
@@ -2600,6 +2601,43 @@ def _noop_suspend(self: AimbatTUI, label: str | None = None) -> Generator[None]:
 
 
 @pytest.mark.slow
+class TestViewStationSeismograms:
+    """A station's plot shows the component of the current phase."""
+
+    @pytest.mark.parametrize(
+        ("phase", "component"), [(("P", "T"), "T"), (None, None)], ids=str
+    )
+    def test_component_of_the_current_phase(
+        self,
+        loaded_engine_from_file: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+        phase: tuple[str, str] | None,
+        component: str | None,
+    ) -> None:
+        _patch_engine(monkeypatch, loaded_engine_from_file)
+        monkeypatch.setattr(AimbatTUI, "_suspend", _noop_suspend)
+        calls: list[str | None] = []
+
+        def _plot(plot_for: object, return_fig: bool, component: str | None) -> None:
+            calls.append(component)
+
+        monkeypatch.setattr("aimbat._tui.app.plot_seismograms", _plot)
+        with Session(loaded_engine_from_file) as session:
+            station_id = str(first(session, AimbatStation).id)
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await _wait_for_iccs_worker(app)
+                app._current_phase = phase
+                app._view_seismograms("project-stations", station_id)
+                await pilot.pause()
+
+        asyncio.run(_run())
+        assert calls == [component]
+
+
+@pytest.mark.slow
 class TestRunToolRebuildsIccs:
     """A parameter/pick-changing tool rebuilds ICCS (re-persisting iccs_cc);
     a view-only tool (stack/image) leaves the instance untouched.
@@ -2917,10 +2955,10 @@ class TestAddData:
                 json.dumps(
                     [
                         {
-                            "network": seismogram.station.network,
-                            "station": seismogram.station.name,
-                            "location": seismogram.station.location,
-                            "channel": seismogram.station.channel,
+                            "network_code": seismogram.station.network_code,
+                            "station_code": seismogram.station.station_code,
+                            "location_code": seismogram.sensor.location_code,
+                            "channel_code": seismogram.channel_code,
                             "event_time": seismogram.event.time.isoformat(),
                             "phase": "Sfoo",
                             "time": seismogram.begin_time.isoformat(),

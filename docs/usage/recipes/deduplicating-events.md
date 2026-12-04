@@ -1,8 +1,8 @@
 ### Deduplicating events
 
-Import reuses a station by its codes `(network, name, location, channel)`, so
-importing the same station from several sources never creates duplicate
-records.
+Import reuses a station by its network and station codes, and a sensor by its
+station and location code, so importing the same station from several sources
+never creates duplicate records.
 
 Events are a different story. Import reuses an existing event on an exact
 origin-time match, or when the gap is within `event_duplicate_tolerance`

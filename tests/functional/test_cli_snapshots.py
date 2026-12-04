@@ -256,9 +256,15 @@ class TestSnapshotResults:
             "seismograms",
         } <= result.keys()
         assert result["seismograms"]
-        assert {"seismogram_id", "name", "flip", "refined_pick"} <= result[
-            "seismograms"
-        ][0].keys()
+        assert {
+            "seismogram_id",
+            "network_code",
+            "station_code",
+            "location_code",
+            "channel_code",
+            "flip",
+            "refined_pick",
+        } <= result["seismograms"][0].keys()
 
     def test_by_alias(
         self, cli: _Cli, capsys: pytest.CaptureFixture[str], snapshot_id: str

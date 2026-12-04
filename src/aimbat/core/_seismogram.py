@@ -91,7 +91,6 @@ def dump_seismogram_table(
     if event_id is not None:
         statement = statement.where(AimbatSeismogram.event_id == event_id)
     statement = statement.options(
-        selectinload(rel(AimbatSeismogram.station)),
         selectinload(rel(AimbatSeismogram.event)),
         selectinload(rel(AimbatSeismogram.picks)),
     )
@@ -289,9 +288,7 @@ def dump_seismogram_parameter_table(
         raise NoResultFound(f"No AimbatPhase found with {phase_id=}")
 
     statement = select(AimbatSeismogramParameters).options(
-        selectinload(rel(AimbatSeismogramParameters.seismogram)).selectinload(
-            rel(AimbatSeismogram.station)
-        ),
+        selectinload(rel(AimbatSeismogramParameters.seismogram)),
         selectinload(rel(AimbatSeismogramParameters.phase)).selectinload(
             rel(AimbatPhase.event)
         ),

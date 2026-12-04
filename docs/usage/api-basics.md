@@ -104,7 +104,7 @@ Queries by any other criterion use SQLModel's `select` with a `where` clause:
 
 ## Reading attributes
 
-Column fields (`event.time`, `station.network`, `pick.time`, ...) are plain
+Column fields (`event.time`, `station.network_code`, `pick.time`, ...) are plain
 Python attributes, read directly off any record a query returns.
 
 A few frequently needed counts are precomputed as column properties, so reading
@@ -121,25 +121,26 @@ phase.picked_member_count   # members with an initial pick
 
 !!! warning "Quality values"
 
-    The quality records (`AimbatSeismogramQuality`, `AimbatPhaseQuality`) hold
-    the last values computed, including values that no longer apply after a
-    parameter or pick has changed. The functions that return only valid values
-    are listed in [Quality assessment](quality.md#python-api).
+    The quality records (`AimbatSeismogramQuality`, `AimbatPhaseQuality`) hold the
+    last values computed, including values that no longer apply after a parameter or
+    pick has changed. The functions that return only valid values are listed in
+    [Quality assessment](quality.md#python-api).
 
 ### Relationships
 
-Relationships (`event.seismograms`, `event.phases`, `seismogram.station`,
+Relationships (`event.seismograms`, `event.phases`, `seismogram.event`,
 `seismogram.picks`, `seismogram.parameters` (one row per phase it is a member
 of), ...) are attributes too, but the first access to one issues a query for the
-related records. That's cheap for a single record. Over a large result set it
-becomes one query per row:
+related records. The exceptions are `seismogram.sensor` and `sensor.station`,
+which are loaded together with the record that refers to them. That's cheap for
+a single record. Over a large result set it becomes one query per row:
 
 ```python
 with Session(engine) as session:
     seismograms = session.exec(select(AimbatSeismogram)).all()
 
     for seis in seismograms:
-        print(seis.station.name)  # one SELECT per seismogram
+        print(seis.event.time)  # one SELECT per seismogram
 ```
 
 Eager loading with SQLAlchemy's [`selectinload`][sqlalchemy.orm.selectinload]
@@ -158,13 +159,13 @@ from aimbat.utils import rel
 with Session(engine) as session:
     seismograms = session.exec(
         select(AimbatSeismogram).options(
-            selectinload(rel(AimbatSeismogram.station)),
             selectinload(rel(AimbatSeismogram.event)),
+            selectinload(rel(AimbatSeismogram.picks)),
         )
     ).all()
 
     for seis in seismograms:
-        print(seis.station.name, seis.event.time)  # no further queries
+        print(seis.event.time, len(seis.picks))  # no further queries
 ```
 
 ## Committing changes

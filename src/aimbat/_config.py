@@ -175,14 +175,14 @@ class Settings(BaseSettings):
         description="Directory to store downloaded sample data.",
     )
 
-    station_coordinate_tolerance: float = Field(
+    sensor_coordinate_tolerance: float = Field(
         default=100.0,
         ge=0,
         description=(
-            "Largest distance in metres, horizontally and in elevation, by which "
-            + "a data source may place a station already in the project. Within "
-            + "it the stored coordinates are kept and the difference is logged. "
-            + "Beyond it the data source is refused."
+            "Largest distance in metres, horizontally, in elevation and in "
+            + "depth, by which a data source may place a sensor already in the "
+            + "project. Within it the stored values are kept and the difference "
+            + "is logged. Beyond it the data source is refused."
         ),
     )
 

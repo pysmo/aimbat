@@ -11,7 +11,6 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pandas import Timedelta, Timestamp
-from sqlalchemy import func
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, select
@@ -28,7 +27,6 @@ from aimbat.models import (
     AimbatPick,
     AimbatSeismogram,
     AimbatSeismogramParameters,
-    AimbatStation,
     SeismogramQualityStats,
     phase_label,
     undefer_counts,
@@ -186,9 +184,8 @@ def member_seismograms(
     """
     return session.exec(
         select(AimbatSeismogram)
-        .join(AimbatStation)
         .where(col(AimbatSeismogram.event_id) == event_id)
-        .where(func.substr(col(AimbatStation.channel), 3, 1) == component)
+        .where(AimbatSeismogram.component == component)
     ).all()
 
 
@@ -288,9 +285,9 @@ def add_phase(
         components = sorted(
             set(
                 session.exec(
-                    select(func.substr(col(AimbatStation.channel), 3, 1))
-                    .join(AimbatSeismogram)
-                    .where(col(AimbatSeismogram.event_id) == event_id)
+                    select(AimbatSeismogram.component).where(
+                        col(AimbatSeismogram.event_id) == event_id
+                    )
                 ).all()
             )
         )

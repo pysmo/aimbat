@@ -32,10 +32,13 @@ class AddedDataSource:
 
     sourcename: str
     station_id: UUID
+    sensor_id: UUID
     event_id: UUID
     seismogram_id: UUID
     new_station: bool
     """True if the station was created by this call."""
+    new_sensor: bool
+    """True if the sensor was created by this call."""
     new_event: bool
     """True if the event was created by this call."""
     new_seismogram: bool
@@ -59,7 +62,7 @@ def add_data(
     data_sources: Sequence[os.PathLike[str] | str],
     data_type: DataType,
     *,
-    station_id: UUID | None = None,
+    sensor_id: UUID | None = None,
     event_id: UUID | None = None,
     phases: Sequence[str] | None = None,
     dry_run: bool = False,
@@ -75,8 +78,8 @@ def add_data(
     Args:
         data_sources: Data sources to add.
         data_type: Data type of the data sources.
-        station_id: Existing station to link every data source to, instead
-            of the station read from each source.
+        sensor_id: Existing sensor to link every data source to, instead of
+            the sensor read from each source.
         event_id: Existing event to link every data source to, instead of
             the event read from each source.
         phases: Names of the phases whose picks are stored, ignoring every
@@ -96,7 +99,7 @@ def add_data(
             session,
             data_sources,
             data_type,
-            station_id=station_id,
+            sensor_id=sensor_id,
             event_id=event_id,
             phases=phases,
             dry_run=dry_run,
@@ -106,9 +109,11 @@ def add_data(
             AddedDataSource(
                 sourcename=source.sourcename,
                 station_id=source.station_id,
+                sensor_id=source.sensor_id,
                 event_id=source.event_id,
                 seismogram_id=source.seismogram_id,
                 new_station=source.station_id not in report.existing_station_ids,
+                new_sensor=source.sensor_id not in report.existing_sensor_ids,
                 new_event=source.event_id not in report.existing_event_ids,
                 new_seismogram=source.seismogram_id
                 not in report.existing_seismogram_ids,
@@ -129,7 +134,8 @@ class OrphanSeismogram:
     seismogram_id: UUID
     sourcename: str
     datatype: DataType
-    station_name: str
+    channel: str
+    """Label of the seismogram's channel, such as `IU.ANMO.00.BHZ`."""
     event_time: Timestamp
 
 
@@ -141,6 +147,8 @@ class PruneResult:
     """Seismograms whose data sources can no longer be read."""
     unprobeable: dict[DataType, int]
     """Number of data sources that could not be checked, keyed by data type."""
+    emptied_sensor_ids: list[UUID]
+    """Sensors left without seismograms once the orphans are removed."""
     emptied_station_ids: list[UUID]
     """Stations left without seismograms once the orphans are removed."""
     emptied_event_ids: list[UUID]
@@ -177,12 +185,13 @@ class PruneResult:
                     seismogram_id=seis.id,
                     sourcename=report.orphan_sources[seis.id][0],
                     datatype=report.orphan_sources[seis.id][1],
-                    station_name=seis.station.name,
+                    channel=str(seis.channel),
                     event_time=seis.event.time,
                 )
                 for seis in report.orphan_seismograms
             ],
             unprobeable=dict(report.unprobeable),
+            emptied_sensor_ids=[s.id for s in report.emptied_sensors],
             emptied_station_ids=[s.id for s in report.emptied_stations],
             emptied_event_ids=[e.id for e in report.emptied_events],
             events_losing_seismograms={
@@ -212,8 +221,8 @@ def prune_data(
         event_id: Event to check, or `"all"` for every event.
         dry_run: If True, report what would be deleted without deleting
             anything.
-        prune_empty_stations: If True, also delete stations left without
-            seismograms.
+        prune_empty_stations: If True, also delete sensors and stations left
+            without seismograms.
         prune_empty_events: If True, also delete events left without
             seismograms.
         force: If True, treat a data source whose presence cannot be

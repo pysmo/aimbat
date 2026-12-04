@@ -19,6 +19,7 @@ from aimbat.models import (
     AimbatPhaseParameters,
     AimbatSeismogram,
     AimbatSeismogramParameters,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
     undefer_counts,
@@ -49,22 +50,31 @@ def _make_seismogram(
     ev = ev or _make_event(session)
     station = AimbatStation.model_validate(
         {
-            "name": "AAK",
-            "network": "II",
-            "location": "00",
-            "channel": "BHZ",
+            "network_code": "II",
+            "station_code": "AAK",
             "latitude": 42.63,
             "longitude": 74.49,
         }
     )
     session.add(station)
     session.flush()
+    sensor = AimbatSensor.model_validate(
+        {
+            "station_id": station.id,
+            "location_code": "00",
+            "latitude": 42.63,
+            "longitude": 74.49,
+        }
+    )
+    session.add(sensor)
+    session.flush()
     seismogram = AimbatSeismogram.model_validate(
         {
             "begin_time": Timestamp("2010-02-27T06:40:00", tz=UTC),
             "delta": Timedelta(seconds=0.05),
             "event_id": ev.id,
-            "station_id": station.id,
+            "sensor_id": sensor.id,
+            "channel_code": "BHZ",
         }
     )
     session.add(seismogram)
@@ -189,7 +199,8 @@ class TestCountColumns:
                 AimbatEvent,
                 {"seismogram_count", "station_count", "phase_count", "snapshot_count"},
             ),
-            (AimbatStation, {"seismogram_count", "event_count"}),
+            (AimbatStation, {"sensor_count", "seismogram_count", "event_count"}),
+            (AimbatSensor, {"seismogram_count", "event_count"}),
             (AimbatPhase, {"member_count", "picked_member_count", "snapshot_count"}),
             (
                 AimbatSnapshot,

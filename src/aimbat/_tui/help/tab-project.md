@@ -1,13 +1,13 @@
 # Project tab
 
-The Project tab lists the events and stations in the project. Processing acts
-on one phase of one event at a time: one phase name, such as P or SKS, on one
+The Project tab lists the events and stations in the project. Processing acts on
+one phase of one event at a time: one phase name, such as P or SKS, on one
 component, such as Z or T. The Live data and Snapshots tabs show nothing until
 an event is selected here and it has a phase.
 
-Phases are added from the CLI or the shell (`aimbat phase add P Z --event <ID>`).
-Adding a phase takes its first snapshot. `aimbat data add` creates no phase and
-takes no snapshot.
+Phases are added from the CLI or the shell
+(`aimbat phase add P Z --event <ID>`). Adding a phase takes its first snapshot.
+`aimbat data add` creates no phase and takes no snapshot.
 
 **Changes are written to the database immediately.** There is no save step and
 no undo. A snapshot (`n` on the Live data tab) records a state to roll back to.
@@ -19,8 +19,8 @@ no undo. A snapshot (`n` on the Live data tab) records a state to roll back to.
 Every row action below is reachable in two ways:
 
 - **Key.** With a table focused (`Tab` moves the focus between Events and
-  Stations), the key of the action runs it. The footer shows the keys of the
-  focused table.
+    Stations), the key of the action runs it. The footer shows the keys of the
+    focused table.
 - **Menu.** `Enter` on a row opens the same actions as a list.
 
 ---
@@ -33,13 +33,13 @@ The bar above the tabs shows the selected event, its current phase and the ICCS
 status of that phase:
 
 - **● ICCS ready**: the members of the phase are loaded in memory and alignment
-  can run.
+    can run.
 - **○ no ICCS**: no ICCS instance is built. An instance is built in the
-  background when an event or phase is selected. A status that persists means
-  the instance could not be built, most often because of an invalid parameter
-  combination (such as a time window longer than the waveform data), a missing
-  data source, or a phase with no member that has an initial pick. `P` opens
-  the parameters of the phase. The status updates once the problem is fixed.
+    background when an event or phase is selected. A status that persists means
+    the instance could not be built, most often because of an invalid parameter
+    combination (such as a time window longer than the waveform data), a missing
+    data source, or a phase with no member that has an initial pick. `P` opens
+    the parameters of the phase. The status updates once the problem is fixed.
 - **select a phase (p)**: the event has several phases and none is selected.
 
 ### Events table (top)
@@ -55,7 +55,7 @@ phase opens the phase picker.
 
 ### Stations table (bottom)
 
-Lists every station. A station holds one channel. Once an event is selected,
+Lists every station with the number of its sensors. Once an event is selected,
 stations that did not record it are dimmed.
 
 ### Quality panel (right)
@@ -75,19 +75,19 @@ View tab is selected.
 
 ## Row actions: Events
 
-| Key | Action | Description |
-|-----|--------|-------------|
-| `s` | Select event | Make this the event to process. Populates the Live data and Snapshots tabs |
+| Key | Action           | Description                                                                                                                                                                                             |
+| --- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `s` | Select event     | Make this the event to process. Populates the Live data and Snapshots tabs                                                                                                                              |
 | `m` | Toggle completed | Mark or unmark a phase of the event as completed. Uses the current phase for the selected event, and the only phase for any other event. Another event with several phases opens the phase picker first |
-| `v` | View seismograms | Plot every seismogram of the event, unfiltered, with its initial picks marked |
-| `d` | Delete event | Delete the event with its phases, snapshots and seismograms |
+| `v` | View seismograms | Plot every seismogram of the event, unfiltered, with its initial picks marked                                                                                                                           |
+| `d` | Delete event     | Delete the event with its phases, snapshots and seismograms                                                                                                                                             |
 
 ## Row actions: Stations
 
-| Key | Action | Description |
-|-----|--------|-------------|
-| `v` | View seismograms | Plot every seismogram of the station across events, with its initial picks marked |
-| `d` | Delete station | Delete the station and its seismograms |
+| Key | Action           | Description                                                                                                                                            |
+| --- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `v` | View seismograms | Plot the seismograms of the station across events on the component of the current phase (every component without one), with their initial picks marked |
+| `d` | Delete station   | Delete the station with its sensors and seismograms                                                                                                    |
 
 The plots open in a separate window, and the TUI is suspended until it closes.
 
@@ -95,26 +95,26 @@ The plots open in a separate window, and the TUI is suspended until it closes.
 
 ## Navigation
 
-| Key | Action |
-|-----|--------|
-| `j` / `↓` | Move down |
-| `k` / `↑` | Move up |
-| `h` / `l` | Scroll left / right (wide tables) |
-| `g` / `G` | Jump to top / bottom |
-| `Enter` | Open the row action menu |
-| `Tab` | Move the focus between the Events and Stations tables |
+| Key       | Action                                                |
+| --------- | ----------------------------------------------------- |
+| `j` / `↓` | Move down                                             |
+| `k` / `↑` | Move up                                               |
+| `h` / `l` | Scroll left / right (wide tables)                     |
+| `g` / `G` | Jump to top / bottom                                  |
+| `Enter`   | Open the row action menu                              |
+| `Tab`     | Move the focus between the Events and Stations tables |
 
 ---
 
 ## Global key bindings
 
-| Key | Action |
-|-----|--------|
-| `i` | Add a data source to the project (Project tab only) |
-| `p` | Select the phase of the selected event |
-| `P` | Edit the parameters of the current phase (Events table focused) |
-| `r` | Refresh all panels |
-| `c` | Toggle the light and dark colour themes |
-| `H` / `L` | Switch tabs |
-| `?` | Show this help |
-| `q` | Quit |
+| Key       | Action                                                          |
+| --------- | --------------------------------------------------------------- |
+| `i`       | Add a data source to the project (Project tab only)             |
+| `p`       | Select the phase of the selected event                          |
+| `P`       | Edit the parameters of the current phase (Events table focused) |
+| `r`       | Refresh all panels                                              |
+| `c`       | Toggle the light and dark colour themes                         |
+| `H` / `L` | Switch tabs                                                     |
+| `?`       | Show this help                                                  |
+| `q`       | Quit                                                            |

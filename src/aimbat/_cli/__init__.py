@@ -9,6 +9,7 @@ from .pick import app as pick
 from .plot import app as plot
 from .project import app as project
 from .seismogram import app as seismogram
+from .sensor import app as sensor
 from .shell import app as shell
 from .snapshot import app as snapshot
 from .station import app as station
@@ -26,6 +27,7 @@ __all__ = [
     "plot",
     "project",
     "seismogram",
+    "sensor",
     "shell",
     "snapshot",
     "station",

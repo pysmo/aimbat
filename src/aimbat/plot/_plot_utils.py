@@ -50,9 +50,9 @@ def _initial_picks(seismogram: AimbatSeismogram) -> list[pd.Timestamp]:
 
 
 def event_seismograms(
-    event: AimbatEvent,
+    event: AimbatEvent, component: str | None = None
 ) -> list[tuple[MiniSeismogram, AimbatStation, float, list[pd.Timestamp], uuid.UUID]]:
-    """Get all seismograms of an event ordered by descending great circle distance.
+    """Get the seismograms of an event ordered by descending great circle distance.
 
     Note:
         Each seismogram is prepared synchronously in
@@ -62,30 +62,33 @@ def event_seismograms(
 
     Args:
         event: AimbatEvent.
+        component: Component of the seismograms. All components if `None`.
 
     Returns:
-        List of tuples containing the seismogram, station, distance from the
-            event, initial picks, and seismogram ID for each seismogram.
+        List of tuples containing the seismogram, station, distance of the
+            sensor from the event, initial picks, and seismogram ID for each
+            seismogram.
     """
 
     data = [
         (
             _prepare_seismogram_for_plotting(s),
             s.station,
-            distance(s.station, s.event) / 1000,
+            distance(s.sensor, s.event) / 1000,
             _initial_picks(s),
             s.id,
         )
         for s in event.seismograms
+        if component is None or s.component == component
     ]
     data.sort(key=lambda x: x[2], reverse=True)
     return data
 
 
 def station_seismograms(
-    station: AimbatStation,
+    station: AimbatStation, component: str | None = None
 ) -> list[tuple[MiniSeismogram, AimbatEvent, list[pd.Timestamp], uuid.UUID]]:
-    """Get all seismograms of a station ordered by event time.
+    """Get the seismograms of a station ordered by event time.
 
     Note:
         See `event_seismograms`. The same synchronous, unbatched preparation
@@ -93,6 +96,7 @@ def station_seismograms(
 
     Args:
         station: AimbatStation.
+        component: Component of the seismograms. All components if `None`.
 
     Returns:
         List of tuples containing the seismogram, event, initial picks, and
@@ -101,6 +105,7 @@ def station_seismograms(
     data = [
         (_prepare_seismogram_for_plotting(s), s.event, _initial_picks(s), s.id)
         for s in station.seismograms
+        if component is None or s.component == component
     ]
     data.sort(key=lambda x: x[1].time)
     return data

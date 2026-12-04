@@ -110,19 +110,19 @@ class TestDataAdd:
     ) -> None:
         """Verifies that `--type json_picks` reaches the import and lists picks."""
         cli(["data", "add", str(sac_file_good), "--no-progress"])
-        station, event, seismogram = (
+        station, sensor, event, seismogram = (
             _only(cli_json(f"{name} dump"))
-            for name in ("station", "event", "seismogram")
+            for name in ("station", "sensor", "event", "seismogram")
         )
         picks = tmp_path / "picks.json"
         picks.write_text(
             json.dumps(
                 [
                     {
-                        "network": station["network"],
-                        "station": station["name"],
-                        "location": station["location"],
-                        "channel": station["channel"],
+                        "network_code": station["network_code"],
+                        "station_code": station["station_code"],
+                        "location_code": sensor["location_code"],
+                        "channel_code": seismogram["channel_code"],
                         "event_time": event["time"],
                         "phase": "S",
                         "time": seismogram["begin_time"],
@@ -144,7 +144,12 @@ class TestDataAdd:
         )
         output = capsys.readouterr().out
         channel = ".".join(
-            station[k] for k in ("network", "name", "location", "channel")
+            (
+                station["network_code"],
+                station["station_code"],
+                sensor["location_code"],
+                seismogram["channel_code"],
+            )
         )
         assert " S " in output
         assert channel in output
@@ -154,7 +159,7 @@ class TestDataAdd:
         cli(["data", "add", str(picks), "--type", "json_picks", "--no-progress"])
         assert "IASPEI" in error_text(capsys.readouterr().err)
 
-    def test_use_station_and_event(
+    def test_use_sensor_and_event(
         self,
         patched_engine: Engine,
         sac_file_good: Path,
@@ -162,11 +167,12 @@ class TestDataAdd:
         cli_json: _CliJson,
         tmp_path: Path,
     ) -> None:
-        """Verifies that `--use-station` and `--use-event` link to existing records."""
+        """Verifies that `--use-sensor` and `--use-event` link to existing records."""
         station_json = tmp_path / "station.json"
         station_json.write_text(
-            '{"name": "STAT", "network": "NW", "location": "00", "channel": "BHZ", '
-            '"latitude": 10.0, "longitude": 20.0, "elevation": 100.0}'
+            '{"location_code": "00", "station": {"network_code": "NW", '
+            '"station_code": "STAT", "latitude": 10.0, "longitude": 20.0, '
+            '"elevation": 100.0}}'
         )
         event_json = tmp_path / "event.json"
         event_json.write_text(
@@ -185,9 +191,11 @@ class TestDataAdd:
         )
         cli(["data", "add", str(event_json), "--type", "json_event", "--no-progress"])
         stations = cli_json("station dump")
+        sensors = cli_json("sensor dump")
         events = cli_json("event dump")
         assert isinstance(stations, list) and isinstance(events, list)
-        assert stations[0]["name"] == "STAT"
+        assert isinstance(sensors, list)
+        assert stations[0]["station_code"] == "STAT"
         assert events[0]["latitude"] == 30.0
 
         cli(
@@ -196,8 +204,8 @@ class TestDataAdd:
                 "add",
                 str(sac_file_good),
                 "--no-progress",
-                "--use-station",
-                stations[0]["id"],
+                "--use-sensor",
+                sensors[0]["id"],
                 "--use-event",
                 events[0]["id"],
             ]
@@ -205,7 +213,7 @@ class TestDataAdd:
 
         (seismogram,) = cli_json("seismogram dump")
         assert isinstance(seismogram, dict)
-        assert seismogram["station_id"] == stations[0]["id"]
+        assert seismogram["sensor_id"] == sensors[0]["id"]
         assert seismogram["event_id"] == events[0]["id"]
 
 
@@ -219,6 +227,7 @@ class TestReads:
             ("data", "data list --event-id all"),
             ("event", "event list"),
             ("station", "station list --event-id all"),
+            ("sensor", "sensor list --event-id all"),
             ("seismogram", "seismogram list --event-id all"),
         ],
     )
@@ -254,7 +263,9 @@ class TestReads:
         shown = {s["event_id"] for s in seismograms if s["id"] in output}
         assert shown == {event_id}
 
-    @pytest.mark.parametrize("kind", ["data", "event", "station", "seismogram"])
+    @pytest.mark.parametrize(
+        "kind", ["data", "event", "station", "sensor", "seismogram"]
+    )
     def test_dump(self, loaded_engine: Engine, cli_json: _CliJson, kind: str) -> None:
         """Verifies that the dump command returns a non-empty list."""
         data = cli_json(f"{kind} dump")

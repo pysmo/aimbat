@@ -52,7 +52,7 @@ class TestLookup:
         cli: Callable[[str], None],
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Verifies a station ID is shown as `NET.STA`.
+        """Verifies a station ID is shown with its label.
 
         Args:
             loaded_engine: The patched engine with multi-event data loaded.
@@ -63,7 +63,7 @@ class TestLookup:
             station = first(session, AimbatStation)
             (row,) = _lookup(cli, capsys, str(station.id))
             assert "Station" in row
-            assert f"{station.network}.{station.name}" in row
+            assert str(station.identity) in row
 
     def test_seismogram(
         self,
@@ -71,7 +71,7 @@ class TestLookup:
         cli: Callable[[str], None],
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Verifies a seismogram ID is shown with its station and event time.
+        """Verifies a seismogram ID is shown with its channel and event time.
 
         Args:
             loaded_engine: The patched engine with multi-event data loaded.
@@ -80,10 +80,10 @@ class TestLookup:
         """
         with Session(loaded_engine) as session:
             seismogram = first(session, AimbatSeismogram)
-            station, event = seismogram.station, seismogram.event
+            channel, event = seismogram.channel, seismogram.event
             (row,) = _lookup(cli, capsys, str(seismogram.id))
             assert "Seismogram" in row
-            assert f"{station.network}.{station.name}" in row
+            assert str(channel) in row
             assert f"{event.time:%Y-%m-%d %H:%M:%S}" in row
 
     def test_snapshot(
@@ -124,7 +124,7 @@ class TestLookup:
             station = first(session, AimbatStation)
             prefix = str(station.id).replace("-", "")[:12]
             rows = _lookup(cli, capsys, prefix)
-            assert any(f"{station.network}.{station.name}" in row for row in rows)
+            assert any(str(station.identity) in row for row in rows)
 
     def test_prefix_matching_several_kinds(
         self,

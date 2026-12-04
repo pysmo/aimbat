@@ -8,9 +8,11 @@ SQLAlchemy (for database access) with Pydantic (for validation).
 Observations, brought in by import:
 
 - `AimbatEvent`: a seismic event.
-- `AimbatStation`: one recording channel of a station.
-- `AimbatSeismogram`: one recording of one event at one station, with its
-  timing metadata (`begin_time`, `delta`). Waveform data are accessed via the
+- `AimbatStation`: a station, identified by its network and station codes.
+- `AimbatSensor`: a sensor of a station, identified by its location code,
+  with its own location, elevation and depth.
+- `AimbatSeismogram`: one recording of one event by one sensor on one
+  channel, with its timing metadata (`begin_time`, `delta`). Waveform data are accessed via the
   associated `AimbatDataSource`.
 - `AimbatDataSource`: the logical source of a seismogram's waveform and its
   type (e.g. SAC).

@@ -41,6 +41,7 @@ from aimbat.models import (
     AimbatEventRead,
     AimbatSeismogram,
     AimbatSeismogramParametersRead,
+    AimbatSensor,
     AimbatSnapshotRead,
     AimbatStationRead,
     SeismogramQualityStats,
@@ -55,7 +56,7 @@ from .modals import ActionMenuModal, SnapshotActionMenuModal
 __all__ = ["ProjectPanel", "SeismogramPanel", "SnapshotPanel"]
 
 _EVENT_TABLE_EXCLUDE: set[str] = set()
-_STATION_TABLE_EXCLUDE: set[str] = {"event_count", "component"}
+_STATION_TABLE_EXCLUDE: set[str] = {"event_count"}
 _SEISMOGRAM_TABLE_EXCLUDE: set[str] = {
     "phase_id",
     "event_time",
@@ -490,7 +491,8 @@ class ProjectPanel(Widget):
                 {
                     str(station_id)
                     for station_id in session.exec(
-                        select(AimbatSeismogram.station_id)
+                        select(AimbatSensor.station_id)
+                        .join(AimbatSeismogram)
                         .where(AimbatSeismogram.event_id == current_event_id)
                         .distinct()
                     ).all()

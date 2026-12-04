@@ -7,8 +7,9 @@ import pandas as pd
 import pytest
 from pymseed.exceptions import MiniSEEDError
 
-from pysmo import MiniSeismogram, MiniStationCode
+from pysmo import MiniSeismogram
 from pysmo.classes import MSeed
+from pysmo.lib.identities import ChannelIdentity
 from pysmo.lib.io import write_mseed
 
 from aimbat.io import (
@@ -16,7 +17,7 @@ from aimbat.io import (
     SeismogramReadContext,
     supports_event_creation,
     supports_seismogram_creation,
-    supports_station_creation,
+    supports_sensor_creation,
 )
 from aimbat.io.mseed import (
     read_seismogram_data_from_mseedfile,
@@ -33,7 +34,7 @@ def mseed_file_good(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A miniSEED file with exactly one clean, contiguous segment."""
     tmpdir = tmp_path_factory.mktemp("aimbat")
     path = tmpdir / "good.mseed"
-    identity = MiniStationCode(network="IU", name="ANMO", location="00", channel="BHZ")
+    identity = ChannelIdentity.from_codes("IU", "ANMO", "00", "BHZ")
     seismogram = MiniSeismogram(
         begin_time=pd.Timestamp("2020-01-01T00:00:00Z"),
         delta=pd.Timedelta(seconds=0.05),
@@ -56,15 +57,11 @@ def mseed_file_multichannel(tmp_path_factory: pytest.TempPathFactory) -> Path:
     write_mseed(
         [
             (
-                MiniStationCode(
-                    network="IU", name="ANMO", location="00", channel="BHZ"
-                ),
+                ChannelIdentity.from_codes("IU", "ANMO", "00", "BHZ"),
                 seismogram,
             ),
             (
-                MiniStationCode(
-                    network="IU", name="ANMO", location="00", channel="BHN"
-                ),
+                ChannelIdentity.from_codes("IU", "ANMO", "00", "BHN"),
                 seismogram,
             ),
         ],
@@ -78,7 +75,7 @@ def mseed_file_gappy(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A miniSEED file with two segments on the same channel, separated by a gap."""
     tmpdir = tmp_path_factory.mktemp("aimbat")
     path = tmpdir / "gappy.mseed"
-    identity = MiniStationCode(network="IU", name="ANMO", location="00", channel="BHZ")
+    identity = ChannelIdentity.from_codes("IU", "ANMO", "00", "BHZ")
     first = MiniSeismogram(
         begin_time=pd.Timestamp("2020-01-01T00:00:00Z"),
         delta=pd.Timedelta(seconds=0.05),
@@ -188,10 +185,10 @@ class TestWriteSeismogramData:
 
 
 class TestCapabilities:
-    """MSEED registers a reader/writer only - no station, event, or seismogram creator."""
+    """MSEED registers a reader/writer only - no sensor, event, or seismogram creator."""
 
-    def test_no_station_creation(self) -> None:
-        assert supports_station_creation(DataType.MSEED) is False
+    def test_no_sensor_creation(self) -> None:
+        assert supports_sensor_creation(DataType.MSEED) is False
 
     def test_no_event_creation(self) -> None:
         assert supports_event_creation(DataType.MSEED) is False
