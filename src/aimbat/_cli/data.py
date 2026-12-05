@@ -36,10 +36,11 @@ store. A `json_picks` file names the phase of each pick.
 
 **Refused**, with nothing from the command stored:
 
-- a station placed further from the stored one than
-  `station_coordinate_tolerance`, or an event whose coordinates differ from
+- a sensor placed further from the stored one than
+  `sensor_coordinate_tolerance`, or an event whose coordinates differ from
   the stored one;
-- a data source already in the project, with another station or event;
+- a data source already in the project, with another sensor, channel or
+  event;
 - a second seismogram for one event, station and component;
 - two times for one seismogram and phase, from one data source or from two;
 - a pick that matches no seismogram in the project, or several;
@@ -80,7 +81,7 @@ from .common import (
     print_json_dump,
     print_warning,
     use_event_parameter,
-    use_station_parameter,
+    use_sensor_parameter,
 )
 
 if TYPE_CHECKING:
@@ -147,6 +148,7 @@ def _print_dry_run_sources(result: AddDataResult) -> None:
     class _DryRunRow(BaseModel):
         source: str = Field(title="Source")
         station: bool = Field(title="Station")
+        sensor: bool = Field(title="Sensor")
         event: bool = Field(title="Event")
         seismogram: bool = Field(title="Seismogram")
 
@@ -155,6 +157,7 @@ def _print_dry_run_sources(result: AddDataResult) -> None:
             {
                 "source": source.sourcename,
                 "station": source.new_station,
+                "sensor": source.new_sensor,
                 "event": source.new_event,
                 "seismogram": source.new_seismogram,
             }
@@ -178,6 +181,11 @@ def _print_dry_run_sources(result: AddDataResult) -> None:
                     "station",
                     {s.station_id for s in sources},
                     {s.station_id for s in sources if s.new_station},
+                ),
+                (
+                    "sensor",
+                    {s.sensor_id for s in sources},
+                    {s.sensor_id for s in sources if s.new_sensor},
                 ),
                 (
                     "event",
@@ -214,12 +222,12 @@ def cli_data_add(
         Parameter(
             name="type",
             help=(
-                "Format of the data sources. Determines which metadata (station, "
+                "Format of the data sources. Determines which metadata (sensor, "
                 + "event, seismogram) can be extracted automatically."
             ),
         ),
     ] = DataType.SAC,
-    station_id: Annotated[uuid.UUID | None, use_station_parameter()] = None,
+    sensor_id: Annotated[uuid.UUID | None, use_sensor_parameter()] = None,
     event_id: Annotated[uuid.UUID | None, use_event_parameter()] = None,
     phases: Annotated[
         list[str] | None,
@@ -256,10 +264,10 @@ def cli_data_add(
     """Add data sources and their initial picks to the AIMBAT project.
 
     Each data source is processed according to `--type`. For `sac` (the
-    default), AIMBAT reads the station, event, seismogram and initial picks
-    from the file. For types that cannot supply a station or event,
-    `--use-station` and `--use-event` link to records already in the
-    project.
+    default), AIMBAT reads the sensor with its station, the event, the
+    seismogram and the initial picks from the file. For types that cannot
+    supply a sensor or event, `--use-sensor` and `--use-event` link to
+    records already in the project.
 
     Every data source is read, including those already in the project.
     Records already in the project are reused, and initial picks are
@@ -282,7 +290,7 @@ def cli_data_add(
         result = add_data(
             data_sources,
             data_type,
-            station_id=station_id,
+            sensor_id=sensor_id,
             event_id=event_id,
             phases=phases,
             dry_run=dry_run,
@@ -382,7 +390,7 @@ def _print_prune_report(
         class _OrphanRow(BaseModel):
             source: str = Field(title="Source")
             type: str = Field(title="Type")
-            station: str = Field(title="Station")
+            channel: str = Field(title="Channel")
             event: str = Field(title="Event")
             reason: str = Field(title="Reason")
 
@@ -392,7 +400,7 @@ def _print_prune_report(
                 {
                     "source": orphan.sourcename,
                     "type": str(orphan.datatype),
-                    "station": orphan.station_name,
+                    "channel": orphan.channel,
                     "event": orphan.event_time.strftime("%Y-%m-%d %H:%M:%S"),
                     "reason": "source file missing",
                 }
@@ -407,8 +415,10 @@ def _print_prune_report(
             + "(align / mccc)."
         )
 
+    verb = "removed" if will_prune_stations else "left empty"
+    if report.emptied_sensor_ids:
+        console.print(f"{len(report.emptied_sensor_ids)} sensor(s) will be {verb}.")
     if report.emptied_station_ids:
-        verb = "removed" if will_prune_stations else "left empty"
         console.print(f"{len(report.emptied_station_ids)} station(s) will be {verb}.")
     if report.emptied_event_ids:
         if will_prune_events:
@@ -457,7 +467,7 @@ def cli_data_prune(
         bool,
         Parameter(
             name="prune-empty-stations",
-            help="Also delete stations left with no seismograms.",
+            help="Also delete sensors and stations left with no seismograms.",
         ),
     ] = False,
     prune_empty_events: Annotated[
@@ -487,7 +497,8 @@ def cli_data_prune(
 
     Always run with `--dry-run` first: `prune` cannot tell a relocated file
     from a deleted one. Pass `--prune-empty-stations` / `--prune-empty-events`
-    to also clean up stations or events left with no seismograms.
+    to also clean up sensors and stations, or events, left with no
+    seismograms.
     """
     from aimbat.actions import prune_data
 
@@ -497,11 +508,12 @@ def cli_data_prune(
             will_prune_stations=prune_empty_stations,
             will_prune_events=prune_empty_events,
         )
+        sensors = len(report.emptied_sensor_ids) if prune_empty_stations else 0
         stations = len(report.emptied_station_ids) if prune_empty_stations else 0
         events = len(report.emptied_event_ids) if prune_empty_events else 0
         confirm_or_abort(
             f"Delete {len(report.orphans)} seismogram(s) "
-            + f"(+ {stations} station(s), {events} event(s), "
+            + f"(+ {sensors} sensor(s), {stations} station(s), {events} event(s), "
             + f"{report.total_snapshots} snapshot(s), {report.total_notes} note(s))?",
             yes=confirm.yes,
         )

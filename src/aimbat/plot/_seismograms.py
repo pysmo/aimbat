@@ -22,6 +22,11 @@ __all__ = ["plot_seismograms", "show_figure"]
 _VISIBLE_SEISMOGRAMS = 7
 
 
+def _on_component(component: str | None) -> str:
+    """Return the component filter for an error message, or nothing without one."""
+    return f" on component {component}" if component is not None else ""
+
+
 def _draw_picks(ax: plt.Axes, picks: list[tuple[float, float, float]]) -> None:
     """Mark the initial picks with a short vertical line on each seismogram.
 
@@ -89,13 +94,16 @@ def _add_scroll_pan(ax: plt.Axes) -> None:
 
 
 @singledispatch
-def _plot_seis(arg: AimbatEvent | AimbatStation) -> tuple[plt.Figure, plt.Axes]:
+def _plot_seis(
+    arg: AimbatEvent | AimbatStation, component: str | None
+) -> tuple[plt.Figure, plt.Axes]:
     """Plot seismograms for an event or station.
 
     Dispatches to the implementation registered for the type of `arg`.
 
     Args:
         arg: Event or station to plot seismograms for.
+        component: Component of the seismograms. All components if `None`.
 
     Returns:
         The created figure and axes.
@@ -108,11 +116,12 @@ def _plot_seis(arg: AimbatEvent | AimbatStation) -> tuple[plt.Figure, plt.Axes]:
 
 
 @_plot_seis.register
-def _(event: AimbatEvent) -> tuple[plt.Figure, plt.Axes]:
-    """Plot all seismograms for a particular event ordered by great circle distance.
+def _(event: AimbatEvent, component: str | None) -> tuple[plt.Figure, plt.Axes]:
+    """Plot the seismograms of an event ordered by great circle distance.
 
     Args:
         event: Event whose seismograms are plotted.
+        component: Component of the seismograms. All components if `None`.
 
     Returns:
         The created figure and axes.
@@ -121,8 +130,10 @@ def _(event: AimbatEvent) -> tuple[plt.Figure, plt.Axes]:
         RuntimeError: If the event has no seismograms.
     """
 
-    if len(seismograms := event_seismograms(event)) == 0:
-        raise RuntimeError(f"No seismograms found in event {event.id}.")
+    if len(seismograms := event_seismograms(event, component)) == 0:
+        raise RuntimeError(
+            f"No seismograms found in event {event.id}{_on_component(component)}."
+        )
 
     logger.debug(f"Found {len(seismograms)} seismograms for event {event.id}.")
 
@@ -179,11 +190,12 @@ def _(event: AimbatEvent) -> tuple[plt.Figure, plt.Axes]:
 
 
 @_plot_seis.register
-def _(station: AimbatStation) -> tuple[plt.Figure, plt.Axes]:
-    """Plot all seismograms for a particular station ordered by event time.
+def _(station: AimbatStation, component: str | None) -> tuple[plt.Figure, plt.Axes]:
+    """Plot the seismograms of a station ordered by event time.
 
     Args:
         station: Station whose seismograms are plotted.
+        component: Component of the seismograms. All components if `None`.
 
     Returns:
         The created figure and axes.
@@ -191,8 +203,11 @@ def _(station: AimbatStation) -> tuple[plt.Figure, plt.Axes]:
     Raises:
         RuntimeError: If the station has no seismograms.
     """
-    if len(seismograms := station_seismograms(station)) == 0:
-        raise RuntimeError(f"No seismograms found for station {station.id}.")
+    if len(seismograms := station_seismograms(station, component)) == 0:
+        raise RuntimeError(
+            f"No seismograms found for station {station.identity}"
+            + f"{_on_component(component)}."
+        )
 
     logger.debug(f"Found {len(seismograms)} seismograms for station {station.id}.")
 
@@ -220,7 +235,7 @@ def _(station: AimbatStation) -> tuple[plt.Figure, plt.Axes]:
     ax.xaxis.set_major_formatter(ticker.FuncFormatter(clean_timedelta))
     ax.yaxis.set_visible(False)
     plt.xlabel(xlabel="Time since event origin")
-    plt.title(f"Station {station.network} -- {station.name}")
+    plt.title(f"Station {station.identity}")
 
     if len(seismograms) > _VISIBLE_SEISMOGRAMS:
         ax.set_ylim(-0.5, _VISIBLE_SEISMOGRAMS - 0.1)
@@ -230,24 +245,31 @@ def _(station: AimbatStation) -> tuple[plt.Figure, plt.Axes]:
 
 @overload
 def plot_seismograms(
-    plot_for: AimbatEvent | AimbatStation, return_fig: Literal[True]
+    plot_for: AimbatEvent | AimbatStation,
+    return_fig: Literal[True],
+    component: str | None = None,
 ) -> tuple[plt.Figure, plt.Axes]: ...
 
 
 @overload
 def plot_seismograms(
-    plot_for: AimbatEvent | AimbatStation, return_fig: Literal[False]
+    plot_for: AimbatEvent | AimbatStation,
+    return_fig: Literal[False],
+    component: str | None = None,
 ) -> None: ...
 
 
 def plot_seismograms(
-    plot_for: AimbatEvent | AimbatStation, return_fig: bool
+    plot_for: AimbatEvent | AimbatStation,
+    return_fig: bool,
+    component: str | None = None,
 ) -> tuple[plt.Figure, plt.Axes] | None:
-    """Plot all seismograms for a particular event or station.
+    """Plot the seismograms of an event or station.
 
     Args:
         plot_for: What to plot the seismograms for (Event or Station).
         return_fig: Whether to return the figure and axes objects instead of showing the plot.
+        component: Component of the seismograms. All components if `None`.
 
     Returns:
         figure and axes objects if return_fig is True, otherwise None.
@@ -264,7 +286,7 @@ def plot_seismograms(
     """
     logger.info(f"Plotting seismograms for {type(plot_for).__name__}: {plot_for.id}.")
 
-    fig, ax = _plot_seis(plot_for)
+    fig, ax = _plot_seis(plot_for, component)
     _add_scroll_pan(ax)
 
     if return_fig:

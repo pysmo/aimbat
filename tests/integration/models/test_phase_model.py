@@ -8,11 +8,13 @@ from pandas import Timestamp
 from project_db import (
     T0,
     count,
+    first,
     make_event,
     make_member,
     make_phase,
     make_pick,
     make_seismogram,
+    make_sensor,
     make_station,
 )
 from pydantic import ValidationError
@@ -33,6 +35,7 @@ from aimbat.models import (
     AimbatSeismogramParametersSnapshot,
     AimbatSeismogramQuality,
     AimbatSeismogramQualitySnapshot,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
 )
@@ -94,16 +97,35 @@ class TestUniqueKeys:
         assert count(session, AimbatSeismogramParameters) == 2
 
     def test_station_per_codes(self, session: Session) -> None:
-        make_station(session, channel="BHZ")
-        make_station(session, channel="BHZ", location="00")
+        make_station(session)
+        session.add(
+            AimbatStation(
+                network_code="XX", station_code="AAK", latitude=0.0, longitude=0.0
+            )
+        )
         with pytest.raises(IntegrityError):
-            make_station(session, channel="BHZ")
+            session.flush()
 
-    def test_seismogram_per_event_and_station(self, session: Session) -> None:
-        ev, st = make_event(session), make_station(session)
-        make_seismogram(session, ev, station=st)
+    def test_sensor_per_station_and_location_code(self, session: Session) -> None:
+        sensor = make_sensor(session)
+        make_sensor(session, location="00")
+        session.add(
+            AimbatSensor(
+                station_id=sensor.station_id,
+                location_code="",
+                latitude=0.0,
+                longitude=0.0,
+            )
+        )
         with pytest.raises(IntegrityError):
-            make_seismogram(session, ev, station=st)
+            session.flush()
+
+    def test_seismogram_per_sensor_event_and_channel(self, session: Session) -> None:
+        ev, sensor = make_event(session), make_sensor(session)
+        make_seismogram(session, ev, channel="BHZ", sensor=sensor)
+        make_seismogram(session, ev, channel="BHN", sensor=sensor)
+        with pytest.raises(IntegrityError):
+            make_seismogram(session, ev, channel="BHZ", sensor=sensor)
 
     def test_event_per_time(self, session: Session) -> None:
         make_event(session)
@@ -198,6 +220,23 @@ class TestCascades:
             "pick": pick.id,
             "snapshot": snap.id,
         }
+
+    def test_station_delete_deletes_sensors_and_seismograms(
+        self, session: Session, project: dict[str, Any]
+    ) -> None:
+        session.delete(first(session, AimbatStation))
+        session.commit()
+        for model in (AimbatSensor, AimbatSeismogram, AimbatPick, AimbatDataSource):
+            assert count(session, model) == 0, model.__name__
+        assert count(session, AimbatSnapshot) == 1
+
+    def test_sensor_delete_keeps_the_station(
+        self, session: Session, project: dict[str, Any]
+    ) -> None:
+        session.delete(first(session, AimbatSensor))
+        session.commit()
+        assert count(session, AimbatSeismogram) == 0
+        assert count(session, AimbatStation) == 1
 
     def test_phase_delete_keeps_picks(
         self, session: Session, project: dict[str, Any]
@@ -328,15 +367,8 @@ class TestValidatedFields:
     @pytest.mark.parametrize("channel", ["", "BH", "BHZZ", "bhz", "BH-"])
     def test_bad_channel_code(self, channel: str) -> None:
         with pytest.raises(ValidationError):
-            AimbatStation.model_validate(
-                {
-                    "name": "AAK",
-                    "network": "XX",
-                    "location": "",
-                    "channel": channel,
-                    "latitude": 0.0,
-                    "longitude": 0.0,
-                }
+            AimbatSeismogram.model_validate(
+                {"begin_time": T0, "delta": 0.1, "channel_code": channel}
             )
 
     def test_naive_pick_time(self) -> None:
@@ -350,15 +382,12 @@ class TestValidatedFields:
             )
 
     @pytest.mark.parametrize(("channel", "component"), [("BHZ", "Z"), ("BH1", "1")])
-    def test_station_component(self, channel: str, component: str) -> None:
-        station = AimbatStation.model_validate(
-            {
-                "name": "AAK",
-                "network": "XX",
-                "location": "",
-                "channel": channel,
-                "latitude": 0.0,
-                "longitude": 0.0,
-            }
-        )
-        assert station.component == component
+    def test_seismogram_component(
+        self, session: Session, channel: str, component: str
+    ) -> None:
+        seismogram = make_seismogram(session, make_event(session), channel=channel)
+        assert seismogram.component == component
+        found = session.exec(
+            select(AimbatSeismogram.id).where(AimbatSeismogram.component == component)
+        ).all()
+        assert found == [seismogram.id]

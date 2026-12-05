@@ -7,7 +7,9 @@ Layout:
   - 20 seismograms: events 1 and 2 recorded at 7 stations each,
     event 3 recorded at 6 stations
 
-The SAC files carry their P picks, labelled in the `ka` header.
+The SAC files carry their channel codes in the `kcmpnm` header, and their P
+picks, labelled in the `ka` header. Each station has one sensor, with
+location code 00, at the station.
 """
 
 import json
@@ -21,7 +23,7 @@ from aimbat import actions
 from aimbat.core import create_project
 from aimbat.db import engine
 from aimbat.io import DataType
-from aimbat.models import AimbatEvent, AimbatStation
+from aimbat.models import AimbatEvent, AimbatSensor
 
 # ------------------------------------------------------------------ #
 # Metadata                                                            #
@@ -50,91 +52,71 @@ EVENTS: list[dict[str, Any]] = [
 
 STATIONS: list[dict[str, Any]] = [
     {
-        "name": "ANMO",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "ANMO",
         "latitude": 34.946,
         "longitude": -106.457,
         "elevation": 1820.0,
     },
     {
-        "name": "COLA",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "COLA",
         "latitude": 64.874,
         "longitude": -147.861,
         "elevation": 84.0,
     },
     {
-        "name": "GUMO",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "GUMO",
         "latitude": 13.589,
         "longitude": 144.868,
         "elevation": 74.0,
     },
     {
-        "name": "HRV",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "HRV",
         "latitude": 42.506,
         "longitude": -71.558,
         "elevation": 200.0,
     },
     {
-        "name": "MAJO",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "MAJO",
         "latitude": 36.536,
         "longitude": 138.204,
         "elevation": 399.0,
     },
     {
-        "name": "MIDW",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "MIDW",
         "latitude": 28.216,
         "longitude": -177.370,
         "elevation": 150.0,
     },
     {
-        "name": "POHA",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "POHA",
         "latitude": 19.757,
         "longitude": -155.531,
         "elevation": 1936.0,
     },
     {
-        "name": "SSPA",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "SSPA",
         "latitude": 40.636,
         "longitude": -77.888,
         "elevation": 270.0,
     },
     {
-        "name": "TATO",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "TATO",
         "latitude": 24.975,
         "longitude": 121.498,
         "elevation": 75.0,
     },
     {
-        "name": "YSS",
-        "network": "IU",
-        "location": "00",
-        "channel": "BHZ",
+        "network_code": "IU",
+        "station_code": "YSS",
         "latitude": 46.958,
         "longitude": 142.760,
         "elevation": 89.0,
@@ -174,33 +156,37 @@ workdir.mkdir(exist_ok=True)
 # 1. Initialise project
 create_project(engine)
 
-# 2. Register events and stations from JSON
+# 2. Register events, and stations with their sensors, from JSON
 event_files = [
     write_json(ev, workdir / f"event_{i:02d}.json") for i, ev in enumerate(EVENTS)
 ]
 actions.add_data(event_files, DataType.JSON_EVENT)
 station_files = [
-    write_json(st, workdir / f"station_{i:02d}.json") for i, st in enumerate(STATIONS)
+    write_json(
+        {"location_code": "00", "station": st}, workdir / f"station_{i:02d}.json"
+    )
+    for i, st in enumerate(STATIONS)
 ]
 actions.add_data(station_files, DataType.JSON_STATION)
 
-# 3. Look up the new records by time and by network and name
+# 3. Look up the new records by time and by sensor label
 with Session(engine) as session:
     event_by_time = {e.time: e.id for e in session.exec(select(AimbatEvent)).all()}
-    station_by_key = {
-        (s.network, s.name): s.id for s in session.exec(select(AimbatStation)).all()
+    sensor_by_label = {
+        str(s.identity): s.id for s in session.exec(select(AimbatSensor)).all()
     }
 
-# 4. Add the SAC files, linking each to its event and station
+# 4. Add the SAC files, linking each to its event and sensor
 for ev_idx, st_indices in EVENT_STATION_MAP.items():
     event_id = event_by_time[Timestamp(EVENTS[ev_idx]["time"])]
     for st_idx in st_indices:
         st_meta = STATIONS[st_idx]
+        label = f"{st_meta['network_code']}.{st_meta['station_code']}.00"
         actions.add_data(
             [sac_path(ev_idx, st_idx)],
             DataType.SAC,
             event_id=event_id,
-            station_id=station_by_key[(st_meta["network"], st_meta["name"])],
+            sensor_id=sensor_by_label[label],
         )
 
 # 5. Add the phase P on Z to each event, which takes its first snapshot
@@ -209,4 +195,4 @@ for event_id in event_by_time.values():
 
 print("Project ready.")
 print(f"  Events:   {len(event_by_time)}")
-print(f"  Stations: {len(station_by_key)}")
+print(f"  Sensors:  {len(sensor_by_label)}")

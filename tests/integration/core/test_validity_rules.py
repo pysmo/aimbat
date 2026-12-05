@@ -52,6 +52,7 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramQuality,
+    AimbatSensor,
     AimbatStation,
 )
 from aimbat.types import PhaseParameter, SeismogramParameter
@@ -162,11 +163,12 @@ def _seed(
         target = session.exec(
             select(AimbatSeismogram)
             .join(AimbatEvent)
+            .join(AimbatSensor)
             .join(AimbatStation)
             .order_by(
                 col(AimbatEvent.time),
-                col(AimbatStation.network),
-                col(AimbatStation.name),
+                col(AimbatStation.network_code),
+                col(AimbatStation.station_code),
             )
         ).first()
         assert target is not None

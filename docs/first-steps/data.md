@@ -24,9 +24,10 @@ for inspecting the raw data when something behaves unexpectedly.
 
 ## Data hierarchy
 
-A seismogram is a database record linking one data source to a station and an
-event. Stations and events are shared: many seismograms can reference the same
-event record. This matters when deleting items, below. An initial pick belongs
+A seismogram is a database record linking one data source to a sensor and an
+event, and it holds its channel code. A sensor belongs to a station, which may
+have several sensors, one per location code. Stations, sensors and events are
+shared: many seismograms can reference the same event record. This matters when deleting items, below. An initial pick belongs
 to a seismogram, one per phase name.
 
 Processing is organised by phase. A phase is one phase name on one component of
@@ -53,13 +54,13 @@ See [Phases and Picks](../usage/phases.md).
 
 !!! tip "Grouping is by metadata, not by file location"
 
-    Seismograms are grouped into events and stations solely by matching records
-    in the database, so any on-disk layout works. A station is matched by its
-    network, name, location and channel codes, and an event by its origin time,
-    exactly or within a small tolerance. A matched station placed further from
-    the stored record than `station_coordinate_tolerance`, or a matched event
-    whose coordinates differ from the stored record, is refused, naming both
-    data sources. See
+    Seismograms are grouped into events, stations and sensors solely by
+    matching records in the database, so any on-disk layout works. A station is
+    matched by its network and station codes, a sensor by its station and
+    location code, and an event by its origin time, exactly or within a small
+    tolerance. A matched sensor placed further from the stored record than
+    `sensor_coordinate_tolerance`, or a matched event whose coordinates differ
+    from the stored record, is refused, naming both data sources. See
     [Adding Data](../usage/data.md#refused-data-sources).
 
 A project can hold many events, each with any number of phases. ICCS, MCCC, and
@@ -71,17 +72,19 @@ running them. See [Selecting an Event and Phase](../usage/event-selection.md).
 Deletion follows the hierarchy:
 
 - Deleting[^1] an event deletes its phases and its seismograms. Deleting a
-  station deletes its seismograms.
+  station deletes its sensors and their seismograms, and deleting a sensor
+  deletes its seismograms.
 - Deleting a seismogram deletes its initial picks and its processing state in
-  every phase. It leaves its event and station in place, even if nothing else
-  references them.
+  every phase. It leaves its event, sensor and station in place, even if
+  nothing else references them.
 - Deleting a phase deletes its processing state and snapshots. The initial
   picks stay.
 
 !!! tip "The logic behind the rules"
 
-    An event or station can exist without any seismogram, but a seismogram
-    cannot exist without an event to record and a station to record it.
+    An event, station or sensor can exist without any seismogram, but a
+    seismogram cannot exist without an event to record and a sensor to record
+    it.
 
 `aimbat data prune` handles a vanished data source, such as a deleted SAC file
 or a moved directory. It removes every seismogram whose source can no longer be
@@ -167,9 +170,9 @@ If two characters are not enough, three are used, and so on.
 
 !!! tip "Identifying an item from its ID"
 
-    `#!bash aimbat utils lookup 6a` lists every event, station, seismogram and
-    snapshot whose ID starts with `6a`, each with a short description such as a
-    station's network and name. The same characters may belong to items of
+    `#!bash aimbat utils lookup 6a` lists every event, station, sensor,
+    seismogram and snapshot whose ID starts with `6a`, each with a short
+    description such as a station's label (`IU.ANMO`). The same characters may belong to items of
     different types, such as a station and a seismogram.
 
 [^1]:

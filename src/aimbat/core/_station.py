@@ -11,6 +11,7 @@ from aimbat.logger import logger
 from aimbat.models import (
     AimbatEvent,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatStation,
     AimbatStationRead,
     undefer_counts,
@@ -27,7 +28,7 @@ __all__ = [
 
 
 def delete_station(session: Session, station_id: UUID) -> None:
-    """Delete an AimbatStation, with its seismograms, from the database.
+    """Delete an AimbatStation, with its sensors and seismograms, from the database.
 
     Args:
         session: Database session.
@@ -84,6 +85,7 @@ def get_stations_in_event(
     statement = (
         select(AimbatStation)
         .distinct()
+        .join(AimbatSensor)
         .join(AimbatSeismogram)
         .where(AimbatSeismogram.event_id == event_id)
         # Only the read model reads the counts.
@@ -137,7 +139,8 @@ def dump_station_table(
     statement = select(AimbatStation)
     if event_id is not None:
         statement = (
-            statement.join(AimbatSeismogram)
+            statement.join(AimbatSensor)
+            .join(AimbatSeismogram)
             .where(AimbatSeismogram.event_id == event_id)
             .distinct()
         )

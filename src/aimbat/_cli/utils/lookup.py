@@ -6,7 +6,7 @@ __all__ = ["cli_utils_lookup"]
 
 
 def cli_utils_lookup(id: str, *, _: DebugParameter = DebugParameter()) -> None:
-    """Show which event, station, seismogram or snapshot an ID belongs to.
+    """Show which event, station, sensor, seismogram or snapshot an ID belongs to.
 
     Every record whose ID starts with `id` is listed, with a short
     description. A short ID is unique only among records of the same kind, so
@@ -24,6 +24,7 @@ def cli_utils_lookup(id: str, *, _: DebugParameter = DebugParameter()) -> None:
     from aimbat.models import (
         AimbatEvent,
         AimbatSeismogram,
+        AimbatSensor,
         AimbatSnapshot,
         AimbatStation,
         AimbatTypes,
@@ -34,6 +35,7 @@ def cli_utils_lookup(id: str, *, _: DebugParameter = DebugParameter()) -> None:
     kinds: dict[type[AimbatTypes], str] = {
         AimbatEvent: "Event",
         AimbatStation: "Station",
+        AimbatSensor: "Sensor",
         AimbatSeismogram: "Seismogram",
         AimbatSnapshot: "Snapshot",
     }
@@ -48,5 +50,7 @@ def cli_utils_lookup(id: str, *, _: DebugParameter = DebugParameter()) -> None:
             ):
                 table.add_row(kind, short_id, escape(description))
     if not table.rows:
-        raise ValueError(f"No event, station, seismogram or snapshot has ID {id}.")
+        raise ValueError(
+            f"No event, station, sensor, seismogram or snapshot has ID {id}."
+        )
     Console().print(table)

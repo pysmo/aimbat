@@ -626,9 +626,7 @@ def dump_snapshot_results(
         live_seismograms = {
             s.id: s
             for s in session.exec(
-                select(AimbatSeismogram)
-                .where(col(AimbatSeismogram.id).in_(frozen_ids))
-                .options(selectinload(rel(AimbatSeismogram.station)))
+                select(AimbatSeismogram).where(col(AimbatSeismogram.id).in_(frozen_ids))
             ).all()
         }
 

@@ -33,6 +33,7 @@ from aimbat.models import (
     AimbatPhase,
     AimbatPick,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
 )
@@ -176,23 +177,24 @@ class TestPhases:
 
 
 def _station_pair(tmp_path: Path) -> tuple[Path, Path]:
-    """One station's data sources in two events, with the same coordinates."""
+    """One sensor's data sources in two events, with the same coordinates."""
     first, second = (
         _copy(sorted((ICCS_EVENTS_DIR / name).glob("AK.BWN*")), tmp_path / name)[0]
         for name in ("iraq", "solomon_islands")
     )
+    _edit(second, stdp=SAC.from_file(first).native.stdp)
     return first, second
 
 
-class TestStationCoordinates:
-    """A station placed within `station_coordinate_tolerance` keeps its record."""
+class TestSensorCoordinates:
+    """A sensor placed within `sensor_coordinate_tolerance` keeps its record."""
 
     @pytest.mark.parametrize(
         "headers",
-        [{"stla": 0.0005}, {"stel": 50.0}],
-        ids=["horizontal", "elevation"],
+        [{"stla": 0.0005}, {"stel": 50.0}, {"stdp": 50.0}],
+        ids=["horizontal", "elevation", "depth"],
     )
-    def test_within_the_tolerance_keeps_the_stored_station(
+    def test_within_the_tolerance_keeps_the_stored_sensor(
         self, engine: Engine, tmp_path: Path, headers: dict[str, float]
     ) -> None:
         first, second = _station_pair(tmp_path)
@@ -200,7 +202,7 @@ class TestStationCoordinates:
         _edit(second, **{k: getattr(native, k) + v for k, v in headers.items()})
         actions.add_data([first], DataType.SAC, engine=engine)
         with Session(engine) as session:
-            (before,) = session.exec(select(AimbatStation)).all()
+            (before,) = session.exec(select(AimbatSensor)).all()
             before = before.model_copy()
 
         messages: list[str] = []
@@ -211,19 +213,20 @@ class TestStationCoordinates:
             logger.remove(sink)
 
         with Session(engine) as session:
-            (after,) = session.exec(select(AimbatStation)).all()
-            assert (after.latitude, after.longitude, after.elevation) == (
+            (after,) = session.exec(select(AimbatSensor)).all()
+            assert (after.latitude, after.longitude, after.elevation, after.depth) == (
                 before.latitude,
                 before.longitude,
                 before.elevation,
+                before.depth,
             )
             assert count(engine, AimbatSeismogram) == 2
-        assert any("Keeping the stored coordinates" in m for m in messages)
+        assert any("Keeping the stored values" in m for m in messages)
 
     @pytest.mark.parametrize(
         "headers",
-        [{"stla": 0.1}, {"stel": 150.0}],
-        ids=["horizontal", "elevation"],
+        [{"stla": 0.1}, {"stel": 150.0}, {"stdp": 150.0}],
+        ids=["horizontal", "elevation", "depth"],
     )
     def test_beyond_the_tolerance_is_refused(
         self, engine: Engine, tmp_path: Path, headers: dict[str, float]
@@ -239,10 +242,59 @@ class TestStationCoordinates:
             actions.add_data([second], DataType.SAC, engine=engine)
         assert count(engine, AimbatSeismogram) == 1
 
+    def test_missing_depth_is_zero(self, engine: Engine, tmp_path: Path) -> None:
+        first, second = _station_pair(tmp_path)
+        _edit(first, stdp=0.0)
+        _edit(second, stdp=None)
+        actions.add_data([first, second], DataType.SAC, engine=engine)
+        assert count(engine, AimbatSensor) == 1
+        assert count(engine, AimbatSeismogram) == 2
+
+    def test_missing_depth_is_named_as_missing(
+        self, engine: Engine, tmp_path: Path
+    ) -> None:
+        """The refusal shows the depth each data source gives, not the 0 it counts as."""
+        first, second = _station_pair(tmp_path)
+        _edit(first, stdp=150.0)
+        _edit(second, stdp=None)
+        actions.add_data([first], DataType.SAC, engine=engine)
+        with pytest.raises(ValueError, match=r"depth None \(stored 150\.0\)"):
+            actions.add_data([second], DataType.SAC, engine=engine)
+
+    def test_elevation_on_one_side_only_is_refused(
+        self, engine: Engine, tmp_path: Path
+    ) -> None:
+        first, second = _station_pair(tmp_path)
+        _edit(second, stel=None)
+        actions.add_data([first], DataType.SAC, engine=engine)
+        with pytest.raises(ValueError, match="differs from the one read from"):
+            actions.add_data([second], DataType.SAC, engine=engine)
+
+    def test_station_location_is_not_checked(
+        self, engine: Engine, tmp_path: Path
+    ) -> None:
+        """A second sensor far from the station keeps the stored station location."""
+        first, second = _station_pair(tmp_path)
+        stla = SAC.from_file(second).native.stla
+        assert stla is not None
+        _edit(second, khole="10", stla=stla + 1.0)
+        actions.add_data([first], DataType.SAC, engine=engine)
+        with Session(engine) as session:
+            stored = session.exec(select(AimbatStation)).one()
+            before = (stored.latitude, stored.longitude)
+        actions.add_data([second], DataType.SAC, engine=engine)
+        with Session(engine) as session:
+            station = session.exec(select(AimbatStation)).one()
+            assert (station.latitude, station.longitude) == before
+            sensors = session.exec(select(AimbatSensor)).all()
+            assert {s.location_code for s in sensors} == {"", "10"}
+            moved = next(s for s in sensors if s.location_code == "10")
+            assert moved.latitude == pytest.approx(stla + 1.0)
+
     def test_the_tolerance_is_a_setting(
         self, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(settings, "station_coordinate_tolerance", 10.0)
+        monkeypatch.setattr(settings, "sensor_coordinate_tolerance", 10.0)
         first, second = _station_pair(tmp_path)
         _edit(second, stel=getattr(SAC.from_file(second).native, "stel") + 50.0)
         actions.add_data([first], DataType.SAC, engine=engine)
@@ -291,7 +343,9 @@ class TestRefusals:
             iraq = session.exec(
                 select(AimbatEvent.id).order_by(AimbatEvent.time.desc())  # type: ignore[attr-defined]
             ).first()
-        with pytest.raises(ValueError, match="linked to another station or event"):
+        with pytest.raises(
+            ValueError, match="linked to another sensor, channel or event"
+        ):
             actions.add_data(fiji[:1], DataType.SAC, event_id=iraq, engine=engine)
 
     @pytest.mark.parametrize(
@@ -319,10 +373,34 @@ class TestRefusals:
             actions.add_data(paths, DataType.SAC, engine=engine)
         assert count(engine, AimbatSeismogram) == 0
 
-    def test_channel_without_a_component(
-        self, engine: Engine, fiji: list[Path]
+    def test_two_instruments_on_one_location_code(
+        self, engine: Engine, tmp_path: Path
     ) -> None:
-        _edit(fiji[0], kcmpnm="BH")
+        """HHZ and HNZ of one sensor for one event are two waveforms of one station."""
+        first = _copy(sorted((ICCS_EVENTS_DIR / "iraq").glob("AK.BWN*")), tmp_path)[0]
+        second = Path(shutil.copy(first, tmp_path / "AK.BWN.--.HNZ"))
+        _edit(first, kcmpnm="HHZ")
+        _edit(second, kcmpnm="HNZ")
+        with pytest.raises(ValueError, match="one seismogram per event"):
+            actions.add_data([first, second], DataType.SAC, engine=engine)
+        assert count(engine, AimbatSeismogram) == 0
+
+    def test_two_instruments_for_two_events(
+        self, engine: Engine, tmp_path: Path
+    ) -> None:
+        """HHZ for one event and HNZ for another give one waveform per stack."""
+        first, second = _station_pair(tmp_path)
+        _edit(first, kcmpnm="HHZ")
+        _edit(second, kcmpnm="HNZ")
+        actions.add_data([first, second], DataType.SAC, engine=engine)
+        assert count(engine, AimbatSensor) == 1
+        assert count(engine, AimbatSeismogram) == 2
+
+    @pytest.mark.parametrize("code", ["BH", "bhz"])
+    def test_invalid_channel_code(
+        self, engine: Engine, fiji: list[Path], code: str
+    ) -> None:
+        _edit(fiji[0], kcmpnm=code)
         with pytest.raises(ValidationError):
             actions.add_data(fiji, DataType.SAC, engine=engine)
         assert count(engine, AimbatSeismogram) == 0
@@ -336,10 +414,10 @@ def _pick_entries(
     with Session(engine) as session:
         return [
             {
-                "network": s.station.network,
-                "station": s.station.name,
-                "location": s.station.location,
-                "channel": s.station.channel,
+                "network_code": s.station.network_code,
+                "station_code": s.station.station_code,
+                "location_code": s.sensor.location_code,
+                "channel_code": s.channel_code,
                 "event_time": s.event.time.isoformat(),
                 "phase": phase,
                 "time": (picks[(s.id, "P")] + offset).isoformat(),
@@ -463,7 +541,7 @@ class TestJsonPicks:
         assert not result.warnings
 
     def test_phases_ignores_other_entries(self, loaded: Engine, tmp_path: Path) -> None:
-        unknown = dict(_pick_entries(loaded, "S")[0], station="NOPE")
+        unknown = dict(_pick_entries(loaded, "S")[0], station_code="NOPE")
         path = _pick_file(tmp_path / "picks.json", [unknown])
         result = actions.add_data(
             [path], DataType.JSON_PICKS, phases=["P"], engine=loaded
@@ -511,11 +589,25 @@ class TestJsonPicks:
         with pytest.raises(ValueError, match="entry 0 and .* in entry 1"):
             actions.add_data([path], DataType.JSON_PICKS, engine=loaded)
 
+    @pytest.mark.parametrize("location", ["--", "  "])
+    def test_location_codes_are_normalised(
+        self, loaded: Engine, tmp_path: Path, location: str
+    ) -> None:
+        entries = [
+            dict(e, location_code=location)
+            for e in _pick_entries(loaded, "S")
+            if e["location_code"] == ""
+        ]
+        assert entries
+        path = _pick_file(tmp_path / "picks.json", entries)
+        actions.add_data([path], DataType.JSON_PICKS, engine=loaded)
+        assert sum(name == "S" for _, name in _picks(loaded)) == len(entries)
+
     def test_pick_without_a_seismogram_is_refused(
         self, loaded: Engine, tmp_path: Path
     ) -> None:
         entries = _pick_entries(loaded, "S")
-        entries[-1]["station"] = "NOPE"
+        entries[-1]["station_code"] = "NOPE"
         path = _pick_file(tmp_path / "picks.json", entries)
         with pytest.raises(ValueError, match="matches no seismogram"):
             actions.add_data([path], DataType.JSON_PICKS, engine=loaded)
@@ -548,8 +640,8 @@ class TestJsonPicks:
         with pytest.raises(ValueError, match="after the end of its seismogram"):
             actions.add_data([path], DataType.JSON_PICKS, engine=loaded)
 
-    @pytest.mark.parametrize("record", ["station_id", "event_id"])
-    def test_station_or_event_id_is_refused(
+    @pytest.mark.parametrize("record", ["sensor_id", "event_id"])
+    def test_sensor_or_event_id_is_refused(
         self, loaded: Engine, tmp_path: Path, record: str
     ) -> None:
         path = _pick_file(tmp_path / "picks.json", _pick_entries(loaded, "S"))

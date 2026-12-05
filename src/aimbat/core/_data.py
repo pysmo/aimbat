@@ -1,10 +1,10 @@
 """Add data sources to an AIMBAT project.
 
-Each data source supplies what its data type can: a station, an event, a
-seismogram and initial picks, or only initial picks for seismograms already
-in the project. Stations, events and seismograms already in the project are
-reused, and initial picks are written by (seismogram, phase name), the later
-command winning. Nothing is deleted. A
+Each data source supplies what its data type can: a sensor with its station,
+an event, a seismogram and initial picks, or only initial picks for
+seismograms already in the project. Stations, sensors, events and seismograms
+already in the project are reused, and initial picks are written by
+(seismogram, phase name), the later command winning. Nothing is deleted. A
 data source that the models cannot represent is refused, and the whole call
 with it.
 """
@@ -20,7 +20,6 @@ from uuid import UUID
 import numpy as np
 from pandas import Timedelta, Timestamp
 from pydantic import TypeAdapter
-from sqlalchemy import func
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, col, select
 
@@ -36,7 +35,7 @@ from aimbat.io import (
     supports_event_creation,
     supports_pick_records_reading,
     supports_seismogram_creation,
-    supports_station_creation,
+    supports_sensor_creation,
 )
 from aimbat.logger import logger
 from aimbat.models import (
@@ -45,6 +44,7 @@ from aimbat.models import (
     AimbatPhase,
     AimbatPick,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatStation,
 )
 from aimbat.types import PydanticPhaseName
@@ -73,7 +73,7 @@ class PickChange:
 
     seismogram_id: UUID
     channel: str
-    """Network, station, location and channel codes of the seismogram."""
+    """Label of the seismogram's channel, such as `IU.ANMO.00.BHZ`."""
     phase_name: str
     time: Timestamp
     previous: Timestamp | None
@@ -88,6 +88,7 @@ class AddedSource:
 
     sourcename: str
     seismogram_id: UUID
+    sensor_id: UUID
     station_id: UUID
     event_id: UUID
 
@@ -100,6 +101,8 @@ class AddDataReport:
     """Data sources with a seismogram, new or already in the project."""
     existing_station_ids: set[UUID] = field(default_factory=set)
     """Stations in the project before the call."""
+    existing_sensor_ids: set[UUID] = field(default_factory=set)
+    """Sensors in the project before the call."""
     existing_event_ids: set[UUID] = field(default_factory=set)
     """Events in the project before the call."""
     existing_seismogram_ids: set[UUID] = field(default_factory=set)
@@ -129,7 +132,7 @@ def _same(a: float | None, b: float | None) -> bool:
 
 
 def _stored_source(session: Session, filters: Sequence[Any]) -> Callable[[], str]:
-    """Return a function that names a data source of a stored station or event, for messages."""
+    """Return a function that names a data source of a stored sensor or event, for messages."""
 
     def name() -> str:
         sourcename = session.exec(
@@ -146,12 +149,12 @@ def _stored_source(session: Session, filters: Sequence[Any]) -> Callable[[], str
 def _refuse_moved(
     what: str,
     fields: Sequence[str],
-    new: AimbatStation | AimbatEvent,
-    stored: AimbatStation | AimbatEvent,
+    new: AimbatEvent,
+    stored: AimbatEvent,
     sourcename: str,
     stored_source: Callable[[], str],
 ) -> None:
-    """Refuse a station or event whose coordinates differ from the stored record."""
+    """Refuse an event whose coordinates differ from the stored record."""
     moved = _moved_fields(fields, new, stored)
     if moved:
         raise ValueError(
@@ -162,78 +165,130 @@ def _refuse_moved(
 
 def _link_station(
     session: Session, new_station: AimbatStation, sourcename: str
-) -> AimbatStation:
-    """Return the project's station with the codes of `new_station`, or add it."""
+) -> AimbatStation | None:
+    """Return the project's station with the identity of `new_station`, if any.
+
+    A stored station keeps its location. A different location in a later
+    data source is only logged.
+    """
     stored = session.exec(
         select(AimbatStation)
-        .where(AimbatStation.network == new_station.network)
-        .where(AimbatStation.name == new_station.name)
-        .where(AimbatStation.location == new_station.location)
-        .where(AimbatStation.channel == new_station.channel)
+        .where(AimbatStation.network_code == new_station.network_code)
+        .where(AimbatStation.station_code == new_station.station_code)
     ).one_or_none()
-    if stored is None:
-        logger.debug(f"Adding station {new_station.network}.{new_station.name}.")
-        session.add(new_station)
-        return new_station
-    _check_station_moved(
-        new_station,
-        stored,
-        sourcename,
-        _stored_source(session, [AimbatSeismogram.station_id == stored.id]),
-    )
+    if stored is not None and not all(
+        _same(getattr(new_station, name), getattr(stored, name))
+        for name in ("latitude", "longitude", "elevation")
+    ):
+        logger.debug(
+            f"Station {stored.identity} in {sourcename} is placed elsewhere than "
+            + "the stored station. Keeping the stored location."
+        )
     return stored
 
 
-def _check_station_moved(
-    new: AimbatStation,
-    stored: AimbatStation,
+def _link_sensor(
+    session: Session, new_sensor: AimbatSensor, sourcename: str
+) -> AimbatSensor:
+    """Return the project's sensor with the identity of `new_sensor`, or add it.
+
+    Raises:
+        ValueError: If the stored sensor is placed elsewhere (see
+            `_check_sensor_moved`).
+    """
+    station = _link_station(session, new_sensor.station, sourcename)
+    if station is None:
+        logger.debug(f"Adding station {new_sensor.station.identity}.")
+        session.add(new_sensor.station)
+    else:
+        stored = session.exec(
+            select(AimbatSensor)
+            .where(AimbatSensor.station_id == station.id)
+            .where(AimbatSensor.location_code == new_sensor.location_code)
+        ).one_or_none()
+        if stored is not None:
+            _check_sensor_moved(
+                new_sensor,
+                stored,
+                sourcename,
+                _stored_source(session, [AimbatSeismogram.sensor_id == stored.id]),
+            )
+            return stored
+        new_sensor.station = station
+    logger.debug(f"Adding sensor {new_sensor.identity}.")
+    session.add(new_sensor)
+    return new_sensor
+
+
+def _sensor_values(sensor: AimbatSensor) -> dict[str, float | None]:
+    """Return the location, elevation and depth of a sensor, a missing depth as 0."""
+    return {
+        "latitude": sensor.latitude,
+        "longitude": sensor.longitude,
+        "elevation": sensor.elevation,
+        "depth": sensor.depth if sensor.depth is not None else 0.0,
+    }
+
+
+def _check_sensor_moved(
+    new: AimbatSensor,
+    stored: AimbatSensor,
     sourcename: str,
     stored_source: Callable[[], str],
 ) -> None:
-    """Refuse a station placed beyond `settings.station_coordinate_tolerance`.
+    """Refuse a sensor placed beyond `settings.sensor_coordinate_tolerance`.
 
-    Within the tolerance the stored coordinates are kept, and a difference is
-    logged.
+    A missing depth counts as 0. Within the tolerance the stored values are
+    kept, and a difference is logged.
 
     Raises:
-        ValueError: If the station is placed further from the stored one than
-            the tolerance, horizontally or in elevation, or has an elevation
-            where the stored one has none or the other way round.
+        ValueError: If the sensor is placed further from the stored one than
+            the tolerance, horizontally, in elevation or in depth, or has an
+            elevation where the stored one has none or the other way round.
     """
-    fields = ("latitude", "longitude", "elevation")
-    if all(_same(getattr(new, name), getattr(stored, name)) for name in fields):
+    new_values, stored_values = _sensor_values(new), _sensor_values(stored)
+    differing = [
+        name for name in new_values if not _same(new_values[name], stored_values[name])
+    ]
+    if not differing:
         return
-    label = f"Station {new.network}.{new.name}.{new.location}.{new.channel}"
-    moved = _moved_fields(fields, new, stored)
+    label = f"Sensor {new.identity}"
+    moved = ", ".join(
+        f"{name} {getattr(new, name)} (stored {getattr(stored, name)})"
+        for name in differing
+    )
     source = stored_source()
     if (new.elevation is None) != (stored.elevation is None):
         raise ValueError(
             f"{label} in {sourcename} differs from the one read from "
             + f"{source}: {moved}."
         )
-    tolerance = settings.station_coordinate_tolerance
+    tolerance = settings.sensor_coordinate_tolerance
     horizontal = distance(new, stored)
-    gap = f"{horizontal:.1f} m horizontally"
     vertical = 0.0
     if new.elevation is not None and stored.elevation is not None:
         vertical = abs(new.elevation - stored.elevation)
-        gap += f", {vertical:.1f} m in elevation"
-    if max(horizontal, vertical) > tolerance:
+    depth = abs((new.depth or 0.0) - (stored.depth or 0.0))
+    gap = (
+        f"{horizontal:.1f} m horizontally, {vertical:.1f} m in elevation and "
+        + f"{depth:.1f} m in depth"
+    )
+    if max(horizontal, vertical, depth) > tolerance:
         raise ValueError(
             f"{label} in {sourcename} is {gap} from the one read from "
-            + f"{source}, beyond the tolerance of {tolerance:g} m: {moved}."
+            + f"{source}, beyond the tolerance of {tolerance:g} m: {moved}. "
+            + "Either the metadata of one data source is wrong, or the sensor "
+            + "was moved and needs a new location code. If the two data "
+            + "sources describe different instruments that share a location "
+            + "code, only one of them can be imported."
         )
     logger.info(
         f"{label} in {sourcename} is {gap} from the one read from "
-        + f"{source}. Keeping the stored coordinates."
+        + f"{source}. Keeping the stored values."
     )
 
 
-def _moved_fields(
-    fields: Sequence[str],
-    new: AimbatStation | AimbatEvent,
-    stored: AimbatStation | AimbatEvent,
-) -> str:
+def _moved_fields(fields: Sequence[str], new: AimbatEvent, stored: AimbatEvent) -> str:
     """List the fields of `new` that differ from `stored`, with both values."""
     return ", ".join(
         f"{name} {getattr(new, name)} (stored {getattr(stored, name)})"
@@ -323,7 +378,7 @@ def _link_event(
 def _link_seismogram(
     session: Session,
     new_seismogram: AimbatSeismogram,
-    station: AimbatStation,
+    sensor: AimbatSensor,
     event: AimbatEvent,
     sourcename: str,
     datatype: DataType,
@@ -332,9 +387,9 @@ def _link_seismogram(
     """Return the project's seismogram of `sourcename`, or add it.
 
     Raises:
-        ValueError: If the stored seismogram is linked to another station or
-            event, or the event already has a seismogram with the network,
-            station name and component of `station`.
+        ValueError: If the stored seismogram is linked to another sensor,
+            channel or event, or the event already has a seismogram of the
+            station of `sensor` on the same component.
     """
     stored = session.exec(
         select(AimbatSeismogram)
@@ -342,33 +397,36 @@ def _link_seismogram(
         .where(AimbatDataSource.sourcename == sourcename)
     ).one_or_none()
     if stored is not None:
-        if stored.station_id != station.id or stored.event_id != event.id:
+        if (
+            stored.sensor_id != sensor.id
+            or stored.event_id != event.id
+            or stored.channel_code != new_seismogram.channel_code
+        ):
             raise ValueError(
                 f"Seismogram {stored.id} of {sourcename} is linked to another "
-                + "station or event. Its station and event do not change: "
-                + "delete it and add it again."
+                + "sensor, channel or event. These do not change: delete it "
+                + "and add it again."
             )
         return stored
 
+    component = new_seismogram.component
     other = session.exec(
         select(AimbatDataSource.sourcename)
         .join(AimbatSeismogram)
-        .join(AimbatStation)
+        .join(AimbatSensor)
         .where(AimbatSeismogram.event_id == event.id)
-        .where(AimbatStation.network == station.network)
-        .where(AimbatStation.name == station.name)
-        .where(func.substr(col(AimbatStation.channel), 3, 1) == station.component)
+        .where(AimbatSensor.station_id == sensor.station.id)
+        .where(AimbatSeismogram.component == component)
     ).first()
     if other is not None:
         raise ValueError(
-            f"{sourcename} and {other} both hold component {station.component} "
-            + f"of station {station.network}.{station.name} for event "
-            + f"{event.time}. A project holds one seismogram per event, "
-            + "station and component."
+            f"{sourcename} and {other} both hold component {component} of "
+            + f"station {sensor.station.identity} for event {event.time}. A "
+            + "project holds one seismogram per event, station and component."
         )
 
     logger.debug(f"Adding seismogram with data source {sourcename}.")
-    new_seismogram.station = station
+    new_seismogram.sensor = sensor
     new_seismogram.event = event
     session.add(new_seismogram)
     session.add(
@@ -417,10 +475,6 @@ def _source_picks(
     return {name: time for name, (time, _) in times.items()}
 
 
-def _channel_name(station: AimbatStation) -> str:
-    return f"{station.network}.{station.name}.{station.location}.{station.channel}"
-
-
 def _write_picks(
     session: Session,
     seismogram: AimbatSeismogram,
@@ -459,7 +513,7 @@ def _write_picks(
         changes.append(
             PickChange(
                 seismogram_id=seismogram.id,
-                channel=_channel_name(seismogram.station),
+                channel=str(seismogram.channel),
                 phase_name=name,
                 time=time,
                 previous=pick.time if pick is not None else None,
@@ -481,7 +535,7 @@ def _process_datasource(
     session: Session,
     sourcename: str,
     datatype: DataType,
-    station_id: UUID | None,
+    sensor_id: UUID | None,
     event_id: UUID | None,
     batch: _Batch,
 ) -> tuple[AddedSource | None, list[PickChange]]:
@@ -494,19 +548,19 @@ def _process_datasource(
     records = read_source_records(
         sourcename,
         datatype,
-        station=station_id is None and supports_station_creation(datatype),
+        sensor=sensor_id is None and supports_sensor_creation(datatype),
         event=event_id is None and supports_event_creation(datatype),
         seismogram=with_seismogram,
         picks=with_seismogram,
     )
 
-    station: AimbatStation | None
-    if station_id is not None:
-        station = session.get_one(AimbatStation, station_id)
-    elif records.station is not None:
-        station = _link_station(session, records.station, sourcename)
+    sensor: AimbatSensor | None
+    if sensor_id is not None:
+        sensor = session.get_one(AimbatSensor, sensor_id)
+    elif records.sensor is not None:
+        sensor = _link_sensor(session, records.sensor, sourcename)
     else:
-        station = None
+        sensor = None
 
     event: AimbatEvent | None
     if event_id is not None:
@@ -518,9 +572,9 @@ def _process_datasource(
 
     if records.seismogram is None:
         return None, []
-    if station is None:
+    if sensor is None:
         raise ValueError(
-            f"{datatype} does not support station creation. Provide a station ID."
+            f"{datatype} does not support sensor creation. Provide a sensor ID."
         )
     if event is None:
         raise ValueError(
@@ -528,7 +582,7 @@ def _process_datasource(
         )
 
     seismogram = _link_seismogram(
-        session, records.seismogram, station, event, sourcename, datatype, batch
+        session, records.seismogram, sensor, event, sourcename, datatype, batch
     )
     session.flush()
     times = _source_picks(records.picks, sourcename, batch.phases)
@@ -547,7 +601,8 @@ def _process_datasource(
     added = AddedSource(
         sourcename=sourcename,
         seismogram_id=seismogram.id,
-        station_id=station.id,
+        sensor_id=sensor.id,
+        station_id=sensor.station.id,
         event_id=event.id,
     )
     return added, changes
@@ -573,22 +628,24 @@ def _resolve_seismogram(
         event_filter = col(AimbatEvent.time).between(
             event_time - tolerance, event_time + tolerance
         )
+    channel = record.channel
     found = session.exec(
         select(AimbatSeismogram)
+        .join(AimbatSensor)
         .join(AimbatStation)
         .join(AimbatEvent)
-        .where(AimbatStation.network == record.network)
-        .where(AimbatStation.name == record.station)
-        .where(AimbatStation.location == record.location)
-        .where(AimbatStation.channel == record.channel)
+        .where(AimbatStation.network_code == channel.sensor.station.network_code)
+        .where(AimbatStation.station_code == channel.sensor.station.station_code)
+        .where(AimbatSensor.location_code == channel.sensor.location_code)
+        .where(AimbatSeismogram.channel_code == channel.channel_code)
         .where(event_filter)
     ).all()
     if len(found) == 1:
         return found[0]
     what = (
         f"{sourcename} has a pick for phase {record.pick.phase_name} in "
-        + f"{record.pick.field}, for channel {record.network}.{record.station}."
-        + f"{record.location}.{record.channel} and event {record.event_time},"
+        + f"{record.pick.field}, for channel {channel} and event "
+        + f"{record.event_time},"
     )
     if not found:
         raise ValueError(f"{what} that matches no seismogram in the project.")
@@ -638,7 +695,7 @@ def add_data_to_project(
     session: Session,
     data_sources: Sequence[os.PathLike[str] | str],
     data_type: DataType,
-    station_id: UUID | None = None,
+    sensor_id: UUID | None = None,
     event_id: UUID | None = None,
     phases: Sequence[str] | None = None,
     dry_run: bool = False,
@@ -647,30 +704,31 @@ def add_data_to_project(
     """Add data sources to a project.
 
     Every data source is read, those already in the project included. Each
-    supplies what its data type can: a station, an event, a seismogram and
-    initial picks. A data type that creates no seismogram (`JSON_STATION`,
-    `JSON_EVENT`) adds only its station or event. A data type whose picks
-    name their own seismograms (`JSON_PICKS`) adds only picks, to
-    seismograms already in the project, and is not recorded as a data
-    source.
+    supplies what its data type can: a sensor with its station, an event, a
+    seismogram and initial picks. A data type that creates no seismogram
+    (`JSON_STATION`, `JSON_EVENT`) adds only its sensor or event. A data
+    type whose picks name their own seismograms (`JSON_PICKS`) adds only
+    picks, to seismograms already in the project, and is not recorded as a
+    data source.
 
-    A station is reused by its codes, an event by its time (see
-    `settings.event_duplicate_tolerance`), and a seismogram by its data
-    source. A data source is stored by its resolved absolute path, so a
-    relative path names the same data source from any working directory.
-    Initial picks are written by seismogram and phase name. A new
-    seismogram gets seismogram parameters in each existing phase it is a
-    member of. Nothing is deleted. A pick that is new or changes time, with
-    a phase name not in the IASPEI standard phase list, is stored with a
-    warning in the report.
+    A station and a sensor are reused by their identities, an event by its
+    time (see `settings.event_duplicate_tolerance`), and a seismogram by its
+    data source. A stored station keeps the location it was added with. A
+    data source is stored by its resolved absolute path, so a relative path
+    names the same data source from any working directory. Initial picks
+    are written by seismogram and phase name. A new seismogram gets
+    seismogram parameters in each existing phase it is a member of. Nothing
+    is deleted. A pick that is new or changes time, with a phase name not in
+    the IASPEI standard phase list, is stored with a warning in the report.
 
     Refused, with nothing stored:
 
-    - a reused station placed further than
-      `settings.station_coordinate_tolerance` from the stored one, or a
+    - a reused sensor placed further than
+      `settings.sensor_coordinate_tolerance` from the stored one, or a
       reused event whose coordinates differ beyond float32 precision, naming
       both data sources;
-    - a data source already in the project, with another station or event;
+    - a data source already in the project, with another sensor, channel
+      or event;
     - a second seismogram for an event, station and component;
     - without `phases`, a pick without a phase name;
     - a data source that gives two times for one phase name;
@@ -683,8 +741,8 @@ def add_data_to_project(
         session: Database session.
         data_sources: Data sources to add.
         data_type: Data type of the data sources.
-        station_id: Existing station to link every data source to, instead
-            of the station read from each source.
+        sensor_id: Existing sensor to link every data source to, instead of
+            the sensor read from each source.
         event_id: Existing event to link every data source to, instead of
             the event read from each source.
         phases: Names of the phases whose picks are stored. Other picks,
@@ -696,8 +754,8 @@ def add_data_to_project(
 
     Raises:
         FileNotFoundError: If a data source does not exist.
-        NoResultFound: If `station_id` or `event_id` names no record.
-        ValueError: If `station_id` or `event_id` is given for a data type
+        NoResultFound: If `sensor_id` or `event_id` names no record.
+        ValueError: If `sensor_id` or `event_id` is given for a data type
             whose picks name their own seismograms.
         ValueError: If a data source is refused, with a `Data source: <name>`
             note naming it.
@@ -710,13 +768,13 @@ def add_data_to_project(
     if missing:
         raise FileNotFoundError("Data source(s) not found: " + ", ".join(missing))
     picks_only = supports_pick_records_reading(data_type)
-    if picks_only and (station_id is not None or event_id is not None):
+    if picks_only and (sensor_id is not None or event_id is not None):
         raise ValueError(
-            f"{data_type} names the seismogram of each pick. A station or event "
+            f"{data_type} names the seismogram of each pick. A sensor or event "
             + "ID does not apply."
         )
-    if station_id is not None and session.get(AimbatStation, station_id) is None:
-        raise NoResultFound(f"No station found with ID {station_id}.")
+    if sensor_id is not None and session.get(AimbatSensor, sensor_id) is None:
+        raise NoResultFound(f"No sensor found with ID {sensor_id}.")
     if event_id is not None and session.get(AimbatEvent, event_id) is None:
         raise NoResultFound(f"No event found with ID {event_id}.")
 
@@ -727,6 +785,7 @@ def add_data_to_project(
     )
     report = AddDataReport(
         existing_station_ids=set(session.exec(select(AimbatStation.id)).all()),
+        existing_sensor_ids=set(session.exec(select(AimbatSensor.id)).all()),
         existing_event_ids=set(session.exec(select(AimbatEvent.id)).all()),
         existing_seismogram_ids=set(session.exec(select(AimbatSeismogram.id)).all()),
     )
@@ -744,7 +803,7 @@ def add_data_to_project(
                         )
                     else:
                         added, changes = _process_datasource(
-                            session, sourcename, data_type, station_id, event_id, batch
+                            session, sourcename, data_type, sensor_id, event_id, batch
                         )
                 except Exception as exc:
                     exc.add_note(f"Data source: {sourcename}")

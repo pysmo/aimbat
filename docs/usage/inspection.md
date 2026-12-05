@@ -69,18 +69,19 @@ Every seismogram recorded at one station across all events in the project,
 stacked vertically in order of event time, with time since the event origin on
 the x-axis. The initial picks are marked as in the event view. Useful for
 telling whether a station is consistently problematic or the issue is isolated
-to one event.
+to one event. `--component` limits the plot to one component, and defaults to
+`DEFAULT_COMPONENT` where that is set.
 
 === "CLI"
 
     ```bash
-    aimbat station plotseis <STATION_ID>
+    aimbat station plotseis <STATION_ID> --component Z
     ```
 
 === "Shell"
 
     ```bash
-    station plotseis <STATION_ID>
+    station plotseis <STATION_ID> --component Z
     ```
 
 === "TUI"

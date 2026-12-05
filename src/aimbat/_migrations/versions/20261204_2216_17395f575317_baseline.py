@@ -1,8 +1,8 @@
 """baseline
 
-Revision ID: c2d04c49b0c7
+Revision ID: 17395f575317
 Revises:
-Create Date: 2026-11-29 14:06:33.751674+00:00
+Create Date: 2026-12-04 22:16:07.782217+00:00
 
 """
 
@@ -15,7 +15,7 @@ from alembic import op
 import aimbat.types
 
 # revision identifiers, used by Alembic.
-revision: str = "c2d04c49b0c7"
+revision: str = "17395f575317"
 down_revision: str | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -38,20 +38,16 @@ def upgrade() -> None:
     op.create_table(
         "aimbatstation",
         sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("name", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
-        sa.Column("network", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
-        sa.Column("location", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
-        sa.Column("channel", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column("network_code", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column("station_code", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
         sa.Column("latitude", sa.Float(), nullable=False),
         sa.Column("longitude", sa.Float(), nullable=False),
         sa.Column("elevation", sa.Float(), nullable=True),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
-            "network",
-            "name",
-            "location",
-            "channel",
-            name="uq_aimbatstation_network_name_location_channel",
+            "network_code",
+            "station_code",
+            name="uq_aimbatstation_network_code_station_code",
         ),
     )
     op.create_table(
@@ -70,51 +66,24 @@ def upgrade() -> None:
         ),
     )
     op.create_table(
-        "aimbatseismogram",
+        "aimbatsensor",
         sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column(
-            "begin_time", aimbat.types.SAPandasTimestamp(timezone=True), nullable=False
-        ),
-        sa.Column("delta", aimbat.types.SAPandasTimedelta(), nullable=False),
         sa.Column("station_id", sa.Uuid(), nullable=False),
-        sa.Column("event_id", sa.Uuid(), nullable=False),
-        sa.ForeignKeyConstraint(["event_id"], ["aimbatevent.id"], ondelete="CASCADE"),
+        sa.Column("location_code", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column("latitude", sa.Float(), nullable=False),
+        sa.Column("longitude", sa.Float(), nullable=False),
+        sa.Column("elevation", sa.Float(), nullable=True),
+        sa.Column("depth", sa.Float(), nullable=True),
         sa.ForeignKeyConstraint(
             ["station_id"], ["aimbatstation.id"], ondelete="CASCADE"
         ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
-            "event_id", "station_id", name="uq_aimbatseismogram_event_id_station_id"
+            "station_id",
+            "location_code",
+            name="uq_aimbatsensor_station_id_location_code",
         ),
     )
-    op.create_table(
-        "aimbatdatasource",
-        sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("sourcename", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
-        sa.Column(
-            "datatype",
-            sa.Enum(
-                "SAC",
-                "JSON_EVENT",
-                "JSON_STATION",
-                "MSEED",
-                "JSON_PICKS",
-                name="datatype",
-            ),
-            nullable=False,
-        ),
-        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["seismogram_id"], ["aimbatseismogram.id"], ondelete="CASCADE"
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("sourcename", name="uq_aimbatdatasource_sourcename"),
-    )
-    with op.batch_alter_table("aimbatdatasource", schema=None) as batch_op:
-        batch_op.create_index(
-            "ix_aimbatdatasource_seismogram_id", ["seismogram_id"], unique=True
-        )
-
     op.create_table(
         "aimbatphaseparameters",
         sa.Column("completed", sa.Boolean(), nullable=False),
@@ -156,49 +125,25 @@ def upgrade() -> None:
         )
 
     op.create_table(
-        "aimbatpick",
+        "aimbatseismogram",
         sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
-        sa.Column("phase_name", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
         sa.Column(
-            "time", aimbat.types.SAPandasTimestamp(timezone=True), nullable=False
+            "begin_time", aimbat.types.SAPandasTimestamp(timezone=True), nullable=False
         ),
-        sa.ForeignKeyConstraint(
-            ["seismogram_id"], ["aimbatseismogram.id"], ondelete="CASCADE"
-        ),
+        sa.Column("delta", aimbat.types.SAPandasTimedelta(), nullable=False),
+        sa.Column("sensor_id", sa.Uuid(), nullable=False),
+        sa.Column("channel_code", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column("event_id", sa.Uuid(), nullable=False),
+        sa.ForeignKeyConstraint(["event_id"], ["aimbatevent.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(["sensor_id"], ["aimbatsensor.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
-            "seismogram_id", "phase_name", name="uq_aimbatpick_seismogram_id_phase_name"
+            "sensor_id",
+            "event_id",
+            "channel_code",
+            name="uq_aimbatseismogram_sensor_id_event_id_channel_code",
         ),
     )
-    op.create_table(
-        "aimbatseismogramparameters",
-        sa.Column("flip", sa.Boolean(), nullable=False),
-        sa.Column("select", sa.Boolean(), nullable=False),
-        sa.Column(
-            "refined_pick", aimbat.types.SAPandasTimestamp(timezone=True), nullable=True
-        ),
-        sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("phase_id", sa.Uuid(), nullable=False),
-        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
-        sa.ForeignKeyConstraint(["phase_id"], ["aimbatphase.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(
-            ["seismogram_id"], ["aimbatseismogram.id"], ondelete="CASCADE"
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "phase_id",
-            "seismogram_id",
-            name="uq_aimbatseismogramparameters_phase_id_seismogram_id",
-        ),
-    )
-    with op.batch_alter_table("aimbatseismogramparameters", schema=None) as batch_op:
-        batch_op.create_index(
-            "ix_aimbatseismogramparameters_seismogram_id",
-            ["seismogram_id"],
-            unique=False,
-        )
-
     op.create_table(
         "aimbatsnapshot",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -215,6 +160,34 @@ def upgrade() -> None:
             "phase_id", "sequence", name="uq_aimbatsnapshot_phase_id_sequence"
         ),
     )
+    op.create_table(
+        "aimbatdatasource",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("sourcename", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column(
+            "datatype",
+            sa.Enum(
+                "SAC",
+                "JSON_EVENT",
+                "JSON_STATION",
+                "MSEED",
+                "JSON_PICKS",
+                name="datatype",
+            ),
+            nullable=False,
+        ),
+        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["seismogram_id"], ["aimbatseismogram.id"], ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("sourcename", name="uq_aimbatdatasource_sourcename"),
+    )
+    with op.batch_alter_table("aimbatdatasource", schema=None) as batch_op:
+        batch_op.create_index(
+            "ix_aimbatdatasource_seismogram_id", ["seismogram_id"], unique=True
+        )
+
     op.create_table(
         "aimbatnote",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -310,6 +283,50 @@ def upgrade() -> None:
         )
 
     op.create_table(
+        "aimbatpick",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
+        sa.Column("phase_name", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column(
+            "time", aimbat.types.SAPandasTimestamp(timezone=True), nullable=False
+        ),
+        sa.ForeignKeyConstraint(
+            ["seismogram_id"], ["aimbatseismogram.id"], ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "seismogram_id", "phase_name", name="uq_aimbatpick_seismogram_id_phase_name"
+        ),
+    )
+    op.create_table(
+        "aimbatseismogramparameters",
+        sa.Column("flip", sa.Boolean(), nullable=False),
+        sa.Column("select", sa.Boolean(), nullable=False),
+        sa.Column(
+            "refined_pick", aimbat.types.SAPandasTimestamp(timezone=True), nullable=True
+        ),
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("phase_id", sa.Uuid(), nullable=False),
+        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
+        sa.ForeignKeyConstraint(["phase_id"], ["aimbatphase.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["seismogram_id"], ["aimbatseismogram.id"], ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "phase_id",
+            "seismogram_id",
+            name="uq_aimbatseismogramparameters_phase_id_seismogram_id",
+        ),
+    )
+    with op.batch_alter_table("aimbatseismogramparameters", schema=None) as batch_op:
+        batch_op.create_index(
+            "ix_aimbatseismogramparameters_seismogram_id",
+            ["seismogram_id"],
+            unique=False,
+        )
+
+    op.create_table(
         "aimbatseismogramparameterssnapshot",
         sa.Column("flip", sa.Boolean(), nullable=False),
         sa.Column("select", sa.Boolean(), nullable=False),
@@ -327,6 +344,29 @@ def upgrade() -> None:
             "snapshot_id",
             "seismogram_id",
             name="uq_aimbatseismogramparameterssnapshot_snapshot_id_seismogram_id",
+        ),
+    )
+    op.create_table(
+        "aimbatseismogramqualitysnapshot",
+        sa.Column("iccs_cc", sa.Float(), nullable=True),
+        sa.Column(
+            "iccs_fingerprint", sqlmodel.sql.sqltypes.AutoString(), nullable=True
+        ),
+        sa.Column("mccc_cc_mean", sa.Float(), nullable=True),
+        sa.Column("mccc_cc_std", sa.Float(), nullable=True),
+        sa.Column("mccc_error", aimbat.types.SAPandasTimedelta(), nullable=True),
+        sa.Column("mccc_refused", sa.Boolean(), nullable=True),
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("snapshot_id", sa.Uuid(), nullable=False),
+        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["snapshot_id"], ["aimbatsnapshot.id"], ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "snapshot_id",
+            "seismogram_id",
+            name="uq_aimbatseismogramqualitysnapshot_snapshot_id_seismogram_id",
         ),
     )
     op.create_table(
@@ -355,40 +395,22 @@ def upgrade() -> None:
             unique=True,
         )
 
-    op.create_table(
-        "aimbatseismogramqualitysnapshot",
-        sa.Column("iccs_cc", sa.Float(), nullable=True),
-        sa.Column(
-            "iccs_fingerprint", sqlmodel.sql.sqltypes.AutoString(), nullable=True
-        ),
-        sa.Column("mccc_cc_mean", sa.Float(), nullable=True),
-        sa.Column("mccc_cc_std", sa.Float(), nullable=True),
-        sa.Column("mccc_error", aimbat.types.SAPandasTimedelta(), nullable=True),
-        sa.Column("mccc_refused", sa.Boolean(), nullable=True),
-        sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("snapshot_id", sa.Uuid(), nullable=False),
-        sa.Column("seismogram_id", sa.Uuid(), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["snapshot_id"], ["aimbatsnapshot.id"], ondelete="CASCADE"
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "snapshot_id",
-            "seismogram_id",
-            name="uq_aimbatseismogramqualitysnapshot_snapshot_id_seismogram_id",
-        ),
-    )
     # ### end Alembic commands ###
 
 
 def downgrade() -> None:
     # ### commands auto generated by Alembic - please adjust! ###
-    op.drop_table("aimbatseismogramqualitysnapshot")
     with op.batch_alter_table("aimbatseismogramquality", schema=None) as batch_op:
         batch_op.drop_index("ix_aimbatseismogramquality_seismogram_parameters_id")
 
     op.drop_table("aimbatseismogramquality")
+    op.drop_table("aimbatseismogramqualitysnapshot")
     op.drop_table("aimbatseismogramparameterssnapshot")
+    with op.batch_alter_table("aimbatseismogramparameters", schema=None) as batch_op:
+        batch_op.drop_index("ix_aimbatseismogramparameters_seismogram_id")
+
+    op.drop_table("aimbatseismogramparameters")
+    op.drop_table("aimbatpick")
     with op.batch_alter_table("aimbatphasequalitysnapshot", schema=None) as batch_op:
         batch_op.drop_index("ix_aimbatphasequalitysnapshot_snapshot_id")
 
@@ -413,12 +435,12 @@ def downgrade() -> None:
         )
 
     op.drop_table("aimbatnote")
-    op.drop_table("aimbatsnapshot")
-    with op.batch_alter_table("aimbatseismogramparameters", schema=None) as batch_op:
-        batch_op.drop_index("ix_aimbatseismogramparameters_seismogram_id")
+    with op.batch_alter_table("aimbatdatasource", schema=None) as batch_op:
+        batch_op.drop_index("ix_aimbatdatasource_seismogram_id")
 
-    op.drop_table("aimbatseismogramparameters")
-    op.drop_table("aimbatpick")
+    op.drop_table("aimbatdatasource")
+    op.drop_table("aimbatsnapshot")
+    op.drop_table("aimbatseismogram")
     with op.batch_alter_table("aimbatphasequality", schema=None) as batch_op:
         batch_op.drop_index("ix_aimbatphasequality_phase_id")
 
@@ -427,11 +449,7 @@ def downgrade() -> None:
         batch_op.drop_index("ix_aimbatphaseparameters_phase_id")
 
     op.drop_table("aimbatphaseparameters")
-    with op.batch_alter_table("aimbatdatasource", schema=None) as batch_op:
-        batch_op.drop_index("ix_aimbatdatasource_seismogram_id")
-
-    op.drop_table("aimbatdatasource")
-    op.drop_table("aimbatseismogram")
+    op.drop_table("aimbatsensor")
     op.drop_table("aimbatphase")
     op.drop_table("aimbatstation")
     op.drop_table("aimbatevent")

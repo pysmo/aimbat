@@ -67,6 +67,9 @@ _RUNS = {
     "snapshot quality list": "snapshot quality list --event {event}",
     "snapshot results": "snapshot results --id {snapshot}",
     "snapshot rollback": "snapshot rollback --id {snapshot} --yes",
+    "sensor delete": "sensor delete --id {sensor} --yes",
+    "sensor dump": "sensor dump",
+    "sensor list": "sensor list --event {event}",
     "station delete": "station delete --id {station} --yes",
     "station dump": "station dump",
     "station list": "station list --event {event}",
@@ -134,7 +137,8 @@ def ids(phased_engine: Engine) -> dict[str, str]:
             "pick": str(pick.id),
             "seismogram": str(seismogram.id),
             "source": seismogram.datasource.sourcename,
-            "station": str(seismogram.station_id),
+            "sensor": str(seismogram.sensor_id),
+            "station": str(seismogram.station.id),
         }
     actions.run_iccs(phase_id)
     actions.run_mccc(phase_id)

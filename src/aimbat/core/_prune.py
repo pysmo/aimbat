@@ -2,8 +2,8 @@
 
 `prune_project` probes every data source in scope (see
 `aimbat.io.source_present`), deletes the `AimbatSeismogram` rows whose source
-can no longer be read, and optionally deletes the stations and events this
-leaves without seismograms.
+can no longer be read, and optionally deletes the sensors, stations and events
+this leaves without seismograms.
 
 Frozen snapshot history survives a prune untouched. The frozen copies of a
 pruned seismogram keep their values and their own `seismogram_id`.
@@ -33,6 +33,7 @@ from aimbat.models import (
     AimbatNote,
     AimbatPhase,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
 )
@@ -53,6 +54,8 @@ class PruneReport:
     """Seismogram ID -> (sourcename, datatype) of the vanished source."""
     unprobeable: dict[DataType, int]
     """Datatype -> count of sources with no registered probe (reconcile incomplete)."""
+    emptied_sensors: list[AimbatSensor]
+    """Sensors left with no seismograms once the orphans are gone."""
     emptied_stations: list[AimbatStation]
     """Stations left with no seismograms once the orphans are gone."""
     emptied_events: list[AimbatEvent]
@@ -108,7 +111,8 @@ def prune_project(
         event_id: A single event's ID, or the literal `"all"` for the whole
             project. Mirrors `aimbat data list`.
         dry_run: Probe and report only, deleting nothing.
-        prune_empty_stations: Also delete stations left with no seismograms.
+        prune_empty_stations: Also delete sensors and stations left with no
+            seismograms.
         prune_empty_events: Also delete events left with no seismograms.
             Deleting an event irreversibly destroys the snapshot history of its
             phases.
@@ -184,15 +188,13 @@ def prune_project(
             session.exec(
                 select(AimbatSeismogram)
                 .where(col(AimbatSeismogram.id).in_(orphan_ids))
-                .options(
-                    selectinload(rel(AimbatSeismogram.station)),
-                    selectinload(rel(AimbatSeismogram.event)),
-                )
+                .options(selectinload(rel(AimbatSeismogram.event)))
             ).all()
         )
 
     affected_event_ids = {s.event_id for s in orphan_seismograms}
-    affected_station_ids = {s.station_id for s in orphan_seismograms}
+    affected_sensor_ids = {s.sensor_id for s in orphan_seismograms}
+    affected_station_ids = {s.sensor.station_id for s in orphan_seismograms}
 
     events: list[AimbatEvent] = []
     if affected_event_ids:
@@ -203,13 +205,35 @@ def prune_project(
                 .options(selectinload(rel(AimbatEvent.seismograms)))
             ).all()
         )
-    stations: list[AimbatStation] = []
+    sensors: list[AimbatSensor] = []
+    if affected_sensor_ids:
+        sensors = list(
+            session.exec(
+                select(AimbatSensor)
+                .where(col(AimbatSensor.id).in_(affected_sensor_ids))
+                .options(selectinload(rel(AimbatSensor.seismograms)))
+            ).all()
+        )
+    emptied_stations: list[AimbatStation] = []
     if affected_station_ids:
-        stations = list(
+        # Queried, not read from the view-only `station.seismograms`, which an
+        # earlier write in this session may have left out of date.
+        kept_station_ids = set(
+            session.exec(
+                select(AimbatSensor.station_id)
+                .join(AimbatSeismogram)
+                .where(col(AimbatSensor.station_id).in_(affected_station_ids))
+                .where(col(AimbatSeismogram.id).not_in(orphan_ids))
+                .distinct()
+            ).all()
+        )
+        emptied_stations = list(
             session.exec(
                 select(AimbatStation)
-                .where(col(AimbatStation.id).in_(affected_station_ids))
-                .options(selectinload(rel(AimbatStation.seismograms)))
+                .where(
+                    col(AimbatStation.id).in_(affected_station_ids - kept_station_ids)
+                )
+                .options(selectinload(rel(AimbatStation.sensors)))
             ).all()
         )
 
@@ -217,8 +241,16 @@ def prune_project(
         e for e in events if all(s.id in orphan_ids for s in e.seismograms)
     ]
     emptied_event_ids = {e.id for e in emptied_events}
-    emptied_stations = [
-        st for st in stations if all(s.id in orphan_ids for s in st.seismograms)
+    emptied_sensors = [
+        sn for sn in sensors if all(s.id in orphan_ids for s in sn.seismograms)
+    ]
+    # Deleting a station also deletes its sensors that had no seismograms.
+    emptied_sensor_ids = {sn.id for sn in emptied_sensors}
+    emptied_sensors += [
+        sn
+        for st in emptied_stations
+        for sn in st.sensors
+        if sn.id not in emptied_sensor_ids
     ]
 
     pruned_event_ids = emptied_event_ids if prune_empty_events else set()
@@ -260,6 +292,7 @@ def prune_project(
         orphan_seismograms=orphan_seismograms,
         orphan_sources=orphan_sources,
         unprobeable=unprobeable,
+        emptied_sensors=emptied_sensors,
         emptied_stations=emptied_stations,
         emptied_events=emptied_events,
         events_losing_seismograms=events_losing_seismograms,
@@ -278,6 +311,7 @@ def prune_project(
 
     from ._iccs import clear_iccs_cache
 
+    prune_sensor_ids = [s.id for s in emptied_sensors] if prune_empty_stations else []
     prune_station_ids = [s.id for s in emptied_stations] if prune_empty_stations else []
     prune_event_ids = [e.id for e in emptied_events] if prune_empty_events else []
 
@@ -299,6 +333,11 @@ def prune_project(
         if seismogram is not None:
             session.delete(seismogram)
     session.flush()
+    for sensor_uuid in prune_sensor_ids:
+        sensor = session.get(AimbatSensor, sensor_uuid)
+        if sensor is not None:
+            session.delete(sensor)
+    session.flush()
     for station_uuid in prune_station_ids:
         station = session.get(AimbatStation, station_uuid)
         if station is not None:
@@ -313,10 +352,11 @@ def prune_project(
     clear_iccs_cache()
 
     report.pruned = True
+    pruned_sensors = len(emptied_sensors) if prune_empty_stations else 0
     pruned_stations = len(emptied_stations) if prune_empty_stations else 0
     pruned_events = len(emptied_events) if prune_empty_events else 0
     logger.info(
-        f"Pruned {len(orphan_seismograms)} seismogram(s), "
-        + f"{pruned_stations} station(s), {pruned_events} event(s)."
+        f"Pruned {len(orphan_seismograms)} seismogram(s), {pruned_sensors} "
+        + f"sensor(s), {pruned_stations} station(s), {pruned_events} event(s)."
     )
     return report

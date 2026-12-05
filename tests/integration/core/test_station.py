@@ -71,10 +71,10 @@ class TestDeleteStation:
         seismograms = list(event.seismograms)  # preload the collection
         doomed = seismograms[0]
         survivor = next(
-            (s for s in seismograms if s.station_id != doomed.station_id), None
+            (s for s in seismograms if s.station.id != doomed.station.id), None
         )
         assert survivor is not None
-        station_id, survivor_id = doomed.station_id, survivor.id
+        station_id, survivor_id = doomed.station.id, survivor.id
 
         delete_station(loaded_session, station_id)
 
@@ -95,7 +95,7 @@ class TestGetStationsInEvent:
             loaded_session: The database session.
         """
         event = first(loaded_session, AimbatEvent)
-        station_ids = {s.station_id for s in event.seismograms}
+        station_ids = {s.station.id for s in event.seismograms}
         stations = get_stations_in_event(loaded_session, event.id, as_json=False)
         assert {s.id for s in stations} == station_ids
         dumped = get_stations_in_event(loaded_session, event.id, as_json=True)
@@ -133,7 +133,7 @@ class TestDumpStationTableToJson:
 
     def test_event_filter(self, loaded_session: Session) -> None:
         event = first(loaded_session, AimbatEvent)
-        station_ids = {s.station_id for s in event.seismograms}
+        station_ids = {s.station.id for s in event.seismograms}
         all_ids = set(loaded_session.exec(select(AimbatStation.id)).all())
         assert station_ids < all_ids
 

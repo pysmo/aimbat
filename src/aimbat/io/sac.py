@@ -1,8 +1,9 @@
 """SAC file I/O for AIMBAT.
 
 Reads and writes seismogram data from SAC files via `pysmo`, and creates
-`AimbatStation`, `AimbatEvent`, and `AimbatSeismogram` model instances from
-SAC file metadata.
+`AimbatSensor` (with its `AimbatStation`), `AimbatEvent`, and
+`AimbatSeismogram` model instances from SAC file metadata. A SAC file has one
+location, which pysmo gives to both the station and the sensor.
 
 The picks of a SAC file are its `a` and `t0` to `t9` headers. A pick is
 named by the label in its `k` header (`ka`, `kt0`, ...). An unlabelled `a`
@@ -34,19 +35,19 @@ from ._base import (
     seismogram_creator,
     seismogram_data_reader,
     seismogram_data_writer,
+    sensor_creator,
     source_probe,
     source_records_reader,
-    station_creator,
 )
 from ._data import DataType
 
 if TYPE_CHECKING:
-    from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatStation
+    from aimbat.models import AimbatEvent, AimbatSeismogram, AimbatSensor
 
 __all__ = [
     "create_event_from_sacfile",
     "create_seismogram_from_sacfile",
-    "create_station_from_sacfile",
+    "create_sensor_from_sacfile",
     "read_records_from_sacfile",
     "read_seismogram_data_from_sacfile",
     "sac_source_present",
@@ -105,12 +106,12 @@ def write_seismogram_data_to_sacfile(
     sac.write(sacfile)
 
 
-def _station_from_sac(sac: SAC) -> AimbatStation:
-    """Build an `AimbatStation` from an already-read SAC file."""
+def _sensor_from_sac(sac: SAC) -> AimbatSensor:
+    """Build an `AimbatSensor`, with its station, from an already-read SAC file."""
 
-    from aimbat.models import AimbatStation
+    from aimbat.models import AimbatSensor
 
-    return AimbatStation.model_validate(sac.station)
+    return AimbatSensor.from_sensor(sac.sensor)
 
 
 def _event_from_sac(sac: SAC) -> AimbatEvent:
@@ -122,11 +123,21 @@ def _event_from_sac(sac: SAC) -> AimbatEvent:
 
 
 def _seismogram_from_sac(sac: SAC) -> AimbatSeismogram:
-    """Build an `AimbatSeismogram` from an already-read SAC file."""
+    """Build an `AimbatSeismogram`, with its channel code, from an already-read SAC file.
+
+    The channel code is read from `kcmpnm` alone, so a file without station
+    headers still gives one.
+    """
 
     from aimbat.models import AimbatSeismogram
 
-    return AimbatSeismogram.model_validate(sac.seismogram)
+    return AimbatSeismogram.model_validate(
+        {
+            "begin_time": sac.seismogram.begin_time,
+            "delta": sac.seismogram.delta,
+            "channel_code": (sac.native.kcmpnm or "").strip(),
+        }
+    )
 
 
 _PICK_HEADERS = ("a", *(f"t{i}" for i in range(10)))
@@ -160,7 +171,7 @@ def read_records_from_sacfile(request: SourceRecordsRequest) -> SourceRecords:
 
     sac = SAC.from_file(request.sourcename)
     return SourceRecords(
-        station=_station_from_sac(sac) if request.station else None,
+        sensor=_sensor_from_sac(sac) if request.sensor else None,
         event=_event_from_sac(sac) if request.event else None,
         seismogram=_seismogram_from_sac(sac) if request.seismogram else None,
         picks=_picks_from_sac(sac) if request.picks else (),
@@ -168,20 +179,20 @@ def read_records_from_sacfile(request: SourceRecordsRequest) -> SourceRecords:
     )
 
 
-@station_creator(DataType.SAC)
-def create_station_from_sacfile(sacfile: str | PathLike[str]) -> AimbatStation:
-    """Create an `AimbatStation` instance from a SAC file.
+@sensor_creator(DataType.SAC)
+def create_sensor_from_sacfile(sacfile: str | PathLike[str]) -> AimbatSensor:
+    """Create an `AimbatSensor` instance, with its station, from a SAC file.
 
     Args:
         sacfile: Name of the SAC file.
 
     Returns:
-        A new `AimbatStation` instance.
+        A new `AimbatSensor` instance.
     """
 
-    logger.debug(f"Reading station data from {sacfile}.")
+    logger.debug(f"Reading sensor data from {sacfile}.")
 
-    return _station_from_sac(SAC.from_file(sacfile))
+    return _sensor_from_sac(SAC.from_file(sacfile))
 
 
 @event_creator(DataType.SAC)

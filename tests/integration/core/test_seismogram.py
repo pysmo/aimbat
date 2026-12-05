@@ -285,3 +285,19 @@ class TestPlotSeismograms:
             for pick in s.picks
         )
         assert _pick_marks(ax) == pytest.approx(expected)
+
+    def test_component_filter(self, loaded_session: Session) -> None:
+        station = first(loaded_session, AimbatStation)
+        component = station.seismograms[0].component
+        _fig, ax = plot_seismograms(
+            plot_for=station, return_fig=True, component=component
+        )
+        expected = [s for s in station.seismograms if s.component == component]
+        assert len(ax.lines) == len(expected)
+
+    def test_component_without_seismograms_is_named(
+        self, loaded_session: Session
+    ) -> None:
+        station = first(loaded_session, AimbatStation)
+        with pytest.raises(RuntimeError, match="on component X"):
+            plot_seismograms(plot_for=station, return_fig=True, component="X")

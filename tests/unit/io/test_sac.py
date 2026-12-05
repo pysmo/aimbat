@@ -12,7 +12,7 @@ from aimbat.io import DataType, SeismogramReadContext
 from aimbat.io.sac import (
     create_event_from_sacfile,
     create_seismogram_from_sacfile,
-    create_station_from_sacfile,
+    create_sensor_from_sacfile,
     read_seismogram_data_from_sacfile,
     write_seismogram_data_to_sacfile,
 )
@@ -101,38 +101,40 @@ class TestWriteSeismogramData:
 
 
 # ===================================================================
-# create_station_from_sacfile
+# create_sensor_from_sacfile
 # ===================================================================
 
 
-class TestCreateStation:
-    """Tests for creating AimbatStation objects from SAC files."""
+class TestCreateSensor:
+    """Tests for creating AimbatSensor objects, with their stations, from SAC files."""
 
     def test_fields_match_sac(self, sac_file_good: Path) -> None:
-        """Verifies that station fields match the SAC header values.
+        """Verifies that sensor and station fields match the SAC header values.
 
         Args:
             sac_file_good (Path): Path to a valid SAC file.
         """
         sac = SAC.from_file(sac_file_good)
-        station = create_station_from_sacfile(sac_file_good)
+        sensor = create_sensor_from_sacfile(sac_file_good)
 
-        assert station.name == sac.station.name
-        assert station.network == sac.station.network
-        assert station.location == sac.station.location
-        assert station.channel == sac.station.channel
-        assert station.latitude == sac.station.latitude
-        assert station.longitude == sac.station.longitude
-        assert station.elevation == sac.station.elevation
+        assert sensor.identity == sac.sensor.identity
+        assert sensor.station.identity == sac.station.identity
+        assert sensor.latitude == sac.sensor.latitude
+        assert sensor.longitude == sac.sensor.longitude
+        assert sensor.elevation == sac.sensor.elevation
+        assert sensor.depth == sac.sensor.depth
+        assert sensor.station.latitude == sac.station.latitude
+        assert sensor.station.longitude == sac.station.longitude
+        assert sensor.station.elevation == sac.station.elevation
 
     def test_nonexistent_file_raises(self, tmp_path: Path) -> None:
-        """Verifies that creating a station from a non-existent file raises FileNotFoundError.
+        """Verifies that creating a sensor from a non-existent file raises FileNotFoundError.
 
         Args:
             tmp_path (Path): Temporary directory path.
         """
         with pytest.raises(FileNotFoundError):
-            create_station_from_sacfile(tmp_path / "missing.sac")
+            create_sensor_from_sacfile(tmp_path / "missing.sac")
 
 
 # ===================================================================
@@ -189,6 +191,7 @@ class TestCreateSeismogram:
         assert seis.begin_time == sac.seismogram.begin_time
         assert isinstance(seis.delta, Timedelta)
         assert seis.delta == sac.seismogram.delta
+        assert seis.channel_code == sac.channel.channel_code
 
     def test_nonexistent_file_raises(self, tmp_path: Path) -> None:
         """Verifies that creating a seismogram from a non-existent file raises FileNotFoundError.

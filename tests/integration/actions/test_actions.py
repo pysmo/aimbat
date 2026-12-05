@@ -28,6 +28,7 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramParametersSnapshot,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
 )
@@ -80,6 +81,7 @@ class TestListDeletes:
         [
             (actions.delete_events, AimbatEvent),
             (actions.delete_stations, AimbatStation),
+            (actions.delete_sensors, AimbatSensor),
             (actions.delete_seismograms, AimbatSeismogram),
             (actions.delete_phases, AimbatPhase),
         ],
@@ -101,6 +103,7 @@ class TestListDeletes:
         [
             (actions.delete_events, AimbatEvent, "event"),
             (actions.delete_stations, AimbatStation, "station"),
+            (actions.delete_sensors, AimbatSensor, "sensor"),
             (actions.delete_seismograms, AimbatSeismogram, "seismogram"),
             (actions.delete_phases, AimbatPhase, "phase"),
         ],
@@ -154,7 +157,7 @@ class TestListDeletes:
 
         assert core_iccs._cached_iccs(phase_id) is None
 
-    @pytest.mark.parametrize("what", ["seismogram", "station"])
+    @pytest.mark.parametrize("what", ["seismogram", "sensor", "station"])
     def test_deleting_a_member_rebuilds_cached_iccs(
         self, loaded_engine: Engine, what: str
     ) -> None:
@@ -169,10 +172,13 @@ class TestListDeletes:
             ).first()
             assert member is not None
             seismogram_id = member.seismogram_id
-            station_id = member.seismogram.station_id
+            sensor_id = member.seismogram.sensor_id
+            station_id = member.seismogram.station.id
 
         if what == "seismogram":
             actions.delete_seismograms([seismogram_id])
+        elif what == "sensor":
+            actions.delete_sensors([sensor_id])
         else:
             actions.delete_stations([station_id])
 
@@ -435,6 +441,7 @@ class TestAddData:
 
         predicted: dict[type[SQLModel], set[uuid.UUID]] = {
             AimbatStation: {s.station_id for s in dry.sources if s.new_station},
+            AimbatSensor: {s.sensor_id for s in dry.sources if s.new_sensor},
             AimbatEvent: {s.event_id for s in dry.sources if s.new_event},
             AimbatSeismogram: {s.seismogram_id for s in dry.sources},
         }
@@ -465,7 +472,7 @@ class TestPruneData:
         result = actions.prune_data("all", dry_run=True)
 
         assert [o.seismogram_id for o in result.orphans] == [seismogram_id]
-        assert result.orphans[0].station_name
+        assert result.orphans[0].channel.count(".") == 3
         assert not result.pruned
         with Session(loaded_engine) as session:
             assert session.get(AimbatSeismogram, seismogram_id) is not None

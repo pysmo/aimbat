@@ -24,18 +24,24 @@ from aimbat.models import (
     AimbatDataSource,
     AimbatEvent,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatStation,
 )
 from aimbat.utils import exception_message
 
 _STATION_DATA: dict[str, str | float] = {
-    "name": "ANMO",
-    "network": "IU",
-    "location": "00",
-    "channel": "BHZ",
+    "network_code": "IU",
+    "station_code": "ANMO",
     "latitude": 34.9459,
     "longitude": -106.4572,
     "elevation": 1820.0,
+}
+
+_SENSOR_DATA: dict[str, object] = {
+    "location_code": "00",
+    "depth": 145.0,
+    "elevation": 1675.0,
+    "station": _STATION_DATA,
 }
 
 _EVENT_DATA: dict[str, str | float] = {
@@ -49,7 +55,7 @@ _EVENT_DATA: dict[str, str | float] = {
 @pytest.fixture()
 def station_json(tmp_path: Path) -> Path:
     path = tmp_path / "station.json"
-    path.write_text(json.dumps(_STATION_DATA))
+    path.write_text(json.dumps(_SENSOR_DATA))
     return path
 
 
@@ -61,15 +67,19 @@ def event_json(tmp_path: Path) -> Path:
 
 
 class TestAddSac:
-    def test_creates_station_event_seismogram_and_data_source(
+    def test_creates_sensor_event_seismogram_and_data_source(
         self, sac_file_good: Path, patched_session: Session
     ) -> None:
         report = add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         (source,) = report.sources
         assert source.sourcename == str(sac_file_good.resolve())
         seismogram = patched_session.get_one(AimbatSeismogram, source.seismogram_id)
-        assert seismogram.station_id == source.station_id
+        assert seismogram.sensor_id == source.sensor_id
+        assert seismogram.station.id == source.station_id
         assert seismogram.event_id == source.event_id
+        sac = SAC.from_file(sac_file_good)
+        assert seismogram.channel == sac.channel
+        assert seismogram.sensor.depth == sac.sensor.depth
         assert seismogram.datasource.sourcename == str(sac_file_good.resolve())
 
     def test_relative_path_is_stored_resolved(
@@ -99,7 +109,13 @@ class TestAddSac:
         add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         report = add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
         assert report.existing_seismogram_ids == {report.sources[0].seismogram_id}
-        for model in (AimbatStation, AimbatEvent, AimbatSeismogram, AimbatDataSource):
+        for model in (
+            AimbatStation,
+            AimbatSensor,
+            AimbatEvent,
+            AimbatSeismogram,
+            AimbatDataSource,
+        ):
             assert count(patched_session, model) == 1
 
     def test_dry_run_reports_and_stores_nothing(
@@ -148,7 +164,7 @@ class TestMissingAndInvalidSources:
         assert f"Data source: {bad}" in exception_message(excinfo.value)
         assert count(patched_session, AimbatSeismogram) == 0
 
-    @pytest.mark.parametrize("override", ["station_id", "event_id"])
+    @pytest.mark.parametrize("override", ["sensor_id", "event_id"])
     def test_unknown_override_raises(
         self, sac_file_good: Path, patched_session: Session, override: str
     ) -> None:
@@ -163,13 +179,20 @@ class TestMissingAndInvalidSources:
 
 
 class TestJsonSources:
-    def test_station_only(self, station_json: Path, patched_session: Session) -> None:
+    def test_sensor_only(self, station_json: Path, patched_session: Session) -> None:
         report = add_data_to_project(
             patched_session, [station_json], DataType.JSON_STATION
         )
         assert not report.sources
         station = patched_session.exec(select(AimbatStation)).one()
         assert {k: getattr(station, k) for k in _STATION_DATA} == _STATION_DATA
+        sensor = patched_session.exec(select(AimbatSensor)).one()
+        assert str(sensor.identity) == "IU.ANMO.00"
+        assert (sensor.latitude, sensor.longitude) == (
+            _STATION_DATA["latitude"],
+            _STATION_DATA["longitude"],
+        )
+        assert (sensor.elevation, sensor.depth) == (1675.0, 145.0)
         assert count(patched_session, AimbatEvent) == 0
 
     def test_event_only(self, event_json: Path, patched_session: Session) -> None:
@@ -179,16 +202,86 @@ class TestJsonSources:
         assert event.depth == _EVENT_DATA["depth"]
         assert count(patched_session, AimbatStation) == 0
 
-    def test_sac_linked_to_a_json_station(
+    def test_sac_linked_to_a_json_sensor(
         self, station_json: Path, sac_file_good: Path, patched_session: Session
     ) -> None:
         add_data_to_project(patched_session, [station_json], DataType.JSON_STATION)
-        station = patched_session.exec(select(AimbatStation)).one()
+        sensor = patched_session.exec(select(AimbatSensor)).one()
         report = add_data_to_project(
-            patched_session, [sac_file_good], DataType.SAC, station_id=station.id
+            patched_session, [sac_file_good], DataType.SAC, sensor_id=sensor.id
         )
-        assert report.sources[0].station_id == station.id
+        assert report.sources[0].sensor_id == sensor.id
+        assert count(patched_session, AimbatSensor) == 1
         assert count(patched_session, AimbatStation) == 1
+        seismogram = patched_session.get_one(
+            AimbatSeismogram, report.sources[0].seismogram_id
+        )
+        assert (
+            seismogram.channel_code == SAC.from_file(sac_file_good).channel.channel_code
+        )
+
+    def test_sac_without_station_headers_linked_to_a_json_sensor(
+        self,
+        station_json: Path,
+        sac_file_good: Path,
+        patched_session: Session,
+        tmp_path: Path,
+    ) -> None:
+        """Only `kcmpnm` is read when the sensor comes from `sensor_id`."""
+        path = Path(shutil.copy(sac_file_good, tmp_path / "headerless.sac"))
+        sac = SAC.from_file(path)
+        channel_code = sac.native.kcmpnm
+        for header in ("knetwk", "kstnm", "khole", "stla", "stlo", "stel"):
+            setattr(sac.native, header, None)
+        sac.write(path)
+        add_data_to_project(patched_session, [station_json], DataType.JSON_STATION)
+        sensor = patched_session.exec(select(AimbatSensor)).one()
+
+        report = add_data_to_project(
+            patched_session, [path], DataType.SAC, sensor_id=sensor.id
+        )
+
+        seismogram = patched_session.get_one(
+            AimbatSeismogram, report.sources[0].seismogram_id
+        )
+        assert seismogram.sensor_id == sensor.id
+        assert seismogram.channel_code == channel_code
+
+    def test_sensor_without_coordinates_is_at_the_station(
+        self, tmp_path: Path, patched_session: Session
+    ) -> None:
+        path = tmp_path / "station.json"
+        path.write_text(json.dumps({"station": _STATION_DATA}))
+        add_data_to_project(patched_session, [path], DataType.JSON_STATION)
+        sensor = patched_session.exec(select(AimbatSensor)).one()
+        assert str(sensor.identity) == "IU.ANMO."
+        assert (sensor.latitude, sensor.longitude, sensor.elevation) == (
+            _STATION_DATA["latitude"],
+            _STATION_DATA["longitude"],
+            _STATION_DATA["elevation"],
+        )
+        assert sensor.depth is None
+
+    def test_data_type_without_a_sensor_creator_needs_a_sensor(
+        self,
+        station_json: Path,
+        sac_file_good: Path,
+        patched_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Without a sensor creator, `sensor_id` supplies the sensor."""
+        from aimbat.io import _base
+
+        add_data_to_project(patched_session, [station_json], DataType.JSON_STATION)
+        sensor = patched_session.exec(select(AimbatSensor)).one()
+        monkeypatch.delitem(_base._sensor_creators, DataType.SAC)
+        monkeypatch.delitem(_base._source_records_readers, DataType.SAC)
+        with pytest.raises(ValueError, match="does not support sensor creation"):
+            add_data_to_project(patched_session, [sac_file_good], DataType.SAC)
+        report = add_data_to_project(
+            patched_session, [sac_file_good], DataType.SAC, sensor_id=sensor.id
+        )
+        assert report.sources[0].sensor_id == sensor.id
 
     def test_sac_linked_to_a_json_event(
         self, event_json: Path, sac_file_good: Path, patched_session: Session
@@ -211,7 +304,7 @@ class TestNearDuplicateEvents:
         path = Path(shutil.copy(source, tmp_path / name))
         sac = SAC.from_file(path)
         sac.event.time = sac.event.time + Timedelta(seconds=shift)
-        sac.station.name = name.split(".")[0].upper()[:6]
+        sac.native.kstnm = name.split(".")[0].upper()[:6]
         sac.write(path)
         return path
 

@@ -7,10 +7,21 @@ import numpy as np
 import numpy.typing as npt
 from pandas import Timestamp
 from pydantic.alias_generators import to_camel
-from sqlalchemy import CheckConstraint, Index, UniqueConstraint, func, text
+from sqlalchemy import (
+    CheckConstraint,
+    ColumnElement,
+    Index,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import class_mapper, column_property, object_session, undefer
 from sqlmodel import AutoString, Field, Relationship, SQLModel, col, select
 from sqlmodel._compat import SQLModelConfig
+
+from pysmo import Sensor
+from pysmo.lib.identities import ChannelIdentity, SensorIdentity, StationIdentity
 
 from aimbat.io import DataType, read_seismogram_data, stage_seismogram_data
 from aimbat.types import (
@@ -42,6 +53,7 @@ __all__ = [
     "AimbatSeismogramParametersSnapshot",
     "AimbatSeismogramQuality",
     "AimbatSeismogramQualitySnapshot",
+    "AimbatSensor",
     "AimbatSnapshot",
     "AimbatStation",
     "AimbatTypes",
@@ -611,11 +623,15 @@ class AimbatSeismogram(SQLModel, table=True):
     model_config = SQLModelConfig(
         alias_generator=to_camel,
         populate_by_name=True,
+        ignored_types=(hybrid_property,),
     )
 
     __table_args__ = (
         UniqueConstraint(
-            "event_id", "station_id", name="uq_aimbatseismogram_event_id_station_id"
+            "sensor_id",
+            "event_id",
+            "channel_code",
+            name="uq_aimbatseismogram_sensor_id_event_id_channel_code",
         ),
     )
 
@@ -640,15 +656,22 @@ class AimbatSeismogram(SQLModel, table=True):
         back_populates="seismogram", cascade_delete=True, passive_deletes=True
     )
     "Data source for the seismogram waveform."
-    station_id: uuid.UUID = Field(
+    sensor_id: uuid.UUID = Field(
         default=None,
-        foreign_key="aimbatstation.id",
+        foreign_key="aimbatsensor.id",
         ondelete="CASCADE",
-        title="Station ID",
-        description="Foreign key referencing the recording station.",
+        title="Sensor ID",
+        description="Foreign key referencing the recording sensor.",
     )
-    station: "AimbatStation" = Relationship(back_populates="seismograms")
-    "The station that recorded this seismogram."
+    sensor: "AimbatSensor" = Relationship(
+        back_populates="seismograms", sa_relationship_kwargs={"lazy": "joined"}
+    )
+    "The sensor that recorded this seismogram."
+    channel_code: PydanticChannelCode = Field(
+        sa_type=AutoString,
+        title="Channel code",
+        description="Channel code (e.g. BHZ). The last character is the component.",
+    )
     event_id: uuid.UUID = Field(
         default=None,
         foreign_key="aimbatevent.id",
@@ -666,6 +689,29 @@ class AimbatSeismogram(SQLModel, table=True):
         back_populates="seismogram", cascade_delete=True, passive_deletes=True
     )
     "Processing state of this seismogram, one per phase it is a member of."
+
+    @property
+    def station(self) -> "AimbatStation":
+        """The station of the recording sensor."""
+        return self.sensor.station
+
+    @property
+    def channel(self) -> ChannelIdentity:
+        """Identity of the channel this seismogram was recorded on."""
+        return ChannelIdentity(
+            sensor=self.sensor.identity, channel_code=self.channel_code
+        )
+
+    @hybrid_property
+    def component(self) -> str:
+        """Component of the channel code (Z, N, E, 1, 2, R, T, ...)."""
+        return self.channel_code[-1]
+
+    @component.inplace.expression
+    @classmethod
+    def _component_expression(cls) -> ColumnElement[str]:
+        # The third character is the last: `PydanticChannelCode` has three.
+        return func.substr(col(cls.channel_code), 3, 1)
 
     if TYPE_CHECKING:
         # `data` and `end_time` are provided at runtime by the properties in
@@ -725,8 +771,13 @@ class AimbatSeismogram(SQLModel, table=True):
             )
 
 
-class AimbatStation(SQLModel, table=True):
-    """One recording channel, identified by its network, station, location and channel codes."""
+class AimbatSensor(SQLModel, table=True):
+    """A sensor of a station, identified by the station and its location code.
+
+    Holds the sensor's own location, elevation and depth, which may differ
+    from its station's. Satisfies the pysmo [`Sensor`][pysmo.Sensor]
+    protocol.
+    """
 
     model_config = SQLModelConfig(
         alias_generator=to_camel,
@@ -735,11 +786,112 @@ class AimbatStation(SQLModel, table=True):
 
     __table_args__ = (
         UniqueConstraint(
-            "network",
-            "name",
-            "location",
-            "channel",
-            name="uq_aimbatstation_network_name_location_channel",
+            "station_id",
+            "location_code",
+            name="uq_aimbatsensor_station_id_location_code",
+        ),
+    )
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        primary_key=True,
+        title="ID",
+        description="Unique sensor ID.",
+        schema_extra={"rich": RichColSpec(style="yellow", highlight=False)},
+    )
+    station_id: uuid.UUID = Field(
+        default=None,
+        foreign_key="aimbatstation.id",
+        ondelete="CASCADE",
+        title="Station ID",
+        description="Foreign key referencing the station of the sensor.",
+    )
+    station: "AimbatStation" = Relationship(
+        back_populates="sensors", sa_relationship_kwargs={"lazy": "joined"}
+    )
+    "The station of this sensor."
+    location_code: str = Field(
+        title="Location code",
+        description="SEED location code, empty if the sensor has none.",
+    )
+    latitude: float = Field(title="Latitude", description="Sensor latitude in degrees.")
+    longitude: float = Field(
+        title="Longitude", description="Sensor longitude in degrees."
+    )
+    elevation: float | None = Field(
+        default=None,
+        title="Elevation",
+        description="Elevation of the sensor itself in metres.",
+    )
+    depth: float | None = Field(
+        default=None,
+        title="Depth",
+        description="Depth of the sensor below the local ground surface in metres.",
+    )
+    seismograms: list[AimbatSeismogram] = Relationship(
+        back_populates="sensor", cascade_delete=True, passive_deletes=True
+    )
+    "Seismograms recorded by this sensor."
+
+    @property
+    def identity(self) -> SensorIdentity:
+        """Identity of the sensor."""
+        return SensorIdentity(
+            station=self.station.identity, location_code=self.location_code
+        )
+
+    @classmethod
+    def from_sensor(cls, sensor: Sensor) -> "AimbatSensor":
+        """Build an unsaved sensor, with a new station, from a pysmo sensor.
+
+        Raises:
+            ValidationError: If a value is not valid.
+        """
+        station = AimbatStation.model_validate(
+            {
+                "network_code": sensor.station.identity.network_code,
+                "station_code": sensor.station.identity.station_code,
+                "latitude": sensor.station.latitude,
+                "longitude": sensor.station.longitude,
+                "elevation": sensor.station.elevation,
+            }
+        )
+        new = cls.model_validate(
+            {
+                "location_code": sensor.identity.location_code,
+                "latitude": sensor.latitude,
+                "longitude": sensor.longitude,
+                "elevation": sensor.elevation,
+                "depth": sensor.depth,
+            }
+        )
+        new.station = station
+        return new
+
+    if TYPE_CHECKING:
+        # Column properties defined below, declared here for type checking.
+        seismogram_count: int = 0
+        event_count: int = 0
+
+
+class AimbatStation(SQLModel, table=True):
+    """A station, identified by its network and station codes.
+
+    Its location is nominal: the first data source that names the station
+    sets it. The sensors of the station hold their own locations. Satisfies
+    the pysmo [`Station`][pysmo.Station] protocol.
+    """
+
+    model_config = SQLModelConfig(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "network_code",
+            "station_code",
+            name="uq_aimbatstation_network_code_station_code",
         ),
     )
 
@@ -750,23 +902,8 @@ class AimbatStation(SQLModel, table=True):
         description="Unique station ID.",
         schema_extra={"rich": RichColSpec(style="yellow", highlight=False)},
     )
-    name: str = Field(
-        title="Name",
-        description="Station name (SEED station code).",
-    )
-    network: str = Field(
-        title="Network",
-        description="Network code.",
-    )
-    location: str = Field(
-        title="Location",
-        description="Location code.",
-    )
-    channel: PydanticChannelCode = Field(
-        sa_type=AutoString,
-        title="Channel",
-        description="Channel code (e.g. BHZ). The last character is the component.",
-    )
+    network_code: str = Field(title="Network code", description="SEED network code.")
+    station_code: str = Field(title="Station code", description="SEED station code.")
     latitude: float = Field(
         title="Latitude", description="Station latitude in degrees."
     )
@@ -774,20 +911,40 @@ class AimbatStation(SQLModel, table=True):
         title="Longitude", description="Station longitude in degrees."
     )
     elevation: float | None = Field(
-        default=None, title="Elevation", description="Station elevation in metres."
+        default=None,
+        title="Elevation",
+        description="Elevation of the local ground surface at the station in metres.",
     )
-    seismograms: list[AimbatSeismogram] = Relationship(
+    sensors: list[AimbatSensor] = Relationship(
         back_populates="station", cascade_delete=True, passive_deletes=True
     )
-    "Seismograms recorded at this station."
+    "Sensors of this station."
+    # Reads through the sensor table as if it were an association table, which
+    # it is not; the joins are explicit so later foreign keys cannot change them.
+    seismograms: list[AimbatSeismogram] = Relationship(
+        sa_relationship_kwargs={
+            "secondary": "aimbatsensor",
+            "primaryjoin": "AimbatStation.id == AimbatSensor.station_id",
+            "secondaryjoin": "AimbatSensor.id == AimbatSeismogram.sensor_id",
+            "viewonly": True,
+        }
+    )
+    """Seismograms recorded by the sensors of this station.
+
+    View-only: once loaded, it does not follow seismograms added or moved in
+    the same session. A query sees the current rows.
+    """
 
     @property
-    def component(self) -> str:
-        """Component of the channel code (Z, N, E, 1, 2, R, T, ...)."""
-        return self.channel[-1]
+    def identity(self) -> StationIdentity:
+        """Identity of the station."""
+        return StationIdentity(
+            network_code=self.network_code, station_code=self.station_code
+        )
 
     if TYPE_CHECKING:
         # Column properties defined below, declared here for type checking.
+        sensor_count: int = 0
         seismogram_count: int = 0
         event_count: int = 0
 
@@ -857,9 +1014,10 @@ AimbatEvent.seismogram_count = column_property(  # type: ignore[assignment]
 "Number of seismograms for this event."
 
 AimbatEvent.station_count = column_property(  # type: ignore[assignment]
-    select(func.count(func.distinct(col(AimbatSeismogram.station_id))))
+    select(func.count(func.distinct(col(AimbatSensor.station_id))))
+    .join(AimbatSeismogram, col(AimbatSeismogram.sensor_id) == col(AimbatSensor.id))
     .where(col(AimbatSeismogram.event_id) == col(AimbatEvent.id))
-    .correlate_except(AimbatSeismogram)
+    .correlate_except(AimbatSeismogram, AimbatSensor)
     .scalar_subquery(),
     deferred=True,
 )
@@ -918,10 +1076,20 @@ AimbatPhase.snapshot_count = column_property(  # type: ignore[assignment]
 )
 "Number of snapshots of this phase."
 
+AimbatStation.sensor_count = column_property(  # type: ignore[assignment]
+    select(func.count(col(AimbatSensor.id)))
+    .where(col(AimbatSensor.station_id) == col(AimbatStation.id))
+    .correlate_except(AimbatSensor)
+    .scalar_subquery(),
+    deferred=True,
+)
+"Number of sensors of this station."
+
 AimbatStation.seismogram_count = column_property(  # type: ignore[assignment]
     select(func.count(col(AimbatSeismogram.id)))
-    .where(col(AimbatSeismogram.station_id) == col(AimbatStation.id))
-    .correlate_except(AimbatSeismogram)
+    .join(AimbatSensor, col(AimbatSeismogram.sensor_id) == col(AimbatSensor.id))
+    .where(col(AimbatSensor.station_id) == col(AimbatStation.id))
+    .correlate_except(AimbatSeismogram, AimbatSensor)
     .scalar_subquery(),
     deferred=True,
 )
@@ -929,12 +1097,31 @@ AimbatStation.seismogram_count = column_property(  # type: ignore[assignment]
 
 AimbatStation.event_count = column_property(  # type: ignore[assignment]
     select(func.count(func.distinct(col(AimbatSeismogram.event_id))))
-    .where(col(AimbatSeismogram.station_id) == col(AimbatStation.id))
-    .correlate_except(AimbatSeismogram)
+    .join(AimbatSensor, col(AimbatSeismogram.sensor_id) == col(AimbatSensor.id))
+    .where(col(AimbatSensor.station_id) == col(AimbatStation.id))
+    .correlate_except(AimbatSeismogram, AimbatSensor)
     .scalar_subquery(),
     deferred=True,
 )
 "Number of unique events recorded at this station."
+
+AimbatSensor.seismogram_count = column_property(  # type: ignore[assignment]
+    select(func.count(col(AimbatSeismogram.id)))
+    .where(col(AimbatSeismogram.sensor_id) == col(AimbatSensor.id))
+    .correlate_except(AimbatSeismogram)
+    .scalar_subquery(),
+    deferred=True,
+)
+"Number of seismograms recorded by this sensor."
+
+AimbatSensor.event_count = column_property(  # type: ignore[assignment]
+    select(func.count(func.distinct(col(AimbatSeismogram.event_id))))
+    .where(col(AimbatSeismogram.sensor_id) == col(AimbatSensor.id))
+    .correlate_except(AimbatSeismogram)
+    .scalar_subquery(),
+    deferred=True,
+)
+"Number of unique events recorded by this sensor."
 
 AimbatSnapshot.seismogram_count = column_property(  # type: ignore[assignment]
     select(func.count(col(AimbatSeismogramParametersSnapshot.id)))
@@ -1077,6 +1264,7 @@ type AimbatTypes = (
     AimbatDataSource
     | AimbatNote
     | AimbatStation
+    | AimbatSensor
     | AimbatEvent
     | AimbatPhase
     | AimbatPhaseParameters

@@ -23,6 +23,7 @@ from aimbat.models import (
     AimbatSeismogram,
     AimbatSeismogramParameters,
     AimbatSeismogramQuality,
+    AimbatSensor,
     AimbatStation,
 )
 
@@ -73,15 +74,17 @@ def make_event(session: Session, time: Timestamp = T0) -> AimbatEvent:
     return ev
 
 
-def make_station(
-    session: Session, name: str = "AAK", channel: str = "BHZ", location: str = ""
-) -> AimbatStation:
+def make_station(session: Session, name: str = "AAK") -> AimbatStation:
+    """Return the station `XX.<name>`, adding it if it is not in the project."""
+    station = session.exec(
+        select(AimbatStation).where(AimbatStation.station_code == name)
+    ).one_or_none()
+    if station is not None:
+        return station
     station = AimbatStation.model_validate(
         {
-            "name": name,
-            "network": "XX",
-            "location": location,
-            "channel": channel,
+            "network_code": "XX",
+            "station_code": name,
             "latitude": 0.0,
             "longitude": 0.0,
         }
@@ -91,23 +94,49 @@ def make_station(
     return station
 
 
+def make_sensor(
+    session: Session, name: str = "AAK", location: str = ""
+) -> AimbatSensor:
+    """Return the sensor `XX.<name>.<location>`, adding it and its station if needed."""
+    station = make_station(session, name)
+    sensor = session.exec(
+        select(AimbatSensor)
+        .where(AimbatSensor.station_id == station.id)
+        .where(AimbatSensor.location_code == location)
+    ).one_or_none()
+    if sensor is not None:
+        return sensor
+    sensor = AimbatSensor.model_validate(
+        {
+            "station_id": station.id,
+            "location_code": location,
+            "latitude": 0.0,
+            "longitude": 0.0,
+        }
+    )
+    session.add(sensor)
+    session.flush()
+    return sensor
+
+
 def make_seismogram(
     session: Session,
     ev: AimbatEvent,
     name: str = "AAK",
     channel: str = "BHZ",
     *,
-    station: AimbatStation | None = None,
+    sensor: AimbatSensor | None = None,
 ) -> AimbatSeismogram:
-    """Add a seismogram of `ev`, on `station` or on a new station."""
-    if station is None:
-        station = make_station(session, name, channel)
+    """Add a seismogram of `ev` on `channel`, recorded by `sensor` or by `XX.<name>.`."""
+    if sensor is None:
+        sensor = make_sensor(session, name)
     seismogram = AimbatSeismogram.model_validate(
         {
             "begin_time": T0,
             "delta": DELTA,
             "event_id": ev.id,
-            "station_id": station.id,
+            "sensor_id": sensor.id,
+            "channel_code": channel,
         }
     )
     session.add(seismogram)

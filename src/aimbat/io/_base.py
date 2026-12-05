@@ -33,10 +33,12 @@ from ._data import DataType
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
+    from pysmo.lib.identities import ChannelIdentity
+
     from aimbat.models import (
         AimbatEvent,
         AimbatSeismogram,
-        AimbatStation,
+        AimbatSensor,
     )
 
 
@@ -50,7 +52,7 @@ __all__ = [
     "clear_seismogram_data_cache",
     "create_event",
     "create_seismogram",
-    "create_station",
+    "create_sensor",
     "event_creator",
     "file_source_present",
     "pick_records_reader",
@@ -62,25 +64,25 @@ __all__ = [
     "register_seismogram_creator",
     "register_seismogram_data_reader",
     "register_seismogram_data_writer",
+    "register_sensor_creator",
     "register_source_probe",
     "register_source_records_reader",
-    "register_station_creator",
     "seismogram_creator",
     "seismogram_data_reader",
     "seismogram_data_writer",
+    "sensor_creator",
     "source_present",
     "source_probe",
     "source_records_reader",
     "stage_seismogram_data",
-    "station_creator",
     "supports_event_creation",
     "supports_pick_records_reading",
     "supports_seismogram_creation",
     "supports_seismogram_data_reading",
     "supports_seismogram_data_writing",
+    "supports_sensor_creation",
     "supports_source_probe",
     "supports_source_records_reading",
-    "supports_station_creation",
     "write_seismogram_data",
 ]
 
@@ -109,7 +111,7 @@ class SourceRecordsRequest:
 
     sourcename: str
     datatype: DataType
-    station: bool
+    sensor: bool
     event: bool
     seismogram: bool
     picks: bool
@@ -135,7 +137,8 @@ class SourceRecords:
     when the source has nothing to build it from.
     """
 
-    station: AimbatStation | None = None
+    sensor: AimbatSensor | None = None
+    """The sensor, with its station."""
     event: AimbatEvent | None = None
     seismogram: AimbatSeismogram | None = None
     picks: tuple[SourcePick, ...] = ()
@@ -145,16 +148,10 @@ class SourceRecords:
 
 @dataclass(frozen=True, slots=True)
 class PickRecord:
-    """A pick that names its seismogram by station codes and event time."""
+    """A pick that names its seismogram by channel and event time."""
 
-    network: str
-    """Network code of the station."""
-    station: str
-    """Name of the station."""
-    location: str
-    """Location code of the station."""
-    channel: str
-    """Channel code of the station."""
+    channel: ChannelIdentity
+    """Channel of the seismogram."""
     event_time: Timestamp
     """Origin time of the event."""
     pick: SourcePick
@@ -209,7 +206,7 @@ _pending: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 # Per-capability registries, populated by data source modules (e.g. _sac)
-_station_creators: dict[DataType, Callable[[str | PathLike[str]], AimbatStation]] = {}
+_sensor_creators: dict[DataType, Callable[[str | PathLike[str]], AimbatSensor]] = {}
 _event_creators: dict[DataType, Callable[[str | PathLike[str]], AimbatEvent]] = {}
 _seismogram_creators: dict[
     DataType, Callable[[str | PathLike[str]], AimbatSeismogram]
@@ -223,21 +220,21 @@ _seismogram_data_writers: dict[
 _source_probes: dict[DataType, SourcePresenceProbe] = {}
 
 
-def register_station_creator(
+def register_sensor_creator(
     datatype: DataType,
-    fn: Callable[[str | PathLike[str]], AimbatStation],
+    fn: Callable[[str | PathLike[str]], AimbatSensor],
 ) -> None:
-    """Register a function that creates an `AimbatStation` from a data source.
+    """Register a function that creates an `AimbatSensor` from a data source.
 
     Args:
         datatype: The data type this creator handles.
         fn: Callable that accepts a logical source identifier and returns an
-            `AimbatStation` instance.
+            `AimbatSensor` instance with its `AimbatStation`.
     """
-    if datatype in _station_creators:
-        logger.warning(f"Overwriting existing station creator for {datatype}.")
-    logger.debug(f"Registering station creator for {datatype}.")
-    _station_creators[datatype] = fn
+    if datatype in _sensor_creators:
+        logger.warning(f"Overwriting existing sensor creator for {datatype}.")
+    logger.debug(f"Registering sensor creator for {datatype}.")
+    _sensor_creators[datatype] = fn
 
 
 def register_event_creator(
@@ -364,30 +361,30 @@ def register_source_probe(
     _source_probes[datatype] = fn
 
 
-def station_creator(
+def sensor_creator(
     datatype: DataType,
 ) -> Callable[
-    [Callable[[str | PathLike[str]], AimbatStation]],
-    Callable[[str | PathLike[str]], AimbatStation],
+    [Callable[[str | PathLike[str]], AimbatSensor]],
+    Callable[[str | PathLike[str]], AimbatSensor],
 ]:
-    """Decorator that registers a function as a station creator for `datatype`.
+    """Decorator that registers a function as a sensor creator for `datatype`.
 
     Args:
-        datatype: The data type the decorated function creates stations from.
+        datatype: The data type the decorated function creates sensors from.
 
     Example:
         ```python
-        @station_creator(DataType.SAC)
-        def create_station_from_sacfile(
+        @sensor_creator(DataType.SAC)
+        def create_sensor_from_sacfile(
             sacfile: str | PathLike[str],
-        ) -> AimbatStation: ...
+        ) -> AimbatSensor: ...
         ```
     """
 
     def decorator(
-        fn: Callable[[str | PathLike[str]], AimbatStation],
-    ) -> Callable[[str | PathLike[str]], AimbatStation]:
-        register_station_creator(datatype, fn)
+        fn: Callable[[str | PathLike[str]], AimbatSensor],
+    ) -> Callable[[str | PathLike[str]], AimbatSensor]:
+        register_sensor_creator(datatype, fn)
         return fn
 
     return decorator
@@ -570,9 +567,9 @@ def source_probe(
     return decorator
 
 
-def supports_station_creation(datatype: DataType) -> bool:
-    """Return whether `datatype` has a registered station creator."""
-    return datatype in _station_creators
+def supports_sensor_creation(datatype: DataType) -> bool:
+    """Return whether `datatype` has a registered sensor creator."""
+    return datatype in _sensor_creators
 
 
 def supports_event_creation(datatype: DataType) -> bool:
@@ -677,25 +674,23 @@ def file_source_present(sourcename: str | PathLike[str]) -> bool:
     return stat_module.S_ISREG(mode)
 
 
-def create_station(
-    datasource: str | PathLike[str], datatype: DataType
-) -> AimbatStation:
-    """Create an `AimbatStation` from a data source.
+def create_sensor(datasource: str | PathLike[str], datatype: DataType) -> AimbatSensor:
+    """Create an `AimbatSensor`, with its `AimbatStation`, from a data source.
 
     Args:
         datasource: Logical source identifier for the data source.
         datatype: Data type of the source.
 
     Returns:
-        A new `AimbatStation` instance.
+        A new `AimbatSensor` instance.
 
     Raises:
-        NotImplementedError: If `datatype` has no registered station creator.
+        NotImplementedError: If `datatype` has no registered sensor creator.
     """
-    logger.debug(f"Creating AimbatStation from {datasource}.")
-    creator = _station_creators.get(datatype)
+    logger.debug(f"Creating AimbatSensor from {datasource}.")
+    creator = _sensor_creators.get(datatype)
     if creator is None:
-        raise NotImplementedError(f"{datatype} does not support station creation.")
+        raise NotImplementedError(f"{datatype} does not support sensor creation.")
     return creator(datasource)
 
 
@@ -745,7 +740,7 @@ def read_source_records(
     datasource: str | PathLike[str],
     datatype: DataType,
     *,
-    station: bool = True,
+    sensor: bool = True,
     event: bool = True,
     seismogram: bool = True,
     picks: bool = True,
@@ -759,7 +754,7 @@ def read_source_records(
     Args:
         datasource: Logical source identifier for the data source.
         datatype: Data type of the source.
-        station: Whether an `AimbatStation` is wanted.
+        sensor: Whether an `AimbatSensor`, with its station, is wanted.
         event: Whether an `AimbatEvent` is wanted.
         seismogram: Whether an `AimbatSeismogram` is wanted.
         picks: Whether the picks of the source are wanted.
@@ -771,7 +766,7 @@ def read_source_records(
         NotImplementedError: If a record is asked for that `datatype` has no
             registered creator for.
     """
-    if not (station or event or seismogram or picks):
+    if not (sensor or event or seismogram or picks):
         return SourceRecords()
 
     reader = _source_records_readers.get(datatype)
@@ -780,7 +775,7 @@ def read_source_records(
             SourceRecordsRequest(
                 sourcename=str(datasource),
                 datatype=datatype,
-                station=station,
+                sensor=sensor,
                 event=event,
                 seismogram=seismogram,
                 picks=picks,
@@ -788,7 +783,7 @@ def read_source_records(
         )
 
     return SourceRecords(
-        station=create_station(datasource, datatype) if station else None,
+        sensor=create_sensor(datasource, datatype) if sensor else None,
         event=create_event(datasource, datatype) if event else None,
         seismogram=create_seismogram(datasource, datatype) if seismogram else None,
     )

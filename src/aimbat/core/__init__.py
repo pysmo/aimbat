@@ -12,8 +12,9 @@ rollback discards them.
 The functions cover the following areas:
 
 - **Data**: adding data to the project (`add_data_to_project`), with each
-  data source linked to its station, event and seismogram records.
-- **Events, seismograms and stations**: retrieving and deleting records.
+  data source linked to its sensor, event and seismogram records.
+- **Events, seismograms, stations and sensors**: retrieving and deleting
+  records.
 - **Phases**: adding and deleting phases (`add_phase`, `delete_phase`),
   selecting them (`resolve_phase`), and reading or setting the parameters of
   a phase and of its members.
@@ -42,6 +43,7 @@ from ._pick import *
 from ._project import *
 from ._prune import *
 from ._seismogram import *
+from ._sensor import *
 from ._snapshot import *
 from ._station import *
 from ._validity import *

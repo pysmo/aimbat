@@ -17,6 +17,7 @@ from aimbat.models import (
     AimbatEvent,
     AimbatPhase,
     AimbatSeismogram,
+    AimbatSensor,
     AimbatSnapshot,
     AimbatStation,
 )
@@ -113,6 +114,7 @@ _CASES: dict[str, _Case] = {
     "delete_station": lambda s: (
         lambda: core.delete_station(s, first(s, AimbatStation).id)
     ),
+    "delete_sensor": lambda s: lambda: core.delete_sensor(s, first(s, AimbatSensor).id),
     "delete_seismogram": lambda s: (
         lambda: core.delete_seismogram(s, first(s, AimbatSeismogram).id)
     ),

@@ -39,7 +39,7 @@ __all__ = [
     "resolve_seismogram_phase",
     "use_event_parameter",
     "use_matrix_image",
-    "use_station_parameter",
+    "use_sensor_parameter",
 ]
 
 
@@ -286,21 +286,21 @@ def resolve_seismogram_phase(seismogram_id: UUID, name: str | None = None) -> UU
         if seismogram is None:
             raise NoResultFound(f"No seismogram found with ID {seismogram_id}.")
         return resolve_phase(
-            session, seismogram.event_id, name, seismogram.station.component
+            session, seismogram.event_id, name, seismogram.component
         ).id
 
 
-def use_station_parameter() -> Parameter:
-    """Return a cyclopts `Parameter` for linking data to an existing station record."""
-    from aimbat.models import AimbatStation
+def use_sensor_parameter() -> Parameter:
+    """Return a cyclopts `Parameter` for linking data to an existing sensor record."""
+    from aimbat.models import AimbatSensor
 
     return Parameter(
-        name="use-station",
+        name="use-sensor",
         help=(
-            "UUID (or unique prefix) of an existing station to link to instead of"
+            "UUID (or unique prefix) of an existing sensor to link to instead of"
             + " extracting one from each data source."
         ),
-        converter=UuidConverter(AimbatStation),
+        converter=UuidConverter(AimbatSensor),
     )
 
 
