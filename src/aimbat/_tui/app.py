@@ -53,6 +53,7 @@ from aimbat._tui.modals import (
 )
 from aimbat.core import (
     AmbiguousPhaseError,
+    NoInitialPickError,
     RunSummary,
     build_iccs_from_snapshot,
     create_project,
@@ -764,6 +765,11 @@ class AimbatTUI(_IccsLifecycleMixin, App[None]):
             # them.
             self.refresh_all()
             self.notify(f"{param} toggled", timeout=2)
+        except NoInitialPickError:
+            self.notify(
+                f"The seismogram has no initial pick, so {param} has no effect.",
+                severity="warning",
+            )
         except AmbiguousPhaseError as exc:
             self.notify(several_phases_notice(exc), severity="warning")
         except Exception as exc:

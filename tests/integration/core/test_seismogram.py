@@ -14,6 +14,7 @@ from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, select
 
 from aimbat.core import (
+    NoInitialPickError,
     add_phase,
     create_iccs_instance,
     delete_pick,
@@ -52,6 +53,17 @@ def _stored_member(
         .where(AimbatSeismogramParameters.phase_id == phase_id)
         .where(AimbatSeismogramParameters.seismogram_id == seismogram_id)
     ).one()
+
+
+def _drop_initial_pick(
+    session: Session, phase: AimbatPhase, member: AimbatSeismogramParameters
+) -> None:
+    pick = session.exec(
+        select(AimbatPick)
+        .where(AimbatPick.seismogram_id == member.seismogram_id)
+        .where(AimbatPick.phase_name == phase.name)
+    ).one()
+    delete_pick(session, pick.id)
 
 
 class TestDeleteSeismogram:
@@ -120,6 +132,43 @@ class TestSetSeismogramParameters:
             )
         assert member.flip is False
 
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [(SeismogramParameter.SELECT, False), (SeismogramParameter.FLIP, True)],
+    )
+    def test_member_without_an_initial_pick_changes_nothing(
+        self,
+        loaded_session: Session,
+        loaded_phase: AimbatPhase,
+        name: SeismogramParameter,
+        value: bool,
+    ) -> None:
+        picked, unpicked = _members(loaded_phase)
+        _drop_initial_pick(loaded_session, loaded_phase, unpicked)
+        with pytest.raises(NoInitialPickError, match=str(unpicked.seismogram_id)):
+            set_seismogram_parameters(
+                loaded_session,
+                loaded_phase.id,
+                [picked.seismogram_id, unpicked.seismogram_id],
+                {name: value},
+            )
+        assert (picked.select, picked.flip) == (True, False)
+        assert (unpicked.select, unpicked.flip) == (True, False)
+
+    def test_member_without_an_initial_pick_takes_a_refined_pick(
+        self, loaded_session: Session, loaded_phase: AimbatPhase
+    ) -> None:
+        member = _members(loaded_phase, 1)[0]
+        time = initial_picks(loaded_session, loaded_phase)[member.seismogram_id]
+        _drop_initial_pick(loaded_session, loaded_phase, member)
+        set_seismogram_parameters(
+            loaded_session,
+            loaded_phase.id,
+            [member.seismogram_id],
+            {SeismogramParameter.REFINED_PICK: time},
+        )
+        assert member.refined_pick == time
+
 
 class TestSetSeismogramPicks:
     def test_sets_each_refined_pick(
@@ -178,6 +227,22 @@ class TestResetSeismogramParameters:
         with pytest.raises(NoResultFound):
             reset_seismogram_parameters(loaded_session, loaded_phase.id, [uuid.uuid4()])
 
+    def test_member_without_an_initial_pick_is_reset(
+        self, loaded_session: Session, loaded_phase: AimbatPhase
+    ) -> None:
+        member = _members(loaded_phase, 1)[0]
+        set_seismogram_parameters(
+            loaded_session,
+            loaded_phase.id,
+            [member.seismogram_id],
+            {SeismogramParameter.FLIP: True},
+        )
+        _drop_initial_pick(loaded_session, loaded_phase, member)
+        reset_seismogram_parameters(
+            loaded_session, loaded_phase.id, [member.seismogram_id]
+        )
+        assert member.flip is False
+
 
 class TestTables:
     def test_seismogram_table(self, loaded_session: Session) -> None:
@@ -227,12 +292,7 @@ class TestTables:
         self, loaded_session: Session, loaded_phase: AimbatPhase
     ) -> None:
         member = loaded_phase.seismogram_parameters[0]
-        pick = loaded_session.exec(
-            select(AimbatPick)
-            .where(AimbatPick.seismogram_id == member.seismogram_id)
-            .where(AimbatPick.phase_name == loaded_phase.name)
-        ).one()
-        delete_pick(loaded_session, pick.id)
+        _drop_initial_pick(loaded_session, loaded_phase, member)
 
         members = dump_seismogram_parameter_table(
             loaded_session, loaded_phase.id, from_read_model=True
@@ -240,6 +300,8 @@ class TestTables:
         assert len(members) == len(loaded_phase.seismogram_parameters)
         (row,) = (r for r in members if r["seismogram_id"] == str(member.seismogram_id))
         assert row["initial_pick"] is None
+        assert row["select"] is None
+        assert row["flip"] is None
 
         seismograms = dump_seismogram_table(
             loaded_session, from_read_model=True, event_id=loaded_phase.event_id
