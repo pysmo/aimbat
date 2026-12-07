@@ -144,6 +144,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - [**breaking**] Model phases as event, name and component
 - **(shell)** Add phase switch
 - [**breaking**] Store stations and sensors following pysmo
+- **(tui)** Sort live data by CC and fade members out of use
 
 ### 🧪 Testing
 
