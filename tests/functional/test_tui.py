@@ -26,6 +26,7 @@ from typing import Any, cast
 import pytest
 from pandas import Timedelta
 from project_db import make_event
+from rich.text import Text
 from sqlalchemy import Engine
 from sqlalchemy.exc import NoResultFound
 from sqlmodel import Session, SQLModel, select
@@ -3101,6 +3102,138 @@ class TestPhaseSelectorOnLabelledData:
                     assert f"|  {name} " in bar
 
         asyncio.run(_run())
+
+
+def _cells(table: DataTable[Any], row_key: str) -> dict[str, str | Text]:
+    """The cells of a row, keyed by column header."""
+    headers = [column.label.plain for column in table.columns.values()]
+    return dict(zip(headers, table.get_row(row_key), strict=True))
+
+
+def _is_dim(cell: str | Text) -> bool:
+    """Whether the whole of `cell` is styled dim."""
+    if isinstance(cell, str):
+        return False
+    return cell.style == "dim" or any(
+        span.style == "dim" and span.start == 0 and span.end >= len(cell)
+        for span in cell.spans
+    )
+
+
+@pytest.mark.slow
+class TestLiveDataTableRows:
+    """Order and fading of the Live data table, on testkit's labelled pP data."""
+
+    @staticmethod
+    def _pp_members(
+        engine: Engine,
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+        """The event, pP, a member with an initial pick of pP and one without."""
+        with Session(engine) as session:
+            event = session.exec(select(AimbatEvent)).one()
+            phase = next(p for p in event.phases if p.name == "pP")
+            picked = initial_picks(session, phase)
+            members = [m.seismogram_id for m in phase.seismogram_parameters]
+            event_id, phase_id = event.id, phase.id
+        (unpicked,) = (m for m in members if m not in picked)
+        return event_id, phase_id, next(iter(picked)), unpicked
+
+    @staticmethod
+    async def _show_pp(pilot: Pilot[Any], event_id: uuid.UUID) -> DataTable[Any]:
+        app = cast(AimbatTUI, pilot.app)
+        await _wait_for_iccs_worker(app)
+        app._current_event_id = event_id
+        app._current_phase = ("pP", "Z")
+        app._create_iccs()
+        await _wait_for_iccs_worker(app)
+        app.refresh_all()
+        await _settle(pilot)
+        return app.query_one("#seismogram-table", DataTable)
+
+    def test_sorted_by_cc_with_faded_members_out_of_use(
+        self, multi_phase_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = multi_phase_engine_from_file
+        _patch_engine(monkeypatch, engine)
+        event_id, phase_id, picked, unpicked = self._pp_members(engine)
+        set_seismogram_parameters(
+            phase_id,
+            [picked],
+            {SeismogramParameter.SELECT: False},
+            engine=engine,
+        )
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                table = await self._show_pp(pilot, event_id)
+                keys = [str(row.key.value) for row in table.ordered_rows]
+                assert keys[-1] == str(unpicked)
+                ccs = [float(str(_cells(table, k)["Stack CC"])) for k in keys[:-1]]
+                assert ccs == sorted(ccs, reverse=True)
+
+                for key in keys:
+                    # An empty cell has nothing to fade.
+                    cells = [c for c in _cells(table, key).values() if str(c)]
+                    faded = all(map(_is_dim, cells))
+                    assert faded == (key in (str(picked), str(unpicked)))
+                unpicked_cells = _cells(table, str(unpicked))
+                assert str(unpicked_cells["Select"]) == "—"
+                assert str(unpicked_cells["Flip"]) == "—"
+
+        asyncio.run(_run())
+
+    def test_cursor_stays_on_a_toggled_member(
+        self, multi_phase_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = multi_phase_engine_from_file
+        _patch_engine(monkeypatch, engine)
+        event_id, _, _, _ = self._pp_members(engine)
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                table = await self._show_pp(pilot, event_id)
+                table.focus()
+                await pilot.pause()
+                top = table.ordered_rows[0].key.value
+                assert top is not None
+                await pilot.press("f")  # flipping reverses the sign of its CC
+                await _settle(pilot)
+                assert table.ordered_rows[0].key.value != top
+                cursor_key = table.coordinate_to_cell_key(table.cursor_coordinate)
+                assert cursor_key.row_key.value == top
+
+        asyncio.run(_run())
+
+    def test_select_and_flip_are_refused_without_an_initial_pick(
+        self, multi_phase_engine_from_file: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = multi_phase_engine_from_file
+        _patch_engine(monkeypatch, engine)
+        event_id, phase_id, _, unpicked = self._pp_members(engine)
+        notices: list[str | None] = []
+
+        async def _run() -> None:
+            async with AimbatTUI().run_test(size=_TUI_SIZE) as pilot:
+                app = cast(AimbatTUI, pilot.app)
+                await self._show_pp(pilot, event_id)
+                monkeypatch.setattr(
+                    app,
+                    "notify",
+                    lambda message, **kwargs: notices.append(kwargs.get("severity")),
+                )
+                for param in (SeismogramParameter.SELECT, SeismogramParameter.FLIP):
+                    app._toggle_seismogram_bool(str(unpicked), param)
+                await _settle(pilot)
+
+        asyncio.run(_run())
+
+        assert notices == ["warning", "warning"]
+        with Session(engine) as session:
+            phase = session.get_one(AimbatPhase, phase_id)
+            member = next(
+                m for m in phase.seismogram_parameters if m.seismogram_id == unpicked
+            )
+            assert (member.select, member.flip) == (True, False)
 
 
 class TestPhaseSelectorByComponent:

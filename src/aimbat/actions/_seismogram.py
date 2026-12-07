@@ -57,6 +57,8 @@ def set_seismogram_parameters(
     Raises:
         NoResultFound: If the phase does not exist, or a seismogram is not
             one of its members. Nothing is changed.
+        NoInitialPickError: If `values` sets select or flip and a member has
+            no initial pick of the phase. Nothing is changed.
         ValidationError: If any value is invalid. Nothing is changed.
     """
     with open_session(engine) as session:

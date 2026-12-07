@@ -839,14 +839,16 @@ class AimbatSeismogramParametersRead(BaseModel):
             "rich": RichColSpec(formatter=fmt_timestamp),  # type: ignore[dict-item]
         },
     )
-    select: bool = Field(
+    select: bool | None = Field(
         title="Select",
-        description="Whether the member is selected for processing.",
+        description="Whether the member is selected for processing, or `None` if "
+        + "the member has no initial pick.",
         json_schema_extra={"tui": TuiColSpec(text_align="center")},  # type: ignore[dict-item]
     )
-    flip: bool = Field(
+    flip: bool | None = Field(
         title="Flip",
-        description="Whether the member is flipped for processing.",
+        description="Whether the member is flipped for processing, or `None` if "
+        + "the member has no initial pick.",
         json_schema_extra={
             "tui": TuiColSpec(text_align="center", formatter=fmt_flip),  # type: ignore[dict-item]
             "rich": RichColSpec(formatter=fmt_flip),  # type: ignore[dict-item]
@@ -934,8 +936,8 @@ class AimbatSeismogramParametersRead(BaseModel):
             short_seismogram_id=short_seismogram_id,
             channel=str(seismogram.channel),
             initial_pick=initial_pick,
-            select=parameters.select,
-            flip=parameters.flip,
+            select=parameters.select if initial_pick is not None else None,
+            flip=parameters.flip if initial_pick is not None else None,
             delta_t=delta_t,
             mccc_error=mccc_quality.mccc_error if mccc_quality else None,
             mccc_refused=mccc_quality.mccc_refused if mccc_quality else None,

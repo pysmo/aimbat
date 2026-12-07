@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -21,6 +22,7 @@ from textual.message import Message
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import DataTable, Static
+from textual.widgets.data_table import RowDoesNotExist
 
 from pysmo.tools.plotutils import relative_time_array
 
@@ -206,6 +208,18 @@ def _populate_rows(
             prefix = [_styled_cell(c, style) for c in prefix]
             cells = [_styled_cell(c, style) for c in cells]
         table.add_row(*prefix, *cells, key=row_id)
+
+
+def _cc_order(row: dict[str, Any]) -> tuple[bool, float, str]:
+    """Sort key of a seismogram row: highest stack CC first, then by channel.
+
+    A NaN CC sorts with the missing ones.
+    """
+    cc = row.get("Stack CC")
+    channel = str(row["Channel"])
+    if cc is None or math.isnan(cc):
+        return (True, 0.0, channel)
+    return (False, -cc, channel)
 
 
 def _update_note(
@@ -696,12 +710,13 @@ class SeismogramPanel(Widget):
     ) -> None:
         """Reload the seismogram table from the database and cache the bound ICCS instance.
 
-        Rows are sorted by stack CC (highest first, unselected seismograms
-        last) using the live CC values from `bound_iccs` where available.
-        Updates the border title with the mean CC for selected and all
-        seismograms. Preserves cursor position where possible and refreshes
-        the note and plot for the highlighted row once the cursor has
-        settled.
+        Rows are sorted by stack CC (highest first, members without a CC
+        last, ties by channel) using the live CC values from `bound_iccs`
+        where available. Members that are not selected, or have no initial
+        pick, are faded. Updates the border title with the mean CC for
+        selected and all seismograms. Keeps the cursor on the highlighted
+        seismogram where possible and refreshes the note and plot for it
+        once the cursor has settled.
 
         Args:
             session: Database session to read from, shared with the other
@@ -744,15 +759,18 @@ class SeismogramPanel(Widget):
                     if seis_id in live_cc_map:
                         row["Stack CC"] = live_cc_map[seis_id]
 
-                rows.sort(
-                    key=lambda r: (
-                        bool(r["Select"]),
-                        r["Stack CC"] if r.get("Stack CC") is not None else -2.0,
-                    ),
-                    reverse=True,
+                rows.sort(key=_cc_order)
+
+                _populate_rows(
+                    table,
+                    rows,
+                    AimbatSeismogramParametersRead,
+                    row_style=lambda row: None if row["Select"] else "dim",
                 )
 
-                _populate_rows(table, rows, AimbatSeismogramParametersRead)
+            with suppress(RowDoesNotExist):
+                if self._highlighted_id is not None:
+                    saved_row = table.get_row_index(self._highlighted_id)
 
         stats = None
         if bound_iccs is not None:
