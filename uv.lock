@@ -97,7 +97,7 @@ test = [
     { name = "pytest-sugar", specifier = ">=1.1.1" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
     { name = "ruff", specifier = ">=0.17.4" },
-    { name = "testkit", git = "https://github.com/pysmo/testkit?tag=v0.6.1" },
+    { name = "testkit", git = "https://github.com/pysmo/testkit?tag=v0.7.0" },
 ]
 
 [[package]]
@@ -2301,8 +2301,8 @@ wheels = [
 
 [[package]]
 name = "pysmo"
-version = "1.0.0.dev309+gb617af976"
-source = { git = "https://github.com/pysmo/pysmo?rev=main#b617af97694027fef2fe647666e0c672af2c86b4" }
+version = "1.0.0.dev320+gc892910a8"
+source = { git = "https://github.com/pysmo/pysmo?rev=main#c892910a82b38abc2cfae25fa7597e0691b3aebc" }
 dependencies = [
     { name = "annotated-types" },
     { name = "attrs" },
@@ -2654,8 +2654,8 @@ wheels = [
 
 [[package]]
 name = "testkit"
-version = "0.6.1"
-source = { git = "https://github.com/pysmo/testkit?tag=v0.6.1#89b8fbe59905c1d1967c32b556fcbf1587adbdca" }
+version = "0.7.0"
+source = { git = "https://github.com/pysmo/testkit?tag=v0.7.0#2545c4537e79b95152b52502c4f736f66211a383" }
 
 [[package]]
 name = "textual"
