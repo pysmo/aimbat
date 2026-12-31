@@ -10,6 +10,7 @@ All notable changes to the **AIMBAT** project will be documented in this file.
 - Add Python 3.15 support
 - Pin setup-uv to v10.3.3
 - Run tests without --mpl
+- Remove deprecated Read the Docs preview workflow
 
 ### ⚡ Performance Improvements
 
